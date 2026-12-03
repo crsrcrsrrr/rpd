@@ -24,6 +24,10 @@ const CON_LINES: i32 = 7;
 const IOW: i32 = 7;
 const IOH: i32 = 3;
 const FRAME: Duration = Duration::from_millis(16);
+/// console popups: shown this long, fading out over the last TOAST_FADE
+const TOAST_LIFE: Duration = Duration::from_secs(10);
+const TOAST_FADE: Duration = Duration::from_secs(3);
+const TOAST_MAX: usize = 8;
 
 const BG: Color = rgb(0, 0, 0);
 const FG: Color = rgb(255, 255, 255);
@@ -56,7 +60,8 @@ const HELP: &[&str] = &[
     "Ctrl+/        DSP on                  Ctrl+.       DSP off",
     "Ctrl+S        save        Ctrl+Shift+S save as     Ctrl+O open   Ctrl+N new",
     "Ctrl+W        close subpatch / patch  Ctrl+Tab     next patch    Ctrl+Q quit",
-    "Ctrl+R        console on/off          wheel        scroll (Shift: sideways)",
+    "Ctrl+R        console history panel   wheel        scroll (Shift: sideways)",
+    "              (otherwise messages pop up bottom right for 10 s)",
     "",
     "run mode: click messages, bangs, toggles, subpatches; drag numbers and sliders;",
     "click a number box and type a value + Enter; drag in an array graph to draw.",
@@ -149,6 +154,8 @@ pub struct Gui {
     help: bool,
     console: Vec<String>,
     show_console: bool,
+    /// recent console lines shown as popups at the bottom right
+    toasts: Vec<(String, Instant)>,
     last_draw: Instant,
     bang_seen: HashMap<ObjId, (f32, Instant)>,
     msg_flash: HashMap<ObjId, Instant>,
@@ -175,6 +182,8 @@ struct Script {
     lines: Vec<String>,
     pos: usize,
     wait: u32,
+    /// when the last step ran (steps are one frame apart)
+    last: Instant,
 }
 
 fn cvm(docs: &mut [DocFile], cur: usize) -> &mut CanvasD {
@@ -307,7 +316,8 @@ impl Gui {
             prompt: None,
             help: false,
             console: vec![],
-            show_console: true,
+            show_console: false,
+            toasts: vec![],
             last_draw: Instant::now() - FRAME,
             bang_seen: HashMap::new(),
             msg_flash: HashMap::new(),
@@ -325,6 +335,7 @@ impl Gui {
                 lines: t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect(),
                 pos: 0,
                 wait: 0,
+                last: Instant::now(),
             }),
         };
         for p in patches {
@@ -619,11 +630,23 @@ impl Gui {
         if e.w.quit {
             return false;
         }
+        let mut fresh = vec![];
         CONSOLE.with(|c| {
             if let Some(v) = c.borrow_mut().as_mut() {
-                self.console.append(v);
+                fresh.append(v);
             }
         });
+        if !fresh.is_empty() {
+            let now = Instant::now();
+            let skip = fresh.len().saturating_sub(TOAST_MAX);
+            self.toasts.extend(fresh.iter().skip(skip).map(|l| (l.clone(), now)));
+            let n = self.toasts.len();
+            if n > TOAST_MAX {
+                self.toasts.drain(..n - TOAST_MAX);
+            }
+            self.console.append(&mut fresh);
+        }
+        self.toasts.retain(|t| t.1.elapsed() < TOAST_LIFE);
         if self.console.len() > 1000 {
             self.console.drain(..self.console.len() - 1000);
         }
@@ -657,6 +680,11 @@ impl Gui {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         e.w.dsp_on.hash(&mut h);
         self.console.len().hash(&mut h);
+        // popups that are fading (or just expired) need a frame each
+        self.toasts.len().hash(&mut h);
+        if !self.show_console && self.toasts.iter().any(|t| t.1.elapsed() > TOAST_LIFE - TOAST_FADE) {
+            Instant::now().hash(&mut h);
+        }
         let now = Instant::now();
         let flashing = self.msg_flash.values().any(|t| now - *t < Duration::from_millis(250))
             || self.bang_seen.values().any(|(_, t)| now - *t < Duration::from_millis(1100));
@@ -690,10 +718,11 @@ impl Gui {
     }
 
     fn run_script(&mut self, e: &mut Engine) {
-        if self.last_draw.elapsed() < FRAME {
+        let Some(sc) = &mut self.script else { return };
+        if sc.last.elapsed() < FRAME {
             return;
         }
-        let Some(sc) = &mut self.script else { return };
+        sc.last = Instant::now();
         if sc.wait > 0 {
             sc.wait -= 1;
             return;
@@ -1603,6 +1632,8 @@ impl Gui {
         self.draw_bar(e);
         if self.show_console {
             self.draw_console();
+        } else {
+            self.draw_toasts();
         }
         if self.help {
             self.draw_help();
@@ -1953,6 +1984,43 @@ impl Gui {
         for (k, l) in lines.iter().enumerate() {
             let col = if l.starts_with("error") { ERR } else { FG };
             self.font.text(&mut self.fb, 6, h - ch + 4 + k as i32 * LH, l, col, 1);
+        }
+    }
+
+    /// Console lines as popups stacked up from the bottom right corner, newest lowest.
+    fn draw_toasts(&mut self) {
+        let (w, h) = (self.fb.w, self.fb.h);
+        let maxc = ((w * 6 / 10 - 16) / CW).max(10) as usize;
+        let mut y = h - 8;
+        let toasts = self.toasts.clone();
+        for (text, t0) in toasts.iter().rev() {
+            let age = t0.elapsed();
+            if age >= TOAST_LIFE {
+                continue;
+            }
+            let left = TOAST_LIFE - age;
+            let a = if left < TOAST_FADE { left.as_secs_f32() / TOAST_FADE.as_secs_f32() } else { 1.0 };
+            let mut line: String = text.chars().take(maxc).collect();
+            if text.chars().count() > maxc {
+                line.pop();
+                line.push('…');
+            }
+            let bw = line.chars().count() as i32 * CW + 16;
+            let bh = LH + 8;
+            y -= bh;
+            if y < TOP + 4 {
+                break;
+            }
+            let x = w - bw - 8;
+            let err = text.starts_with("error");
+            self.fb.fill_alpha(x, y, bw, bh, rgb(28, 28, 28), 0.92 * a);
+            let edge = if err { ERR } else { BAR_LINE };
+            self.fb.fill_alpha(x, y, bw, 1, edge, a);
+            self.fb.fill_alpha(x, y + bh - 1, bw, 1, edge, a);
+            self.fb.fill_alpha(x, y, 1, bh, edge, a);
+            self.fb.fill_alpha(x + bw - 1, y, 1, bh, edge, a);
+            self.font.text_alpha(&mut self.fb, x + 8, y + 4, &line, if err { ERR } else { FG }, 1, a);
+            y -= 6;
         }
     }
 

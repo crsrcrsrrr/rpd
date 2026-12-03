@@ -184,6 +184,13 @@ impl Font {
 
     /// Draw one line of text with its cell grid starting at (x, y), at zoom `z`.
     pub fn text(&mut self, fb: &mut Fb, x: i32, y: i32, s: &str, c: Color, z: i32) {
+        self.text_alpha(fb, x, y, s, c, z, 1.0);
+    }
+
+    /// Text at opacity `alpha` (0..1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_alpha(&mut self, fb: &mut Fb, x: i32, y: i32, s: &str, c: Color, z: i32, alpha: f32) {
+        let am = (alpha.clamp(0.0, 1.0) * 256.0) as i32;
         let px = 12.0 * z as f32;
         let lm = self.font.horizontal_line_metrics(px);
         let (asc, desc) = lm.map(|m| (m.ascent, m.descent)).unwrap_or((px * 0.8, -px * 0.2));
@@ -204,7 +211,7 @@ impl Font {
                 for col in 0..m.width {
                     let a = bmp[row * m.width + col] as i32;
                     if a > 0 {
-                        fb.blend_i(gx + col as i32, gy + row as i32, c, a + (a >> 7));
+                        fb.blend_i(gx + col as i32, gy + row as i32, c, ((a + (a >> 7)) * am) >> 8);
                     }
                 }
             }
