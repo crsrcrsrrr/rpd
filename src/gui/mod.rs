@@ -3,11 +3,13 @@
 
 pub mod doc;
 pub mod draw;
+pub mod inspector;
 
 use crate::atom::*;
 use crate::engine::*;
 use doc::*;
 use draw::*;
+use inspector::PANEL_W;
 use sdl2::event::{Event, WindowEvent};
 use sdl2::keyboard::{Keycode, Mod};
 use sdl2::messagebox::{self, ButtonData, ClickedButton, MessageBoxButtonFlag, MessageBoxFlag};
@@ -60,6 +62,7 @@ const HELP: &[&str] = &[
     "Ctrl+/        DSP on                  Ctrl+.       DSP off",
     "Ctrl+S        save        Ctrl+Shift+S save as     Ctrl+O open   Ctrl+N new",
     "Ctrl+W        close subpatch / patch  Ctrl+Tab     next patch    Ctrl+Q quit",
+    "Ctrl+I / right-click  inspector: properties of the selected box (Enter applies, Tab next)",
     "Ctrl+R        console history panel   wheel        scroll (Shift: sideways)",
     "              (otherwise messages pop up bottom right for 10 s)",
     "",
@@ -156,6 +159,9 @@ pub struct Gui {
     show_console: bool,
     /// recent console lines shown as popups at the bottom right
     toasts: Vec<(String, Instant)>,
+    /// inspector panel open; the field being edited (row, text)
+    insp: bool,
+    insp_edit: Option<(usize, String)>,
     last_draw: Instant,
     bang_seen: HashMap<ObjId, (f32, Instant)>,
     msg_flash: HashMap<ObjId, Instant>,
@@ -318,6 +324,8 @@ impl Gui {
             console: vec![],
             show_console: false,
             toasts: vec![],
+            insp: false,
+            insp_edit: None,
             last_draw: Instant::now() - FRAME,
             bang_seen: HashMap::new(),
             msg_flash: HashMap::new(),
@@ -491,7 +499,7 @@ impl Gui {
     }
 
     fn in_canvas(&self, m: (i32, i32)) -> bool {
-        m.1 >= TOP && m.1 < self.fb.h - self.con_h()
+        m.1 >= TOP && m.1 < self.fb.h - self.con_h() && !(self.insp && m.0 >= self.fb.w - PANEL_W)
     }
 
     fn cv(&self) -> &CanvasD {
@@ -802,6 +810,7 @@ impl Gui {
                 self.up(e, b);
             }
             "move" => self.motion(e, (at(0), at(1))),
+            "rclick" => self.right_click(e, (at(0), at(1))),
             "wait" => {
                 if let Some(sc) = &mut self.script {
                     sc.wait = at(0).max(0) as u32;
@@ -845,6 +854,7 @@ impl Gui {
                 match mouse_btn {
                     MouseButton::Left => self.down(e, (x, y), clicks, ctrl),
                     MouseButton::Middle => self.drag = Drag::Pan { last: (x, y) },
+                    MouseButton::Right => self.right_click(e, (x, y)),
                     _ => {}
                 }
             }
@@ -949,12 +959,33 @@ impl Gui {
         }
     }
 
+    /// Right-click: select the box under the mouse and show its properties.
+    fn right_click(&mut self, e: &mut Engine, m: (i32, i32)) {
+        if !self.in_canvas(m) || self.prompt.is_some() {
+            return;
+        }
+        self.insp_commit(e);
+        self.finish_edit(e);
+        let p = self.to_patch(m);
+        match self.hit_box(self.cv(), p, e) {
+            Some(i) => self.sel = vec![i],
+            None => self.sel.clear(),
+        }
+        self.sel_conn = None;
+        self.insp = true;
+    }
+
     fn down(&mut self, e: &mut Engine, m: (i32, i32), clicks: u8, ctrl: bool) {
         self.mouse = m;
         if m.1 < TOP {
             self.bar_click(e, m);
             return;
         }
+        if self.in_panel(m) && self.prompt.is_none() {
+            self.insp_click(e, m);
+            return;
+        }
+        self.insp_commit(e);
         if !self.in_canvas(m) || self.prompt.is_some() {
             return;
         }
@@ -1253,6 +1284,10 @@ impl Gui {
             t.push_str(s);
             return;
         }
+        if let Some((_, t)) = &mut self.insp_edit {
+            t.push_str(s);
+            return;
+        }
         if let Some(t) = &mut self.te {
             for ch in s.chars() {
                 t.text.insert(t.cur, ch);
@@ -1299,6 +1334,9 @@ impl Gui {
                 }
                 _ => {}
             }
+            return;
+        }
+        if self.insp_edit.is_some() && !ctrl && self.insp_key(e, k) {
             return;
         }
         if self.help && k == Keycode::Escape {
@@ -1384,6 +1422,10 @@ impl Gui {
     fn ctrl_key(&mut self, e: &mut Engine, k: Keycode, shift: bool) {
         match (k, shift) {
             (Keycode::E, false) => self.set_edit(e, !self.edit),
+            (Keycode::I, false) => {
+                self.insp_commit(e);
+                self.insp = !self.insp;
+            }
             (Keycode::Num1, _) => self.place_text(e, Kind::Obj, ""),
             (Keycode::Num2, _) => self.place_text(e, Kind::Msg, ""),
             (Keycode::Num3, _) => self.place_atom(e, Kind::Float),
@@ -1629,6 +1671,9 @@ impl Gui {
         self.draw_canvas(e);
         self.prof_parts[0] += t0.elapsed();
         self.fb.no_clip();
+        if self.insp {
+            self.draw_inspector(e);
+        }
         self.draw_bar(e);
         if self.show_console {
             self.draw_console();
@@ -1710,6 +1755,18 @@ impl Gui {
                 let (name, a) = iem_args(b).unwrap();
                 let v = val.as_ref().and_then(|v| v.first()).map(|a| a.getf()).unwrap_or(0.0);
                 self.draw_iem(&name, &a, &b.text, v, b.inst.main, x, y, w, h, col);
+                // the IEM label, at its offset from the box
+                let table = inspector::iem_table(&name);
+                let at = |l: &str| table.iter().find(|r| r.0 == l).map(|r| r.1);
+                if let (Some(li), Some(xi), Some(yi)) = (at("label"), at("label x"), at("label y")) {
+                    let t = inspector::tokens(&b.text);
+                    if let Some(lab) = t.get(li + 1).filter(|l| *l != "empty") {
+                        let lab = inspector::unescape(lab);
+                        let lx = arg(&a, xi, 0.0) as i32;
+                        let ly = arg(&a, yi, 0.0) as i32;
+                        self.font.text(&mut self.fb, x + lx * z, y + ly * z - LH * z / 2, &lab, col, z);
+                    }
+                }
                 if name == "cnv" || name == "my_canvas" {
                     iolets = false;
                 }
@@ -1784,8 +1841,21 @@ impl Gui {
                     };
                 }
                 self.font.text(&mut self.fb, x + 2 * z, y + z, &s, if typing.is_some() { SEL } else { col }, z);
-                if let Some(l) = param_name(b, 3) {
-                    self.font.text(&mut self.fb, x - (l.chars().count() as i32 * CW + 3) * z, y + z, &l, col, z);
+                // label: params are width min max position label receive send
+                if let Some(l) = param_name(b, 4) {
+                    let l = inspector::unescape(&l);
+                    let lw = l.chars().count() as i32 * CW * z;
+                    let pos = match b.params.get(3) {
+                        Some(TAtom::F(f)) => *f as i32,
+                        _ => 0,
+                    };
+                    let (lx, ly) = match pos {
+                        1 => (x + w + 3 * z, y + z),
+                        2 => (x, y - LH * z),
+                        3 => (x, y + h),
+                        _ => (x - lw - 3 * z, y + z),
+                    };
+                    self.font.text(&mut self.fb, lx, ly, &l, col, z);
                 }
             }
             Kind::Sub => {
@@ -1808,7 +1878,18 @@ impl Gui {
                         self.fb.set_clip(x, y.max(TOP), w, h);
                         let mut prev: Option<(f32, f32)> = None;
                         let stride = (n / (w.max(1) as usize * 2)).max(1);
+                        // Pd's plot styles: 0 points, 1 polygon, 2 bezier (drawn as polygon)
+                        let style = match ab.params.get(3) {
+                            Some(TAtom::F(f)) => (*f as i32 >> 1) & 3,
+                            _ => 1,
+                        };
                         for idx in (0..n).step_by(stride) {
+                            if style == 0 {
+                                let (xa, xb) = (px(idx as f32), px((idx + stride) as f32));
+                                let yy = py(a[idx]).round() as i32;
+                                self.fb.fill(xa.round() as i32, yy - z / 2, ((xb - xa).round() as i32).max(z), z.max(1) + z / 2, col);
+                                continue;
+                            }
                             let p = (px(idx as f32 + 0.5), py(a[idx]));
                             if let Some(q) = prev {
                                 self.fb.line(q.0, q.1, p.0, p.1, col, z as f32);
@@ -2011,7 +2092,7 @@ impl Gui {
             if y < TOP + 4 {
                 break;
             }
-            let x = w - bw - 8;
+            let x = w - bw - 8 - if self.insp { PANEL_W } else { 0 };
             let err = text.starts_with("error");
             self.fb.fill_alpha(x, y, bw, bh, rgb(28, 28, 28), 0.92 * a);
             let edge = if err { ERR } else { BAR_LINE };

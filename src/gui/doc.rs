@@ -255,7 +255,7 @@ pub fn file_atom(t: &TAtom) -> String {
     }
 }
 
-fn file_atoms(a: &[TAtom]) -> String {
+pub fn file_atoms(a: &[TAtom]) -> String {
     a.iter().map(file_atom).collect::<Vec<_>>().join(" ")
 }
 
@@ -724,10 +724,20 @@ fn inst_box(e: &mut Engine, ec: CanvasId, env: &[Atom], paths: &[PathBuf], b: &m
     b.inst = inst;
 }
 
-fn uninst_box(e: &mut Engine, b: &mut BoxD) {
+/// Copy live array contents back into the document (before a canvas is rebuilt).
+fn snapshot_arrays(b: &mut BoxD) {
     if let Some(arr) = &b.inst.array {
         b.data = arr.borrow().clone();
     }
+    if let Some(sub) = &mut b.sub {
+        for cb in &mut sub.boxes {
+            snapshot_arrays(cb);
+        }
+    }
+}
+
+fn uninst_box(e: &mut Engine, b: &mut BoxD) {
+    snapshot_arrays(b);
     for &id in &b.inst.objs {
         e.delete_obj(id);
     }
@@ -792,6 +802,20 @@ impl CanvasD {
                 b.sub = None;
             }
         }
+        self.inst_fresh(e, i);
+        self.reconnect(e, i);
+    }
+
+    /// Recreate box `i` from its (changed) document state, keeping its cords where they fit.
+    /// Used for property changes that aren't in the box text (atom box params, arrays).
+    pub fn rebuild(&mut self, e: &mut Engine, i: usize) {
+        for k in 0..self.conns.len() {
+            let cn = self.conns[k];
+            if cn.0 == i || cn.2 == i {
+                disconnect_engine(e, &self.boxes, cn);
+            }
+        }
+        uninst_box(e, &mut self.boxes[i]);
         self.inst_fresh(e, i);
         self.reconnect(e, i);
     }
