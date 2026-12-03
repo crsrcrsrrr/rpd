@@ -1,0 +1,16 @@
+#N canvas 0 50 450 300 12;
+#X obj 10 10 inlet;
+#X obj 25 30 t b b;
+#X msg 10 50 \$1 \$2;
+#X obj 55 70 s \$0-x;
+#X obj 70 90 r \$0-x;
+#X obj 85 110 outlet;
+#X connect 0 0 1 0;
+#X connect 1 0 2 0;
+#X connect 2 0 3 0;
+#X connect 4 0 5 0;
+#X obj 100 130 loadbang;
+#X msg 10 150 loaded \$1;
+#X connect 6 0 7 0;
+#X obj 130 170 print abs-load;
+#X connect 7 0 8 0;

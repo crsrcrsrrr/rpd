@@ -1,0 +1,17 @@
+[package]
+name = "rpd"
+version = "0.1.0"
+edition = "2021"
+description = "A Pure Data engine written in Rust"
+
+[dependencies]
+cpal = { version = "0.15", features = ["jack"] }
+hound = "3.5"
+rtrb = "0.3"
+ctrlc = "3.4"
+midir = "0.10"
+sdl2 = { version = "0.37", features = ["unsafe_textures"] }
+fontdue = "0.9"
+
+[profile.release]
+debug = 1
