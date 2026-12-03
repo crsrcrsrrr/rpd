@@ -139,6 +139,12 @@ pub struct World {
     pub next_dollar0: u32,
     /// -check mode: load only, no loadbang
     pub no_loadbang: bool,
+    /// recent dac~ output for the editor's scope: `scope_len` samples per channel, ring
+    /// buffers written at `scope_pos`; only filled while `scope_on`
+    pub scope: Vec<f32>,
+    pub scope_len: usize,
+    pub scope_pos: usize,
+    pub scope_on: bool,
 }
 
 /// Engine-level commands queued from object methods.
@@ -183,6 +189,10 @@ impl World {
             verbose: false,
             next_dollar0: 1000,
             no_loadbang: false,
+            scope: vec![],
+            scope_len: 4096,
+            scope_pos: 0,
+            scope_on: false,
         }
     }
     pub fn bind(&mut self, name: &Sym, id: ObjId) {
@@ -801,12 +811,31 @@ impl Engine {
                 self.build_chain();
             }
             self.run_chain();
+            if self.w.scope_on {
+                self.capture_scope();
+            }
         } else {
             self.w.dac.iter_mut().for_each(|x| *x = 0.0);
         }
     }
 
     // ---------------------------------------------------------------- DSP
+
+    /// Append this block's dac~ output to the scope history.
+    fn capture_scope(&mut self) {
+        let (n, len, nout) = (self.w.n, self.w.scope_len, self.w.nout);
+        if self.w.scope.len() != len * nout {
+            self.w.scope = vec![0.0; len * nout];
+            self.w.scope_pos = 0;
+        }
+        let pos = self.w.scope_pos;
+        for c in 0..nout {
+            for i in 0..n {
+                self.w.scope[c * len + (pos + i) % len] = self.w.dac[c * n + i];
+            }
+        }
+        self.w.scope_pos = (pos + n) % len;
+    }
 
     fn canvas_on(&self, mut c: CanvasId, off: &[CanvasId]) -> bool {
         loop {

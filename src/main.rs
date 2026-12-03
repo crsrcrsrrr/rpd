@@ -37,7 +37,11 @@ offline:
   -time <seconds>      stop after this much logical time (with -batch/-nosound)
 
 patches and messages:
-  -path <dir>          add an abstraction search path (repeatable)
+  -path <dir>          add an abstraction search path (repeatable); the search
+                       order is Pd's: paths from ~/.pdsettings, -path, then the
+                       standard folders (~/Documents/Pd/externals, /usr/lib/pd/extra...)
+  -noprefs             don't read search paths from Pd's preferences (~/.pdsettings)
+  -nostdpath           don't search the standard folders
   -open <patch>        open a patch (same as naming it at the end)
   -send <msg>          send messages after loading, e.g. -send \"pd dsp 1\"
   -dsp                 switch DSP on after loading
@@ -70,6 +74,8 @@ struct Opts {
     midiin: Option<String>,
     midiout: Option<String>,
     gui: bool,
+    prefs: bool,
+    stdpath: bool,
 }
 
 fn parse_args() -> Result<Opts, String> {
@@ -96,6 +102,8 @@ fn parse_args() -> Result<Opts, String> {
         midiin: None,
         midiout: None,
         gui: false,
+        prefs: true,
+        stdpath: true,
     };
     let mut args = std::env::args().skip(1);
     let num = |a: Option<String>, flag: &str| -> Result<f64, String> { a.and_then(|s| s.parse().ok()).ok_or(format!("{} needs a number", flag)) };
@@ -134,7 +142,10 @@ fn parse_args() -> Result<Opts, String> {
             "-midiin" => o.midiin = Some(args.next().ok_or("-midiin needs a name")?),
             "-midiout" => o.midiout = Some(args.next().ok_or("-midiout needs a name")?),
             "-gui" => o.gui = true,
-            "-nogui" | "-nrt" | "-rt" | "-noprefs" => {}
+            "-noprefs" => o.prefs = false,
+            "-nostdpath" => o.stdpath = false,
+            "-stdpath" => o.stdpath = true,
+            "-nogui" | "-nrt" | "-rt" => {}
             "-h" | "-help" | "--help" => {
                 print!("{}", USAGE);
                 std::process::exit(0);
@@ -144,6 +155,48 @@ fn parse_args() -> Result<Opts, String> {
         }
     }
     Ok(o)
+}
+
+/// Search paths and the "standardpath" flag from Pd's preferences file (~/.pdsettings).
+fn pd_prefs() -> (Vec<PathBuf>, bool) {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return (vec![], true) };
+    let Ok(text) = std::fs::read_to_string(home.join(".pdsettings")) else { return (vec![], true) };
+    let mut paths: Vec<(u32, PathBuf)> = vec![];
+    let mut npath = None;
+    let mut std = true;
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once(':') else { continue };
+        let v = v.trim();
+        if k == "npath" {
+            npath = v.parse::<u32>().ok();
+        } else if k == "standardpath" {
+            std = v != "0";
+        } else if let Some(n) = k.strip_prefix("path").and_then(|n| n.parse::<u32>().ok()) {
+            let p = match v.strip_prefix("~/") {
+                Some(r) => home.join(r),
+                None => PathBuf::from(v),
+            };
+            paths.push((n, p));
+        }
+    }
+    paths.sort_by_key(|x| x.0);
+    if let Some(n) = npath {
+        paths.retain(|x| x.0 <= n);
+    }
+    (paths.into_iter().map(|x| x.1).collect(), std)
+}
+
+/// Pd's search order: preference paths, -path arguments, then the standard folders.
+fn search_paths(o: &Opts) -> Vec<PathBuf> {
+    let (prefs, std) = if o.prefs { pd_prefs() } else { (vec![], true) };
+    let mut v: Vec<PathBuf> = prefs;
+    v.extend(o.paths.iter().map(|p| std::fs::canonicalize(p).unwrap_or(p.clone())));
+    if o.stdpath && std {
+        v.extend(default_paths());
+    }
+    let mut seen = std::collections::HashSet::new();
+    v.retain(|p| seen.insert(p.clone()));
+    v
 }
 
 fn default_paths() -> Vec<PathBuf> {
@@ -169,8 +222,12 @@ fn setup_gui(o: &Opts, sr: f64, gui: bool) -> (Engine, Option<gui::Gui>) {
     let mut e = Engine::new(sr, o.nin, o.nout);
     e.w.verbose = o.verbose;
     e.w.no_loadbang = o.check;
-    e.w.paths = o.paths.iter().map(|p| std::fs::canonicalize(p).unwrap_or(p.clone())).collect();
-    e.w.paths.extend(default_paths());
+    e.w.paths = search_paths(o);
+    if o.verbose {
+        for p in &e.w.paths {
+            eprintln!("search path: {}", p.display());
+        }
+    }
     let mut g = None;
     if gui {
         match gui::Gui::new(&mut e, &o.patches) {

@@ -4,6 +4,8 @@
 pub mod doc;
 pub mod draw;
 pub mod inspector;
+pub mod minimap;
+pub mod scope;
 
 use crate::atom::*;
 use crate::engine::*;
@@ -63,6 +65,9 @@ const HELP: &[&str] = &[
     "Ctrl+S        save        Ctrl+Shift+S save as     Ctrl+O open   Ctrl+N new",
     "Ctrl+W        close subpatch / patch  Ctrl+Tab     next patch    Ctrl+Q quit",
     "Ctrl+I / right-click  inspector: properties of the selected box (Enter applies, Tab next)",
+    "Ctrl+M        minimap on/off (click or drag on it to move the view)",
+    "Ctrl+K        dac~ scope on/off (bottom right)",
+    "              SCOPE / MAP / INSP / DSP / EDIT in the top bar are buttons too",
     "Ctrl+R        console history panel   wheel        scroll (Shift: sideways)",
     "              (otherwise messages pop up bottom right for 10 s)",
     "",
@@ -95,6 +100,8 @@ enum Drag {
     Value { idx: usize, y0: i32, v0: f32, moved: bool, kind: VKind },
     Draw { idx: usize, last: (i32, i32) },
     Pan { last: (i32, i32) },
+    /// dragging on the minimap
+    Map,
 }
 
 struct TextEdit {
@@ -162,6 +169,12 @@ pub struct Gui {
     /// inspector panel open; the field being edited (row, text)
     insp: bool,
     insp_edit: Option<(usize, String)>,
+    /// minimap shown; where it was last drawn (screen rect) and its transform (scale, origin)
+    minimap: bool,
+    /// dac~ scope shown (bottom right)
+    scope: bool,
+    map_rect: (i32, i32, i32, i32),
+    map_xf: (f32, f32, f32),
     last_draw: Instant,
     bang_seen: HashMap<ObjId, (f32, Instant)>,
     msg_flash: HashMap<ObjId, Instant>,
@@ -326,6 +339,10 @@ impl Gui {
             toasts: vec![],
             insp: false,
             insp_edit: None,
+            minimap: true,
+            scope: true,
+            map_rect: (0, 0, 0, 0),
+            map_xf: (0.0, 0.0, 0.0),
             last_draw: Instant::now() - FRAME,
             bang_seen: HashMap::new(),
             msg_flash: HashMap::new(),
@@ -346,6 +363,7 @@ impl Gui {
                 last: Instant::now(),
             }),
         };
+        e.w.scope_on = g.scope;
         for p in patches {
             g.open(e, p);
         }
@@ -495,11 +513,20 @@ impl Gui {
         for &i in &d.view {
             c = c.boxes[i].sub.as_deref().unwrap();
         }
-        (m.0.div_euclid(self.z) + c.scroll.0, (m.1 - TOP).div_euclid(self.z) + c.scroll.1)
+        ((m.0 - self.left()).div_euclid(self.z) + c.scroll.0, (m.1 - TOP).div_euclid(self.z) + c.scroll.1)
+    }
+
+    /// Screen x where the canvas starts (right of the inspector when it is open).
+    fn left(&self) -> i32 {
+        if self.insp {
+            PANEL_W
+        } else {
+            0
+        }
     }
 
     fn in_canvas(&self, m: (i32, i32)) -> bool {
-        m.1 >= TOP && m.1 < self.fb.h - self.con_h() && !(self.insp && m.0 >= self.fb.w - PANEL_W)
+        m.1 >= TOP && m.1 < self.fb.h - self.con_h() && m.0 >= self.left() && !self.in_minimap(m)
     }
 
     fn cv(&self) -> &CanvasD {
@@ -687,6 +714,10 @@ impl Gui {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         e.w.dsp_on.hash(&mut h);
+        if self.scope && e.w.dsp_on {
+            // the scope moves while DSP runs
+            Instant::now().hash(&mut h);
+        }
         self.console.len().hash(&mut h);
         // popups that are fading (or just expired) need a frame each
         self.toasts.len().hash(&mut h);
@@ -931,6 +962,10 @@ impl Gui {
                 }
                 self.drag = Drag::Draw { idx, last: p };
             }
+            Drag::Map => {
+                self.minimap_jump(m);
+                self.drag = Drag::Map;
+            }
             Drag::Pan { last } => {
                 let z = self.z;
                 let c = cvm(&mut self.docs, self.cur);
@@ -979,6 +1014,12 @@ impl Gui {
         self.mouse = m;
         if m.1 < TOP {
             self.bar_click(e, m);
+            return;
+        }
+        if self.in_minimap(m) && self.prompt.is_none() {
+            self.insp_commit(e);
+            self.minimap_jump(m);
+            self.drag = Drag::Map;
             return;
         }
         if self.in_panel(m) && self.prompt.is_none() {
@@ -1105,10 +1146,19 @@ impl Gui {
     }
 
     fn bar_click(&mut self, e: &mut Engine, m: (i32, i32)) {
+        let w = self.fb.w;
         if m.0 < 50 {
             self.set_edit(e, !self.edit);
-        } else if m.0 > self.fb.w - 190 && m.0 < self.fb.w - 110 {
+        } else if m.0 > w - 190 && m.0 < w - 110 {
             e.set_dsp(!e.w.dsp_on);
+        } else if m.0 > w - 248 && m.0 < w - 198 {
+            self.insp_commit(e);
+            self.insp = !self.insp;
+        } else if m.0 > w - 298 && m.0 < w - 254 {
+            self.minimap = !self.minimap;
+        } else if m.0 > w - 358 && m.0 < w - 304 {
+            self.scope = !self.scope;
+            e.w.scope_on = self.scope;
         }
     }
 
@@ -1422,6 +1472,11 @@ impl Gui {
     fn ctrl_key(&mut self, e: &mut Engine, k: Keycode, shift: bool) {
         match (k, shift) {
             (Keycode::E, false) => self.set_edit(e, !self.edit),
+            (Keycode::M, false) => self.minimap = !self.minimap,
+            (Keycode::K, false) => {
+                self.scope = !self.scope;
+                e.w.scope_on = self.scope;
+            }
             (Keycode::I, false) => {
                 self.insp_commit(e);
                 self.insp = !self.insp;
@@ -1666,11 +1721,19 @@ impl Gui {
         self.fb.no_clip();
         self.fb.clear(BG);
         let ch = self.con_h();
-        self.fb.set_clip(0, TOP, self.fb.w, self.fb.h - TOP - ch);
+        self.fb.set_clip(self.left(), TOP, self.fb.w - self.left(), self.fb.h - TOP - ch);
         let t0 = Instant::now();
         self.draw_canvas(e);
         self.prof_parts[0] += t0.elapsed();
         self.fb.no_clip();
+        if self.minimap {
+            self.draw_minimap(e);
+        } else {
+            self.map_rect = (0, 0, 0, 0);
+        }
+        if self.scope {
+            self.draw_scope(e);
+        }
         if self.insp {
             self.draw_inspector(e);
         }
@@ -1705,7 +1768,8 @@ impl Gui {
                 c = c.boxes[i].sub.as_deref().unwrap();
             }
             let s = c.scroll;
-            let tx = move |x: i32| (x - s.0) * z;
+            let ox = self.left();
+            let tx = move |x: i32| (x - s.0) * z + ox;
             let ty = move |y: i32| (y - s.1) * z + TOP;
             let geos: Vec<Option<Geo>> = (0..c.boxes.len()).map(|i| self.geo(c, i, e)).collect();
             // cords
@@ -1897,7 +1961,8 @@ impl Gui {
                             prev = Some(p);
                         }
                         let ch = self.con_h();
-                        self.fb.set_clip(0, TOP, self.fb.w, self.fb.h - TOP - ch);
+                        let l = self.left();
+                        self.fb.set_clip(l, TOP, self.fb.w - l, self.fb.h - TOP - ch);
                         let name = ab.params.first().map(|t| t.to_text()).unwrap_or_default();
                         self.font.text(&mut self.fb, x + 2 * z, ly, &name, DIM, z);
                         ly += LH * z;
@@ -2047,6 +2112,16 @@ impl Gui {
             crumbs = format!("[{}/{}] {}", self.cur + 1, self.docs.len(), crumbs);
         }
         self.font.text(&mut self.fb, 52, ty, &crumbs, FG, 1);
+        // toggles: minimap, inspector
+        for (x, bw, label, on) in [(w - 358, 54, "SCOPE", self.scope), (w - 298, 44, "MAP", self.minimap), (w - 248, 50, "INSP", self.insp)] {
+            if on {
+                self.fb.fill(x, 3, bw, TOP - 6, SEL);
+            } else {
+                self.fb.rect(x, 3, bw, TOP - 6, BAR_LINE, 1);
+            }
+            let tx = x + (bw - label.len() as i32 * CW) / 2;
+            self.font.text(&mut self.fb, tx, ty, label, if on { BADGE_TEXT } else { DIM }, 1);
+        }
         let (ds, dc) = if e.w.dsp_on { ("DSP ON ", ON) } else { ("DSP OFF", DIM) };
         self.fb.fill(w - 190, 3, 80, TOP - 6, dc);
         self.font.text(&mut self.fb, w - 186, ty, ds, BADGE_TEXT, 1);
@@ -2072,7 +2147,8 @@ impl Gui {
     fn draw_toasts(&mut self) {
         let (w, h) = (self.fb.w, self.fb.h);
         let maxc = ((w * 6 / 10 - 16) / CW).max(10) as usize;
-        let mut y = h - 8;
+        // stack above the scope when it is showing
+        let mut y = self.scope_rect().map(|r| r.1 - 6).unwrap_or(h - 8);
         let toasts = self.toasts.clone();
         for (text, t0) in toasts.iter().rev() {
             let age = t0.elapsed();
@@ -2092,7 +2168,7 @@ impl Gui {
             if y < TOP + 4 {
                 break;
             }
-            let x = w - bw - 8 - if self.insp { PANEL_W } else { 0 };
+            let x = w - bw - 8;
             let err = text.starts_with("error");
             self.fb.fill_alpha(x, y, bw, bh, rgb(28, 28, 28), 0.92 * a);
             let edge = if err { ERR } else { BAR_LINE };

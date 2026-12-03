@@ -1,4 +1,4 @@
-//! The inspector: a properties panel docked on the right (Pd's "Properties" dialogs).
+//! The inspector: a properties panel docked on the left (Pd's "Properties" dialogs).
 //! It shows the selected box; values are edited in place and applied to the running patch.
 
 use super::*;
@@ -508,10 +508,15 @@ impl Gui {
     }
 
     pub(super) fn in_panel(&self, m: (i32, i32)) -> bool {
-        self.insp && m.0 >= self.fb.w - PANEL_W && m.1 >= TOP && m.1 < self.fb.h - self.con_h()
+        self.insp && m.0 < PANEL_W && m.1 >= TOP && m.1 < self.fb.h - self.con_h()
     }
 
     pub(super) fn insp_click(&mut self, e: &mut Engine, m: (i32, i32)) {
+        if m.1 < TOP + HEAD_H && m.0 >= PANEL_W - 30 {
+            self.insp_commit(e);
+            self.insp = false;
+            return;
+        }
         let row = (m.1 - TOP - HEAD_H).div_euclid(ROW_H);
         if m.1 < TOP + HEAD_H || row < 0 {
             self.insp_commit(e);
@@ -569,13 +574,16 @@ impl Gui {
 
     pub(super) fn draw_inspector(&mut self, e: &Engine) {
         let (w, h) = (self.fb.w, self.fb.h);
-        let x0 = w - PANEL_W;
+        let x0 = 0;
+        let _ = w;
         let bottom = h - self.con_h();
         self.fb.fill(x0, TOP, PANEL_W, bottom - TOP, rgb(16, 16, 16));
-        self.fb.fill(x0, TOP, 1, bottom - TOP, BAR_LINE);
+        self.fb.fill(x0 + PANEL_W - 1, TOP, 1, bottom - TOP, BAR_LINE);
         let (title, fields) = self.insp_fields(e);
         self.font.text(&mut self.fb, x0 + 10, TOP + 7, &format!("Inspector  {}", title), SEL, 1);
-        self.fb.fill(x0 + 1, TOP + HEAD_H - 3, PANEL_W - 1, 1, BAR_LINE);
+        // close button
+        self.font.text(&mut self.fb, PANEL_W - 22, TOP + 7, "x", DIM, 1);
+        self.fb.fill(x0, TOP + HEAD_H - 3, PANEL_W - 1, 1, BAR_LINE);
         let vx = x0 + LABEL_W;
         let vw = PANEL_W - LABEL_W - 10;
         let cols = ((vw - 10) / CW).max(1) as usize;
