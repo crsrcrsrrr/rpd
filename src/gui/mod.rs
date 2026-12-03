@@ -728,6 +728,34 @@ impl Gui {
                 self.shift = false;
             }
             "type" => self.text_input(e, rest),
+            // `sdl ctrl+1`: push the events a real keypress makes (KeyDown + TextInput)
+            // through SDL's queue with the modifier held; `sdlmods` releases it
+            "sdl" => {
+                let ctrl = rest.starts_with("ctrl+");
+                let name = rest.trim_start_matches("ctrl+");
+                // SAFETY: plain SDL state call on the thread that owns SDL
+                unsafe { sdl2::sys::SDL_SetModState(if ctrl { sdl2::sys::SDL_Keymod::KMOD_LCTRL } else { sdl2::sys::SDL_Keymod::KMOD_NONE }) };
+                if let (Some(k), Ok(ev)) = (Keycode::from_name(name), self._sdl.event()) {
+                    let _ = &ev;
+                    let keymod = if ctrl { Mod::LCTRLMOD } else { Mod::NOMOD };
+                    let wid = self.canvas.window().id();
+                    let _ = ev.push_event(Event::KeyDown { timestamp: 0, window_id: wid, keycode: Some(k), scancode: None, keymod, repeat: false });
+                    // the sdl2 crate can't push text events, so build the raw one
+                    // SAFETY: zeroed SDL_Event union filled in as an SDL_TextInputEvent
+                    unsafe {
+                        let mut raw: sdl2::sys::SDL_Event = std::mem::zeroed();
+                        raw.text.type_ = sdl2::sys::SDL_EventType::SDL_TEXTINPUT as u32;
+                        raw.text.windowID = wid;
+                        for (i, b) in name.bytes().take(31).enumerate() {
+                            raw.text.text[i] = b as std::os::raw::c_char;
+                        }
+                        if sdl2::sys::SDL_PushEvent(&mut raw) < 0 {
+                            e.w.error("script: SDL_PushEvent failed");
+                        }
+                    }
+                }
+            }
+            "sdlmods" => unsafe { sdl2::sys::SDL_SetModState(sdl2::sys::SDL_Keymod::KMOD_NONE) },
             "click" | "ctrlclick" | "dclick" | "shiftclick" => {
                 let p = (at(0), at(1));
                 self.motion(e, p);
@@ -803,7 +831,16 @@ impl Gui {
                 c.scroll.0 += dx * 30;
                 c.scroll.1 += dy * 30;
             }
-            Event::TextInput { text, .. } => self.text_input(e, &text),
+            Event::TextInput { text, .. } => {
+                // SDL also delivers the character of a Ctrl shortcut (Ctrl+1 types "1"):
+                // drop text typed with Ctrl held, unless Alt is too (AltGr layouts)
+                let km = Mod::from_bits_truncate(self.mod_state());
+                let ctrl = km.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD | Mod::LGUIMOD | Mod::RGUIMOD);
+                let alt = km.intersects(Mod::LALTMOD | Mod::RALTMOD | Mod::MODEMOD);
+                if !ctrl || alt {
+                    self.text_input(e, &text);
+                }
+            }
             Event::KeyDown { keycode: Some(k), keymod, .. } => self.key(e, k, keymod),
             _ => {}
         }
