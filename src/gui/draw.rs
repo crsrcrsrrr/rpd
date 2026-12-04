@@ -138,6 +138,32 @@ impl Fb {
             }
         }
     }
+    /// A diamond centred on (cx, cy) with half-width `hw` and half-height `hh`; filled with
+    /// coverage-weighted edges, or outlined with 1 px lines.
+    pub fn diamond(&mut self, cx: f32, cy: f32, hw: f32, hh: f32, c: Color, filled: bool) {
+        if filled {
+            for row in (cy - hh).floor() as i32..(cy + hh).ceil() as i32 {
+                let yy = row as f32 + 0.5;
+                let half = hw * (1.0 - (yy - cy).abs() / hh);
+                if half <= 0.0 {
+                    continue;
+                }
+                let (l, r) = (cx - half, cx + half);
+                for px in l.floor() as i32..=r.ceil() as i32 {
+                    let cov = ((px as f32 + 1.0).min(r) - (px as f32).max(l)).clamp(0.0, 1.0);
+                    self.blend(px, row, c, cov);
+                }
+            }
+        } else {
+            // pixel centres are at integers for line(): shift by half a pixel
+            let (x, y) = (cx - 0.5, cy - 0.5);
+            let p = [(x, y - hh), (x + hw, y), (x, y + hh), (x - hw, y)];
+            for k in 0..4 {
+                let (a, b) = (p[k], p[(k + 1) % 4]);
+                self.line(a.0, a.1, b.0, b.1, c, 1.0);
+            }
+        }
+    }
     pub fn circle(&mut self, cx: f32, cy: f32, r: f32, c: Color, filled: bool, wd: f32) {
         let ext = r + wd + 1.0;
         for y in (cy - ext).floor() as i32..=(cy + ext).ceil() as i32 {

@@ -133,7 +133,7 @@ impl CanvasD {
 // ------------------------------------------------------------------ text
 
 /// Split file text into records at unescaped semicolons (raw text, without the `;`).
-fn split_raw(src: &str) -> Vec<String> {
+pub fn split_raw(src: &str) -> Vec<String> {
     // trim, but keep a space that ends in an escape (`symbol \ ;`)
     fn tidy(s: &str) -> String {
         let t = s.trim_matches(|c: char| c.is_ascii_whitespace());
@@ -975,6 +975,138 @@ impl CanvasD {
     }
 }
 
+/// What a box is, apart from where it is: boxes with equal keys can keep their engine objects.
+fn box_key(b: &BoxD) -> String {
+    if b.kind == Kind::Sub {
+        let name = b.sub.as_ref().and_then(|s| s.header.get(4)).map(|a| a.to_text()).unwrap_or_default();
+        return format!("sub {} {}", b.text, name);
+    }
+    let light = BoxD {
+        kind: b.kind,
+        x: 0,
+        y: 0,
+        text: b.text.clone(),
+        width: None,
+        width_rec: false,
+        extra: b.extra.iter().filter(|r| *r != WIDTH_MARK).cloned().collect(),
+        params: b.params.clone(),
+        data: vec![],
+        had_data: false,
+        sub: None,
+        inst: Inst::default(),
+    };
+    let mut out = String::new();
+    save_box(&light, &mut out);
+    out
+}
+
+/// For each item of `b`, the matching item of `a` (longest common subsequence; the common
+/// prefix and suffix are matched first so local edits stay cheap).
+fn match_lcs(a: &[String], b: &[String]) -> Vec<Option<usize>> {
+    let mut m = vec![None; b.len()];
+    let mut pre = 0;
+    while pre < a.len() && pre < b.len() && a[pre] == b[pre] {
+        m[pre] = Some(pre);
+        pre += 1;
+    }
+    let mut suf = 0;
+    while suf < a.len() - pre && suf < b.len() - pre && a[a.len() - 1 - suf] == b[b.len() - 1 - suf] {
+        m[b.len() - 1 - suf] = Some(a.len() - 1 - suf);
+        suf += 1;
+    }
+    let (a2, b2) = (&a[pre..a.len() - suf], &b[pre..b.len() - suf]);
+    let (n, k) = (a2.len(), b2.len());
+    if n == 0 || k == 0 {
+        return m;
+    }
+    // t[i][j] = LCS length of a2[i..], b2[j..]
+    let w = k + 1;
+    let mut t = vec![0u32; (n + 1) * w];
+    for i in (0..n).rev() {
+        for j in (0..k).rev() {
+            t[i * w + j] = if a2[i] == b2[j] { t[(i + 1) * w + j + 1] + 1 } else { t[(i + 1) * w + j].max(t[i * w + j + 1]) };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < k {
+        if a2[i] == b2[j] {
+            m[pre + j] = Some(pre + i);
+            i += 1;
+            j += 1;
+        } else if t[(i + 1) * w + j] >= t[i * w + j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    m
+}
+
+/// Turn the live canvas `cur` into `tgt` (a parsed snapshot) with as little engine work as
+/// possible: boxes that are the same apart from position keep their objects and state;
+/// subpatches are morphed recursively; the rest is deleted or created; cords are rewired.
+pub fn morph(e: &mut Engine, cur: &mut CanvasD, tgt: CanvasD) {
+    for &cn in &cur.conns {
+        disconnect_engine(e, &cur.boxes, cn);
+    }
+    let ka: Vec<String> = cur.boxes.iter().map(box_key).collect();
+    let kb: Vec<String> = tgt.boxes.iter().map(box_key).collect();
+    let m = match_lcs(&ka, &kb);
+    let mut used = vec![false; ka.len()];
+    for i in m.iter().flatten() {
+        used[*i] = true;
+    }
+    let mut old: Vec<Option<BoxD>> = std::mem::take(&mut cur.boxes).into_iter().map(Some).collect();
+    // delete first, so names (arrays, receives) are free before anything is created
+    for (i, o) in old.iter_mut().enumerate() {
+        if !used[i] {
+            if let Some(mut b) = o.take() {
+                uninst_box(e, &mut b);
+            }
+        }
+    }
+    let mut boxes: Vec<BoxD> = vec![];
+    let mut fresh = vec![];
+    for (j, tb) in tgt.boxes.into_iter().enumerate() {
+        match m[j].and_then(|i| old[i].take()) {
+            Some(mut b) => {
+                b.x = tb.x;
+                b.y = tb.y;
+                b.width = tb.width;
+                b.width_rec = tb.width_rec;
+                b.extra = tb.extra;
+                if let (Some(s), Some(ts)) = (b.sub.as_mut(), tb.sub) {
+                    morph(e, s, *ts);
+                    let (ins, outs) = update_ports(e, s);
+                    b.inst.ins = ins.into_iter().map(|x| (x, 0)).collect();
+                    b.inst.outs = outs.into_iter().map(|x| (x, 0)).collect();
+                }
+                boxes.push(b);
+            }
+            None => {
+                boxes.push(tb);
+                fresh.push(boxes.len() - 1);
+            }
+        }
+    }
+    cur.boxes = boxes;
+    for i in fresh {
+        cur.inst_fresh(e, i);
+    }
+    cur.header = tgt.header;
+    cur.pre = tgt.pre;
+    cur.post = tgt.post;
+    cur.lead = tgt.lead;
+    cur.conns.clear();
+    for cn in tgt.conns {
+        if connect_engine(e, &cur.boxes, cn, false) {
+            cur.conns.push(cn);
+        }
+    }
+    update_ports(e, cur);
+    e.w.dsp_dirty = true;
+}
+
 pub fn canvas_at<'a>(root: &'a mut CanvasD, path: &[usize]) -> &'a mut CanvasD {
     let mut c = root;
     for &i in path {
@@ -1013,6 +1145,28 @@ mod tests {
                 out.push(p);
             }
         }
+    }
+
+    /// Morphing keeps the objects of unchanged boxes and wires the target's cords.
+    #[test]
+    fn morph_keeps_objects() {
+        let a = "#N canvas 0 50 450 300 12;\n#X obj 10 10 f 3;\n#X obj 10 40 + 1;\n#X obj 10 70 print x;\n#X connect 0 0 1 0;\n";
+        let b = "#N canvas 0 50 450 300 12;\n#X obj 50 10 f 3;\n#X obj 10 70 print x;\n#X obj 10 40 * 2;\n#X connect 0 0 2 0;\n#X connect 2 0 1 0;\n";
+        let mut e = Engine::new(48000.0, 0, 0);
+        let mut c = parse(a).unwrap();
+        start_root(&mut e, &mut c, Path::new("/tmp/x.pd"));
+        instantiate(&mut e, &mut c, 0);
+        let (f_id, print_id) = (c.boxes[0].inst.main, c.boxes[2].inst.main);
+        morph(&mut e, &mut c, parse(b).unwrap());
+        assert_eq!(c.boxes.len(), 3);
+        assert_eq!(c.boxes[0].inst.main, f_id);
+        assert_eq!(c.boxes[0].x, 50);
+        assert_eq!(c.boxes[1].inst.main, print_id);
+        assert_eq!(c.boxes[2].text, "* 2");
+        assert_eq!(c.conns, vec![(0, 0, 2, 0), (2, 0, 1, 0)]);
+        let mut out = String::new();
+        save_canvas(&c, &mut out);
+        assert_eq!(out, b);
     }
 
     /// Every patch under RPD_ROUNDTRIP_DIR (default tests/patches) saves back to the same records.

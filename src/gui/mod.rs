@@ -2,6 +2,7 @@
 //! edit and run modes.  It runs on the engine thread, between scheduler ticks.
 
 pub mod doc;
+pub mod history;
 pub mod draw;
 pub mod inspector;
 pub mod minimap;
@@ -71,6 +72,9 @@ const HELP: &[&str] = &[
     "top bar path  click a parent to go out, a subpatch chip to go in",
     "diamond       top right: hollow = saved, filled = unsaved changes (click to save)",
     "Ctrl+R        console history panel   wheel        scroll (Shift: sideways)",
+    "Ctrl+Z        undo     Ctrl+Shift+Z / Ctrl+Y redo   (every edit is kept in a history tree)",
+    "Ctrl+H        history panel: click a state to go there, a branch tag to switch branch",
+    "Ctrl+B        new branch at this state (editing after an undo forks a branch by itself)",
     "              (otherwise messages pop up bottom right for 10 s)",
     "",
     "run mode: click messages, bangs, toggles, subpatches; drag numbers and sliders;",
@@ -83,6 +87,26 @@ struct DocFile {
     view: Vec<usize>,
     dirty: bool,
     untitled: bool,
+    hist: history::History,
+}
+
+/// The history for a freshly loaded document: the one saved next to it if it ends where the
+/// file is (or holds the file's state somewhere), else a new one.
+fn load_history(path: &Path, root: &CanvasD) -> history::History {
+    let mut text = String::new();
+    save_canvas(root, &mut text);
+    let Some(mut h) = history::History::read(&history::History::path_for(path)) else { return history::History::new(text) };
+    if h.head_text() != text {
+        match h.nodes.iter().rposition(|n| n.text == text) {
+            Some(n) => h.set_head(n),
+            None => {
+                let label = history::describe(h.head_text(), &text);
+                h.commit(text, format!("on disk: {}", label), vec![]);
+            }
+        }
+    }
+    h.saved = Some(h.head);
+    h
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -117,6 +141,7 @@ struct TextEdit {
 enum PromptKind {
     SaveAs,
     Open,
+    Branch,
 }
 
 struct Geo {
@@ -195,6 +220,12 @@ pub struct Gui {
     sig: u64,
     /// clickable parts of the top bar's path: (x0, x1, target view)
     crumbs: Vec<(i32, i32, Vec<usize>)>,
+    /// history panel shown
+    hist: bool,
+    /// branch tags drawn in the history panel: (x, y, w, branch)
+    hist_tags: Vec<(i32, i32, i32, usize)>,
+    /// an input that may have edited the patch arrived: check for a new history node
+    hist_pend: bool,
 }
 
 /// Test hook: RPD_GUI_SCRIPT=<file> drives the editor from a list of commands
@@ -367,6 +398,9 @@ impl Gui {
             dirty: true,
             sig: 0,
             crumbs: vec![],
+            hist: false,
+            hist_tags: vec![],
+            hist_pend: false,
             script: std::env::var("RPD_GUI_SCRIPT").ok().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| Script {
                 lines: t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect(),
                 pos: 0,
@@ -390,7 +424,8 @@ impl Gui {
         let p = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(p) };
         match doc::open(e, &p) {
             Ok(root) => {
-                self.docs.push(DocFile { path: p, root, view: vec![], dirty: false, untitled: false });
+                let hist = load_history(&p, &root);
+                self.docs.push(DocFile { path: p, root, view: vec![], dirty: false, untitled: false, hist });
                 self.switch(self.docs.len() - 1);
             }
             Err(err) => e.w.error(&err),
@@ -403,7 +438,10 @@ impl Gui {
         let mut root = CanvasD::new_root();
         start_root(e, &mut root, &path);
         instantiate(e, &mut root, 0);
-        self.docs.push(DocFile { path, root, view: vec![], dirty: false, untitled: true });
+        let mut text = String::new();
+        save_canvas(&root, &mut text);
+        let hist = history::History::new(text);
+        self.docs.push(DocFile { path, root, view: vec![], dirty: false, untitled: true, hist });
         self.switch(self.docs.len() - 1);
         self.edit = true;
     }
@@ -423,6 +461,7 @@ impl Gui {
     }
 
     fn save(&mut self, e: &mut Engine, path: Option<PathBuf>) {
+        self.hist_check();
         let d = &mut self.docs[self.cur];
         if let Some(p) = path {
             let ec = d.root.ec;
@@ -439,9 +478,18 @@ impl Gui {
         collect_state(e, &mut d.root);
         let mut text = String::new();
         save_canvas(&d.root, &mut text);
-        match std::fs::write(&d.path, text) {
+        match std::fs::write(&d.path, &text) {
             Ok(()) => {
                 d.dirty = false;
+                // the head is what's on disk now (with fresh savestate records and window size)
+                // (user edits were committed before; this only adds savestate records/window size)
+                let h = d.hist.head;
+                d.hist.nodes[h].text = text;
+                d.hist.saved = Some(d.hist.head);
+                let hp = history::History::path_for(&d.path);
+                if let Err(err) = d.hist.write(&hp) {
+                    e.w.error(&format!("{}: {}", hp.display(), err));
+                }
                 e.w.post(&format!("saved to: {}", d.path.display()));
             }
             Err(err) => e.w.error(&format!("{}: {}", d.path.display(), err)),
@@ -699,9 +747,13 @@ impl Gui {
         }
         if self.script.is_some() {
             self.run_script(e);
+            self.hist_pend = true;
             if self.quit {
                 return false;
             }
+        }
+        if std::mem::take(&mut self.hist_pend) {
+            self.hist_check();
         }
         if self.last_draw.elapsed() >= FRAME {
             let sig = self.signature(e);
@@ -905,7 +957,9 @@ impl Gui {
                 if matches!(mouse_btn, MouseButton::Left | MouseButton::Middle) {
                     self.up(e, (x, y));
                 }
+                self.hist_pend = true;
             }
+            Event::MouseWheel { y, .. } if self.in_history(self.mouse) => self.history_wheel(-y),
             Event::MouseWheel { x, y, .. } => {
                 let km = Mod::from_bits_truncate(self.mod_state());
                 let (dx, dy) = if km.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD) { (-y, 0) } else { (x, -y) };
@@ -923,7 +977,10 @@ impl Gui {
                     self.text_input(e, &text);
                 }
             }
-            Event::KeyDown { keycode: Some(k), keymod, .. } => self.key(e, k, keymod),
+            Event::KeyDown { keycode: Some(k), keymod, .. } => {
+                self.key(e, k, keymod);
+                self.hist_pend = true;
+            }
             _ => {}
         }
     }
@@ -1026,6 +1083,10 @@ impl Gui {
         self.mouse = m;
         if m.1 < TOP {
             self.bar_click(e, m);
+            return;
+        }
+        if self.in_history(m) && self.prompt.is_none() {
+            self.history_click(e, m);
             return;
         }
         if self.in_minimap(m) && self.prompt.is_none() {
@@ -1181,6 +1242,8 @@ impl Gui {
             self.insp = !self.insp;
         } else if m.0 > w - 298 && m.0 < w - 254 {
             self.minimap = !self.minimap;
+        } else if m.0 > w - 414 && m.0 < w - 364 {
+            self.hist = !self.hist;
         } else if m.0 > w - 358 && m.0 < w - 304 {
             self.scope = !self.scope;
             e.w.scope_on = self.scope;
@@ -1497,6 +1560,13 @@ impl Gui {
     fn ctrl_key(&mut self, e: &mut Engine, k: Keycode, shift: bool) {
         match (k, shift) {
             (Keycode::E, false) => self.set_edit(e, !self.edit),
+            (Keycode::Z, false) => self.undo(e),
+            (Keycode::Z, true) | (Keycode::Y, false) => self.redo(e),
+            (Keycode::H, false) => self.hist = !self.hist,
+            (Keycode::B, false) => {
+                self.hist_check();
+                self.start_prompt(PromptKind::Branch);
+            }
             (Keycode::M, false) => self.minimap = !self.minimap,
             (Keycode::K, false) => {
                 self.scope = !self.scope;
@@ -1597,12 +1667,20 @@ impl Gui {
         let text = match kind {
             PromptKind::SaveAs => d.path.display().to_string(),
             PromptKind::Open => format!("{}/", dir),
+            PromptKind::Branch => String::new(),
         };
         self.prompt = Some((kind, text));
     }
 
     fn run_prompt(&mut self, e: &mut Engine, kind: PromptKind, text: &str) {
         if text.is_empty() {
+            return;
+        }
+        if kind == PromptKind::Branch {
+            if let Err(err) = self.docs[self.cur].hist.new_branch(text) {
+                e.w.error(&err);
+            }
+            self.hist = true;
             return;
         }
         let mut p = if let Some(rest) = text.strip_prefix("~/") {
@@ -1621,6 +1699,7 @@ impl Gui {
                 self.save(e, Some(p));
             }
             PromptKind::Open => self.open(e, &p),
+            PromptKind::Branch => {}
         }
     }
 
@@ -1761,6 +1840,9 @@ impl Gui {
         }
         if self.insp {
             self.draw_inspector(e);
+        }
+        if self.hist {
+            self.draw_history();
         }
         self.draw_bar(e);
         if self.show_console {
@@ -2114,6 +2196,7 @@ impl Gui {
             let label = match kind {
                 PromptKind::SaveAs => "save as: ",
                 PromptKind::Open => "open: ",
+                PromptKind::Branch => "new branch at this state: ",
             };
             let s = format!("{}{}_", label, text);
             self.font.text(&mut self.fb, 6, ty, &s, SEL, 1);
@@ -2122,9 +2205,9 @@ impl Gui {
         let (mode, mc) = if self.edit { ("EDIT", SEL) } else { ("RUN ", DIM) };
         self.fb.fill(3, 3, 40, TOP - 6, mc);
         self.font.text(&mut self.fb, 9, ty, mode, BADGE_TEXT, 1);
-        self.draw_crumbs(w - 366, ty);
+        self.draw_crumbs(w - 422, ty);
         // toggles: minimap, inspector
-        for (x, bw, label, on) in [(w - 358, 54, "SCOPE", self.scope), (w - 298, 44, "MAP", self.minimap), (w - 248, 50, "INSP", self.insp)] {
+        for (x, bw, label, on) in [(w - 414, 50, "HIST", self.hist), (w - 358, 54, "SCOPE", self.scope), (w - 298, 44, "MAP", self.minimap), (w - 248, 50, "INSP", self.insp)] {
             if on {
                 self.fb.fill(x, 3, bw, TOP - 6, SEL);
             } else {
@@ -2143,26 +2226,12 @@ impl Gui {
 
     /// The save indicator: a 1:2 diamond, hollow when saved, filled when there are unsaved changes.
     fn draw_save_mark(&mut self, x: i32, dirty: bool) {
-        let (hw, hh) = (4.0f32, 8.0f32);
-        let cx = x as f32 + hw + 0.5;
+        let cx = x as f32 + 4.5;
         let cy = TOP as f32 / 2.0;
         if dirty {
-            for row in 0..(2.0 * hh) as i32 {
-                let yy = cy - hh + row as f32 + 0.5;
-                let half = hw * (1.0 - (yy - cy).abs() / hh);
-                // coverage-weighted span so the slanted edges stay smooth
-                let (l, r) = (cx - half, cx + half);
-                for px in l.floor() as i32..=r.ceil() as i32 {
-                    let cov = ((px as f32 + 1.0).min(r) - (px as f32).max(l)).clamp(0.0, 1.0);
-                    self.fb.fill_alpha(px, yy as i32, 1, 1, SEL, cov);
-                }
-            }
+            self.fb.diamond(cx, cy, 4.0, 8.0, SEL, true);
         } else {
-            let p = [(cx, cy - hh), (cx + hw, cy), (cx, cy + hh), (cx - hw, cy)];
-            for k in 0..4 {
-                let (a, b) = (p[k], p[(k + 1) % 4]);
-                self.fb.line(a.0, a.1, b.0, b.1, DIM, 1.0);
-            }
+            self.fb.diamond(cx, cy, 4.0, 8.0, DIM, false);
         }
     }
 
