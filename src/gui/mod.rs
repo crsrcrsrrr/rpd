@@ -4,6 +4,7 @@
 pub mod doc;
 pub mod gauges;
 pub mod history;
+pub mod hover;
 pub mod route;
 pub mod draw;
 pub mod inspector;
@@ -238,6 +239,8 @@ pub struct Gui {
     gauges: gauges::Gauges,
     /// route cords around boxes (Ctrl+J)
     routing: bool,
+    /// the box the pointer rests on (for the hover card)
+    hover: Option<hover::Hover>,
     /// (layout key, path of each cord) for the shown canvas
     routes: std::cell::RefCell<(u64, std::rc::Rc<Vec<Vec<(i32, i32)>>>)>,
 }
@@ -420,6 +423,7 @@ impl Gui {
             inner_draw: false,
             gauges: gauges::Gauges::default(),
             routing: true,
+            hover: None,
             routes: std::cell::RefCell::new((0, std::rc::Rc::new(vec![]))),
             script: std::env::var("RPD_GUI_SCRIPT").ok().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| Script {
                 lines: t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect(),
@@ -848,6 +852,7 @@ impl Gui {
             Instant::now().hash(&mut h);
         }
         self.console.len().hash(&mut h);
+        self.hover_ready().hash(&mut h);
         // popups that are fading (or just expired) need a frame each
         self.toasts.len().hash(&mut h);
         if !self.show_console && self.toasts.iter().any(|t| t.1.elapsed() > TOAST_LIFE - TOAST_FADE) {
@@ -1109,6 +1114,8 @@ impl Gui {
                 self.drag = Drag::Pan { last: (last.0 + (m.0 - last.0) / z * z, last.1 + (m.1 - last.1) / z * z) };
             }
             Drag::None => {
+                let hit = if self.in_canvas(m) && !self.in_panel(m) && !self.in_history(m) { self.hit_box(self.cv(), p, e) } else { None };
+                self.track_hover(hit);
                 // hover cursor
                 let c = self.cv();
                 let k = if !self.in_canvas(m) {
@@ -1147,6 +1154,7 @@ impl Gui {
 
     fn down(&mut self, e: &mut Engine, m: (i32, i32), clicks: u8, ctrl: bool) {
         self.mouse = m;
+        self.hover = None;
         if m.1 < TOP {
             self.bar_click(e, m);
             return;
@@ -2014,6 +2022,7 @@ impl Gui {
         if self.hist {
             self.draw_history();
         }
+        self.draw_hover(e);
         self.draw_bar(e);
         if self.show_console {
             self.draw_console();
