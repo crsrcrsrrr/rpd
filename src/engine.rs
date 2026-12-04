@@ -520,6 +520,9 @@ impl Engine {
     pub fn is_sig_out(&self, id: ObjId, outlet: usize) -> bool {
         outlet < self.info[id].sig_out
     }
+    pub fn is_sig_in(&self, id: ObjId, inlet: usize) -> bool {
+        inlet < self.info[id].sig_in
+    }
 
     /// Delete one object and every connection to or from it.
     pub fn delete_obj(&mut self, id: ObjId) {

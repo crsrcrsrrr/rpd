@@ -2077,15 +2077,27 @@ impl Gui {
             _ => {}
         }
         if iolets {
+            // control inlets/outlets are solid tabs; signal ones are two lines (the box
+            // edge and a second line one pixel inside it)
             for k in 0..g.nin {
                 let ix = tx(g.io_x(k, g.nin));
-                self.fb.fill(ix, y, IOW * z, IOH * z - (z - 1), col);
+                let sig = b.inst.ins.get(k).map(|&(id, i)| e.obj_ref(id).is_some() && e.is_sig_in(id, i)).unwrap_or(false);
+                if sig {
+                    self.fb.fill(ix, y, IOW * z, z, col);
+                    self.fb.fill(ix, y + 2 * z, IOW * z, z, col);
+                } else {
+                    self.fb.fill(ix, y, IOW * z, 2 * z, col);
+                }
             }
             for k in 0..g.nout {
                 let ox = tx(g.io_x(k, g.nout));
                 let sig = b.inst.outs.get(k).map(|&(id, o)| e.obj_ref(id).is_some() && e.is_sig_out(id, o)).unwrap_or(false);
-                let hh = if sig { IOH * z } else { (IOH - 1) * z };
-                self.fb.fill(ox, y + h - hh, IOW * z, hh, col);
+                if sig {
+                    self.fb.fill(ox, y + h - z, IOW * z, z, col);
+                    self.fb.fill(ox, y + h - 3 * z, IOW * z, z, col);
+                } else {
+                    self.fb.fill(ox, y + h - 2 * z, IOW * z, 2 * z, col);
+                }
             }
         }
     }
