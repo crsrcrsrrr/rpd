@@ -1,6 +1,8 @@
-//! The file sidebar (FILES / Ctrl+Shift+F): browse folders, open patches, audition sound
-//! files and convert them to WAV -- the formats Pd can't read (MP3, FLAC, Ogg, M4A ...),
-//! and any sound file to another sample rate.
+//! The sidebar, two tabs:
+//! - FILES (Ctrl+Shift+F): browse folders, open patches, audition sound files and convert
+//!   them to WAV -- the formats Pd can't read (MP3, FLAC, Ogg, M4A ...), and any sound
+//!   file to another sample rate.
+//! - OBJ (Ctrl+Shift+O): every object class rpd has; click to place one, ? for its help.
 
 use super::*;
 use crate::sound::{self, Sound};
@@ -12,6 +14,7 @@ pub const SIDE_W: i32 = 250;
 const ROW: i32 = LH + 6;
 const HEAD: i32 = 2 * ROW + 6;
 const CONV_W: i32 = 40;
+const HELP_W: i32 = 22;
 /// sample rates the converter offers; None = keep the file's
 const RATES: &[Option<u32>] = &[None, Some(44100), Some(48000), Some(88200), Some(96000), Some(22050)];
 
@@ -29,9 +32,25 @@ struct Entry {
     kind: Kind,
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Hash)]
+pub enum Tab {
+    #[default]
+    Files,
+    Objects,
+}
+
+/// A row of the object list: a group heading, or a class.
+enum ORow {
+    Head(&'static str),
+    Class(String),
+}
+
 #[derive(Default)]
 pub struct Browser {
     pub open: bool,
+    pub tab: Tab,
+    objs: Vec<ORow>,
+    oscroll: usize,
     dir: PathBuf,
     entries: Vec<Entry>,
     scroll: usize,
@@ -94,6 +113,36 @@ impl Gui {
         self.files.open && m.0 < SIDE_W && m.1 >= self.top() && m.1 < self.fb.h - self.con_h()
     }
 
+    /// FILES / OBJ: open the sidebar on that tab, or close it if it's showing it already.
+    pub(super) fn sidebar(&mut self, e: &mut Engine, tab: Tab) {
+        if self.files.open && self.files.tab != tab {
+            self.files.tab = tab;
+        } else {
+            self.browser_toggle(e);
+            self.files.tab = tab;
+        }
+        if tab == Tab::Objects && self.files.objs.is_empty() {
+            self.list_objects(e);
+        }
+    }
+
+    fn list_objects(&mut self, e: &Engine) {
+        const GUIS: &[&str] = &["bng", "tgl", "nbx", "hsl", "vsl", "hradio", "vradio", "hdl", "vdl", "vu", "cnv", "knob", "floatatom", "symbolatom", "listbox", "hslider", "vslider", "toggle", "bang", "my_numbox", "my_canvas"];
+        let mut names: Vec<String> = e.registry.keys().map(|k| k.to_string()).collect();
+        names.sort_by_key(|n| n.to_lowercase());
+        let mut rows = vec![];
+        for (head, pick) in [("GUI", 0), ("control", 1), ("signal ~", 2)] {
+            rows.push(ORow::Head(head));
+            for n in &names {
+                let g = if GUIS.contains(&n.as_str()) { 0 } else if n.ends_with('~') { 2 } else { 1 };
+                if g == pick {
+                    rows.push(ORow::Class(n.clone()));
+                }
+            }
+        }
+        self.files.objs = rows;
+    }
+
     pub(super) fn browser_toggle(&mut self, e: &mut Engine) {
         self.files.open = !self.files.open;
         if self.files.open {
@@ -119,6 +168,11 @@ impl Gui {
     }
 
     pub(super) fn browser_wheel(&mut self, dy: i32) {
+        if self.files.tab == Tab::Objects {
+            let max = self.files.objs.len().saturating_sub(self.rows_shown());
+            self.files.oscroll = (self.files.oscroll as i64 + dy as i64 * 3).clamp(0, max as i64) as usize;
+            return;
+        }
         let max = self.files.entries.len().saturating_sub(self.rows_shown());
         self.files.scroll = (self.files.scroll as i64 + dy as i64 * 3).clamp(0, max as i64) as usize;
     }
@@ -168,6 +222,20 @@ impl Gui {
 
     pub(super) fn browser_click(&mut self, e: &mut Engine, m: (i32, i32)) {
         let y = m.1 - self.top();
+        if self.files.tab == Tab::Objects {
+            if y < HEAD {
+                return;
+            }
+            let k = ((y - HEAD) / ROW) as usize + self.files.oscroll;
+            let Some(ORow::Class(n)) = self.files.objs.get(k) else { return };
+            let n = n.clone();
+            if m.0 >= SIDE_W - HELP_W - 6 {
+                self.open_help(e, &n);
+            } else {
+                self.place_obj(e, &n);
+            }
+            return;
+        }
         if y < ROW {
             // header: the rate selector cycles
             if m.0 >= SIDE_W / 2 {
@@ -221,11 +289,61 @@ impl Gui {
         self.files.jobs.push((src, rx));
     }
 
+    /// Open the help patch for class `name` from the Pd installation.
+    pub(super) fn open_help(&mut self, e: &mut Engine, name: &str) {
+        let local = self.docs[self.cur].path.parent().map(|p| p.to_path_buf());
+        match super::help::find(name, local.as_deref()) {
+            Some(p) => self.open(e, &p),
+            None => self.toasts.push((format!("no help for '{}' (is Pd installed? set RPD_PD_DIR)", name), Instant::now())),
+        }
+    }
+
+    fn draw_objects(&mut self) {
+        let y0 = self.top();
+        let ty = |row: i32| y0 + row * ROW + (ROW - LH) / 2;
+        let n = self.files.objs.iter().filter(|r| matches!(r, ORow::Class(_))).count();
+        self.font.text(&mut self.fb, 8, ty(0), "OBJECTS", SEL, 1);
+        let c = format!("{}", n);
+        self.font.text(&mut self.fb, SIDE_W - 8 - c.len() as i32 * CW, ty(0), &c, DIM, 1);
+        self.font.text(&mut self.fb, 8, ty(1), "click: place   ?: help", DIM, 1);
+        self.fb.fill(0, y0 + HEAD - 4, SIDE_W - 1, 1, BAR_LINE);
+        let rows = self.rows_shown();
+        let mouse_row = if self.in_browser(self.mouse) && self.mouse.1 >= y0 + HEAD { Some(((self.mouse.1 - y0 - HEAD) / ROW) as usize + self.files.oscroll) } else { None };
+        for (r, k) in (self.files.oscroll..self.files.objs.len()).take(rows).enumerate() {
+            let y = y0 + HEAD + r as i32 * ROW;
+            let tyy = y + (ROW - LH) / 2;
+            match &self.files.objs[k] {
+                ORow::Head(h) => {
+                    self.font.text(&mut self.fb, 8, tyy, h, DIM, 1);
+                    self.fb.fill(8 + (h.chars().count() as i32 + 1) * CW, y + ROW / 2, SIDE_W - 24 - (h.chars().count() as i32 + 1) * CW, 1, BAR_LINE);
+                }
+                ORow::Class(name) => {
+                    let hot = mouse_row == Some(k);
+                    if hot {
+                        self.fb.fill(0, y, SIDE_W - 1, ROW, rgb(30, 30, 30));
+                    }
+                    let room = ((SIDE_W - 30 - HELP_W) / CW) as usize;
+                    let t: String = name.chars().take(room).collect();
+                    self.font.text(&mut self.fb, 20, tyy, &t, FG, 1);
+                    if hot {
+                        let bx = SIDE_W - HELP_W - 6;
+                        let on = self.mouse.0 >= bx;
+                        self.fb.fill(bx, y + 3, HELP_W, ROW - 6, if on { SEL } else { rgb(55, 55, 55) });
+                        self.font.text(&mut self.fb, bx + (HELP_W - CW) / 2, tyy, "?", if on { BADGE_TEXT } else { FG }, 1);
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn draw_browser(&mut self, e: &Engine) {
         let (x0, y0) = (0, self.top());
         let bottom = self.fb.h - self.con_h();
         self.fb.fill(x0, y0, SIDE_W, bottom - y0, rgb(12, 12, 12));
         self.fb.fill(SIDE_W - 1, y0, 1, bottom - y0, BAR_LINE);
+        if self.files.tab == Tab::Objects {
+            return self.draw_objects();
+        }
         let ty = |row: i32| y0 + row * ROW + (ROW - LH) / 2;
         // header: title, rate; folder
         self.font.text(&mut self.fb, 8, ty(0), "FILES", SEL, 1);
