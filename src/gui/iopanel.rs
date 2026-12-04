@@ -176,7 +176,7 @@ impl Gui {
             Row::Buf => format!("{}", d.audiobuf),
             Row::OutCh => format!("{}", d.nout),
             Row::InCh => format!("{}", d.nin),
-            Row::MidiOn => if d.midi { "on (virtual ports rpd in / rpd out)" } else { "off" }.into(),
+            Row::MidiOn => if d.midi { "on" } else { "off" }.into(),
             _ => String::new(),
         }
     }

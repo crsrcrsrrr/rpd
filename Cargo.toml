@@ -8,8 +8,9 @@ description = "A Pure Data engine written in Rust"
 cpal = { version = "0.15", features = ["jack"] }
 hound = "3.5"
 rtrb = "0.3"
-ctrlc = "3.4"
+ctrlc = { version = "3.4", features = ["termination"] }
 midir = "0.10"
+jack = "0.11"
 sdl2 = { version = "0.37", features = ["unsafe_textures"] }
 fontdue = "0.9"
 

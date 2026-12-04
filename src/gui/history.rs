@@ -16,7 +16,7 @@ const LANE_W: i32 = 12;
 const MAX_LANES: usize = 8;
 /// consecutive moves within this many seconds become one node
 const MERGE_SECS: u64 = 2;
-const LANE_COLORS: [Color; 6] = [rgb(90, 150, 255), rgb(30, 190, 110), rgb(240, 170, 40), rgb(220, 90, 200), rgb(80, 200, 220), rgb(240, 100, 90)];
+const LANE_COLORS: [Color; 6] = [rgb(235, 235, 235), rgb(170, 170, 170), rgb(120, 120, 120), rgb(205, 205, 205), rgb(145, 145, 145), rgb(95, 95, 95)];
 
 pub struct Node {
     pub parent: Option<usize>,

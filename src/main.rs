@@ -4,6 +4,7 @@ mod atom;
 mod engine;
 mod gui;
 mod io;
+mod jackio;
 mod objects;
 mod patch;
 
@@ -33,7 +34,9 @@ audio:
                        Saved settings from the editor's I/O panel (~/.config/rpd/io.conf)
                        are the defaults; these flags override them.
   -nomidi              no MIDI (by default virtual ports named rpd are created)
-  -jack / -alsa        choose the audio API (default: JACK if a server is running)
+  -jack / -alsa        choose the audio API (default: JACK if a server is running).
+                       On JACK rpd is one client, \"rpd\", with ports out_N, in_N,
+                       midi_in and midi_out (MIDI then goes through JACK, not ALSA)
 
 offline:
   -render <file.wav> <seconds>   compute dac~ output into a 32-bit float WAV and exit
@@ -175,7 +178,7 @@ fn parse_args() -> Result<Opts, String> {
             "-noprefs" => o.prefs = false,
             "-nostdpath" => o.stdpath = false,
             "-stdpath" => o.stdpath = true,
-            "-nogui" | "-nrt" | "-rt" => {}
+            "-nrt" | "-rt" => {}
             "-h" | "-help" | "--help" => {
                 print!("{}", USAGE);
                 std::process::exit(0);
@@ -324,6 +327,9 @@ struct Midi {
     rx: mpsc::Receiver<Vec<u8>>,
     _ins: Vec<midir::MidiInputConnection<()>>,
     outs: Vec<midir::MidiOutputConnection>,
+    /// MIDI through rpd's JACK client instead of ALSA
+    jin: Option<rtrb::Consumer<u8>>,
+    jout: Option<rtrb::Producer<u8>>,
 }
 
 impl Midi {
@@ -390,7 +396,7 @@ impl Midi {
                 }
             }
         }
-        Some(Midi { names, rx, _ins: ins, outs })
+        Some(Midi { names, rx, _ins: ins, outs, jin: None, jout: None })
     }
     /// Move pending input into the engine and send its output.
     fn pump(m: &mut Option<Midi>, e: &mut Engine) {
@@ -401,9 +407,17 @@ impl Midi {
         while let Ok(msg) = m.rx.try_recv() {
             e.w.midi_in.push(msg);
         }
+        if let Some(r) = &mut m.jin {
+            while let Some(msg) = jackio::pop_midi(r) {
+                e.w.midi_in.push(msg);
+            }
+        }
         for msg in e.w.midi_out.drain(..) {
             for c in m.outs.iter_mut() {
                 let _ = c.send(&msg);
+            }
+            if let Some(r) = &mut m.jout {
+                jackio::push_midi(r, &msg);
             }
         }
     }
@@ -579,27 +593,67 @@ fn pick_rate(dev: &cpal::Device, want: Option<f64>) -> Result<(cpal::SupportedSt
 }
 
 /// An output device picked (not yet started): enough to know the sample rate.
-struct Device {
-    host: cpal::Host,
-    dev: cpal::Device,
-    cfg: cpal::SupportedStreamConfig,
-    sr: f64,
+enum Device {
+    Cpal { host: cpal::Host, dev: cpal::Device, cfg: cpal::SupportedStreamConfig, sr: f64 },
+    /// rpd's own JACK client
+    Jack(jackio::Opened),
+}
+
+impl Device {
+    fn sr(&self) -> f64 {
+        match self {
+            Device::Cpal { sr, .. } => *sr,
+            Device::Jack(j) => j.sr,
+        }
+    }
 }
 
 fn open_device(io: &io::IoSettings) -> Result<Device, String> {
-    let host = io::pick_host(&io.api);
+    // JACK (asked for, or by default when a server is running): one client of our own
+    match io.api.as_deref() {
+        None | Some("jack") => match jackio::open() {
+            Ok(j) => {
+                if io.sr.is_some() && io.sr != Some(j.sr) {
+                    eprintln!("warning: JACK runs at {} Hz, not {}", j.sr, io.sr.unwrap());
+                }
+                return Ok(Device::Jack(j));
+            }
+            Err(e) if io.api.is_some() => return Err(e),
+            Err(_) => {}
+        },
+        _ => {}
+    }
+    let host = cpal::default_host();
     let dev = find_device(&host, &io.outdev, true).ok_or("no audio output device")?;
     let (cfg, sr) = pick_rate(&dev, io.sr)?;
     if io.sr.is_some() && io.sr != Some(sr) {
         eprintln!("warning: device can't do {} Hz, using {}", io.sr.unwrap(), sr);
     }
-    Ok(Device { host, dev, cfg, sr })
+    Ok(Device::Cpal { host, dev, cfg, sr })
 }
 
 /// Running streams and the engine's ends of their rings.
+/// What keeps the sound going: cpal streams, or the JACK client (held, never read: dropping
+/// them stops the sound).
+#[allow(dead_code)]
+enum Streams {
+    Cpal(cpal::Stream, Option<cpal::Stream>),
+    Jack(jackio::Running),
+}
+
+impl Streams {
+    fn play(&self) -> Result<(), String> {
+        match self {
+            Streams::Cpal(o, _) => o.play().map_err(|e| e.to_string()),
+            Streams::Jack(_) => Ok(()), // running already, silent until `playing`
+        }
+    }
+}
+
 struct Audio {
-    _out: cpal::Stream,
-    _in: Option<cpal::Stream>,
+    streams: Streams,
+    /// JACK MIDI ends, when the JACK client has MIDI ports
+    jmidi: Option<(rtrb::Consumer<u8>, rtrb::Producer<u8>, Vec<String>)>,
     prod: rtrb::Producer<f32>,
     in_cons: Option<rtrb::Consumer<f32>>,
     cap: usize,
@@ -611,7 +665,20 @@ struct Audio {
 }
 
 fn build_audio(d: Device, io: &io::IoSettings) -> Result<Audio, String> {
-    let Device { host, dev, cfg, sr } = d;
+    let (host, dev, cfg, sr) = match d {
+        Device::Cpal { host, dev, cfg, sr } => (host, dev, cfg, sr),
+        Device::Jack(j) => {
+            let (run, ends, status, playing, names) = jackio::start(j, io.nin, io.nout, io.midi, &io.midiin, &io.midiout)?;
+            let jackio::Ends { prod, in_cons, midi_in, midi_out } = ends;
+            let devch = status.devch;
+            let live = status.live.clone().unwrap();
+            let jmidi = match (midi_in, midi_out) {
+                (Some(i), Some(o)) => Some((i, o, names)),
+                _ => None,
+            };
+            return Ok(Audio { streams: Streams::Jack(run), jmidi, prod, in_cons, cap: 32768 * devch, devch, in_devch: io.nin, live, playing, status });
+        }
+    };
     let is_jack = format!("{:?}", host.id()) == "Jack";
     let fmt = cfg.sample_format();
     let mut config: cpal::StreamConfig = cfg.into();
@@ -727,7 +794,7 @@ fn build_audio(d: Device, io: &io::IoSettings) -> Result<Audio, String> {
         midi_ports: vec![],
         live: Some(live.clone()),
     };
-    Ok(Audio { _out: ostream, _in: istream, prod, in_cons, cap, devch, in_devch, live, playing, status })
+    Ok(Audio { streams: Streams::Cpal(ostream, istream), jmidi: None, prod, in_cons, cap, devch, in_devch, live, playing, status })
 }
 
 /// Everything but batch/render/check: audio (or the system clock), MIDI, the editor if
@@ -746,7 +813,7 @@ fn run_live(o: &Opts, quit: Arc<AtomicBool>) {
             }
         }
     }
-    let sr = dev.as_ref().map(|d| d.sr).or(o.sr).unwrap_or(48000.0);
+    let sr = dev.as_ref().map(|d| d.sr()).or(o.sr).unwrap_or(48000.0);
     let (mut e, mut gui) = setup_gui(o, sr, o.gui);
     let rx = Arc::new(std::sync::Mutex::new(if o.stdin { Some(spawn_stdin()) } else { None }));
     loop {
@@ -790,13 +857,11 @@ fn io_from_opts(o: &Opts) -> io::IoSettings {
 #[allow(clippy::too_many_arguments)]
 fn session(o: &Opts, io: &io::IoSettings, dev: Option<Device>, err: Option<String>, mut e: Engine, mut gui: Option<gui::Gui>, quit: &Arc<AtomicBool>, rx: Arc<std::sync::Mutex<Option<mpsc::Receiver<String>>>>) -> Option<(Engine, gui::Gui)> {
     let limit = o.time.map(|t| t * 1000.0);
-    let mut midi = Midi::open(io);
-    let midi_ports = midi.as_ref().map(|m| m.names.clone()).unwrap_or_default();
     let mut audio = None;
     let mut err = err;
     if let Some(d) = dev {
-        if d.sr != e.w.sr || io.nout != e.w.nout || io.nin != e.w.nin {
-            e.set_io(d.sr, io.nin, io.nout);
+        if d.sr() != e.w.sr || io.nout != e.w.nout || io.nin != e.w.nin {
+            e.set_io(d.sr(), io.nin, io.nout);
         }
         match build_audio(d, io) {
             Ok(a) => audio = Some(a),
@@ -806,6 +871,13 @@ fn session(o: &Opts, io: &io::IoSettings, dev: Option<Device>, err: Option<Strin
             }
         }
     }
+    // MIDI: the JACK client's ports when the audio runs on JACK, else ALSA
+    let jmidi = audio.as_mut().and_then(|a: &mut Audio| a.jmidi.take());
+    let mut midi = match jmidi {
+        Some((i, o, names)) => Some(Midi { names, rx: mpsc::channel().1, _ins: vec![], outs: vec![], jin: Some(i), jout: Some(o) }),
+        None => Midi::open(io),
+    };
+    let midi_ports = midi.as_ref().map(|m| m.names.clone()).unwrap_or_default();
     let mut status = audio.as_ref().map(|a| a.status.clone()).unwrap_or_else(|| io::IoStatus { sr: e.w.sr, error: err.clone(), ..Default::default() });
     status.midi_ports = midi_ports;
     if o.verbose {
@@ -821,7 +893,7 @@ fn session(o: &Opts, io: &io::IoSettings, dev: Option<Device>, err: Option<Strin
     let quit = quit.clone();
     let result = match audio {
         Some(a) => {
-            let Audio { _out, _in, mut prod, mut in_cons, cap, devch, in_devch, live, playing, .. } = a;
+            let Audio { streams, mut prod, mut in_cons, cap, devch, in_devch, live, playing, .. } = a;
             let (nin, nout, block) = (io.nin, io.nout, 64usize);
             let target_base = ((io.audiobuf / 1000.0) * e.w.sr) as usize * devch;
             let mut inbuf = vec![0.0f32; block * in_devch.max(1)];
@@ -871,7 +943,7 @@ fn session(o: &Opts, io: &io::IoSettings, dev: Option<Device>, err: Option<Strin
             if step(&mut e).is_none() {
                 return None;
             }
-            if let Err(x) = _out.play() {
+            if let Err(x) = streams.play() {
                 e.w.error(&format!("audio: {}", x));
             }
             playing.store(true, Ordering::Relaxed);
@@ -885,8 +957,7 @@ fn session(o: &Opts, io: &io::IoSettings, dev: Option<Device>, err: Option<Strin
             if o.verbose {
                 eprintln!("audio: {} underruns", live.underruns.load(Ordering::Relaxed));
             }
-            drop(_in);
-            drop(_out);
+            drop(streams);
             r
         }
         None => {

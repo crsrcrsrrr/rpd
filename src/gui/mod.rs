@@ -39,15 +39,17 @@ const TOAST_MAX: usize = 8;
 
 const BG: Color = rgb(0, 0, 0);
 const FG: Color = rgb(255, 255, 255);
-const SEL: Color = rgb(90, 150, 255);
-const BROKEN: Color = rgb(255, 90, 90);
+// greyscale only (the user's choice): things are told apart by brightness
+const SEL: Color = rgb(185, 185, 185);
+const BROKEN: Color = rgb(150, 150, 150);
 const BAR: Color = rgb(24, 24, 24);
 const BAR_LINE: Color = rgb(70, 70, 70);
-const DIM: Color = rgb(140, 140, 140);
-const ON: Color = rgb(30, 170, 80);
+const DIM: Color = rgb(125, 125, 125);
+const ON: Color = rgb(225, 225, 225);
 const CON_BG: Color = rgb(14, 14, 14);
-const ERR: Color = rgb(255, 110, 110);
-const BADGE_TEXT: Color = rgb(255, 255, 255);
+const ERR: Color = rgb(200, 200, 200);
+/// text on SEL / ON fills
+const BADGE_TEXT: Color = rgb(0, 0, 0);
 
 const IEM: &[&str] = &["bng", "tgl", "nbx", "hsl", "vsl", "hradio", "vradio", "hdl", "vdl", "vu", "cnv", "my_canvas", "knob"];
 
@@ -337,7 +339,10 @@ fn arg(a: &[f32], i: usize, def: f32) -> f32 {
 fn parse_color(s: &str) -> Option<Color> {
     let h = s.strip_prefix('#')?;
     let v = u32::from_str_radix(h, 16).ok()?;
-    Some(0xff00_0000 | v)
+    // patch colours are shown as their grey (luma)
+    let (r, g, b) = ((v >> 16) & 255, (v >> 8) & 255, v & 255);
+    let y = ((r * 299 + g * 587 + b * 114) / 1000) as u8;
+    Some(rgb(y, y, y))
 }
 
 fn atom_width(b: &BoxD) -> i32 {
@@ -2386,7 +2391,7 @@ impl Gui {
                 self.fb.fill(x, y, w, h, rgb(64, 64, 64));
                 let t = ((v + 100.0) / 112.0).clamp(0.0, 1.0);
                 let lh = (t * hf) as i32;
-                let c = if v > 0.0 { rgb(230, 60, 40) } else if v > -10.0 { rgb(230, 200, 40) } else { rgb(40, 200, 80) };
+                let c = if v > 0.0 { rgb(255, 255, 255) } else if v > -10.0 { rgb(200, 200, 200) } else { rgb(150, 150, 150) };
                 self.fb.fill(x + 2 * z, y + h - lh, w - 4 * z, lh, c);
             }
             _ => {}

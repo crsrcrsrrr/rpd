@@ -164,6 +164,14 @@ pub fn scan(api: &Option<String>) -> Scan {
     if let Ok(d) = host.input_devices() {
         s.ins = d.filter_map(|d| d.name().ok()).collect();
     }
+    // audio on JACK: MIDI goes through rpd's JACK client, so offer JACK's MIDI ports
+    if matches!(api.as_deref(), None | Some("jack")) {
+        if let Some((srcs, dsts)) = crate::jackio::midi_ports() {
+            s.midi_ins = srcs;
+            s.midi_outs = dsts;
+            return s;
+        }
+    }
     if let Ok(mi) = midir::MidiInput::new("rpd-scan") {
         s.midi_ins = mi.ports().iter().filter_map(|p| mi.port_name(p).ok()).filter(|n| !n.contains("rpd")).map(|n| port_label(&n)).collect();
     }

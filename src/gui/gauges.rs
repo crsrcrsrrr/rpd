@@ -79,7 +79,7 @@ impl Gui {
             let fw = ((bw - 2) as f32 * frac.clamp(0.0, 1.0)).round() as i32;
             g.fb.fill(x + 1, 7, fw, bh - 2, col);
         };
-        let ccol = if cpu > 80.0 { BROKEN } else if cpu > 50.0 { rgb(240, 170, 40) } else { ON };
+        let ccol = if cpu > 80.0 { rgb(255, 255, 255) } else if cpu > 50.0 { rgb(200, 200, 200) } else { rgb(150, 150, 150) };
         self.font.text(&mut self.fb, x, ty, "CPU", DIM, 1);
         bar(self, x + 3 * CW + 4, cpu / 100.0, ccol);
         self.font.text(&mut self.fb, x + 3 * CW + 44, ty, &format!("{:>3.0}%", cpu.min(999.0)), DIM, 1);

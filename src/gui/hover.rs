@@ -8,7 +8,7 @@ pub const DELAY: Duration = Duration::from_millis(400);
 const THUMB_W: f32 = 260.0;
 const THUMB_H: f32 = 170.0;
 const PAD: i32 = 8;
-const CARD_BG: Color = rgb(20, 20, 24);
+const CARD_BG: Color = rgb(20, 20, 20);
 
 /// What the pointer rests on: view path, box index, since when.
 #[derive(Clone, PartialEq)]

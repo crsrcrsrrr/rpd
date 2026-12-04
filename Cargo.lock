@@ -820,6 +820,7 @@ dependencies = [
  "ctrlc",
  "fontdue",
  "hound",
+ "jack",
  "midir",
  "rtrb",
  "sdl2",

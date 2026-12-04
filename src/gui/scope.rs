@@ -8,7 +8,7 @@ pub const SCOPE_H: i32 = 110;
 /// samples shown across the scope (about 21 ms at 48 kHz)
 const WINDOW: usize = 1024;
 
-const CH_COLORS: [Color; 4] = [rgb(255, 255, 255), rgb(90, 150, 255), rgb(120, 220, 140), rgb(240, 180, 80)];
+const CH_COLORS: [Color; 4] = [rgb(255, 255, 255), rgb(180, 180, 180), rgb(130, 130, 130), rgb(90, 90, 90)];
 
 impl Gui {
     /// Screen rectangle of the scope (x, y, w, h), or None when hidden.
