@@ -81,7 +81,7 @@ const HELP: &[&str] = &[
     "Ctrl+Z        undo     Ctrl+Shift+Z / Ctrl+Y redo   (every edit is kept in a history tree)",
     "Ctrl+H        history panel: click a state to go there, a branch tag to switch branch",
     "Ctrl+,        audio & MIDI settings (devices, rate, buffer, channels, MIDI ports)",
-    "diamond at the top left: hide / show the top bar",
+    "triangle in the top-left corner: hide / show the top bar",
     "Ctrl+J        route cords around boxes on/off (on: blocked cords go around)",
     "Ctrl+B        new branch at this state (editing after an undo forks a branch by itself)",
     "              (otherwise messages pop up bottom right for 10 s)",
@@ -634,18 +634,20 @@ impl Gui {
         if self.bar { BAR_H } else { 0 }
     }
 
-    /// The bar's hide / show diamond: (x0, x1, y1) of its click area.
-    const BAR_TOGGLE: (i32, i32, i32) = (0, 18, BAR_H);
+    /// The bar's hide / show triangle in the window's top-left corner: its size, and the
+    /// (square) click area around it.
+    const TRI: i32 = 10;
+    const TRI_HIT: i32 = 14;
 
     fn draw_bar_toggle(&mut self) {
-        // a 1:2 diamond, like the save mark: outlined in the bar, filled in the corner
-        let (cx, cy) = (9, BAR_H / 2);
-        if self.bar {
-            self.fb.diamond(cx as f32, cy as f32, 4.0, 8.0, DIM, false);
-        } else {
-            self.fb.fill_alpha(0, 0, 18, BAR_H, BAR, 0.8);
-            self.fb.diamond(cx as f32, cy as f32, 4.0, 8.0, DIM, true);
+        // a right-angled triangle filling the corner, the same with the bar shown or hidden
+        for row in 0..Self::TRI {
+            self.fb.fill(0, row, Self::TRI - row, 1, DIM);
         }
+    }
+
+    fn on_bar_toggle(&self, m: (i32, i32)) -> bool {
+        m.0 < Self::TRI_HIT && m.1 < Self::TRI_HIT
     }
 
     fn to_patch(&self, m: (i32, i32)) -> (i32, i32) {
@@ -1237,8 +1239,8 @@ impl Gui {
             self.motion(e, m);
             return;
         }
-        if !self.bar && m.0 < Self::BAR_TOGGLE.1 && m.1 < Self::BAR_TOGGLE.2 {
-            self.bar = true;
+        if self.on_bar_toggle(m) {
+            self.bar = !self.bar;
             return;
         }
         if m.1 < self.top() {
@@ -1487,9 +1489,7 @@ impl Gui {
             } else {
                 self.save(e, None);
             }
-        } else if m.0 < Self::BAR_TOGGLE.1 {
-            self.bar = false;
-        } else if m.0 < 68 {
+        } else if m.0 < 60 {
             self.set_edit(e, !self.edit);
         } else if m.0 > w - 190 && m.0 < w - 110 {
             e.set_dsp(!e.w.dsp_on);
@@ -2573,8 +2573,8 @@ impl Gui {
         }
         let (mode, mc) = if self.edit { ("EDIT", SEL) } else { ("RUN ", DIM) };
         self.draw_bar_toggle();
-        self.fb.fill(21, 3, 40, self.top() - 6, mc);
-        self.font.text(&mut self.fb, 27, ty, mode, BADGE_TEXT, 1);
+        self.fb.fill(16, 3, 40, self.top() - 6, mc);
+        self.font.text(&mut self.fb, 22, ty, mode, BADGE_TEXT, 1);
         self.draw_crumbs(w - 478 - gauges::GAUGES_W, ty);
         self.draw_gauges(w - 474 - gauges::GAUGES_W);
         // toggles: minimap, inspector
@@ -2634,7 +2634,7 @@ impl Gui {
             })
             .collect();
         self.crumbs.clear();
-        let mut x = 70;
+        let mut x = 65;
         let last = parts.len() - 1;
         for (k, (name, view)) in parts.into_iter().enumerate() {
             if k > 0 {

@@ -1,0 +1,14 @@
+#N canvas 0 50 450 220 12;
+#X obj 20 20 inlet;
+#X floatatom 20 60 5 0 0 0 - - - 0;
+#X obj 120 100 f;
+#X obj 120 60 savestate;
+#X obj 20 140 outlet;
+#X text 20 180 remembers its number in the parent patch file (savestate);
+#X connect 0 0 1 0;
+#X connect 1 0 4 0;
+#X connect 1 0 2 1;
+#X connect 3 1 2 0;
+#X connect 2 0 3 0;
+#X connect 3 0 1 0;
+#X coords 0 -1 1 1 70 32 2 15 54;
