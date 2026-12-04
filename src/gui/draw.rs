@@ -63,9 +63,12 @@ impl Fb {
         let (cx0, cy0, cx1, cy1) = self.clip;
         let (x0, y0) = (x.max(cx0), y.max(cy0));
         let (x1, y1) = ((x + w).min(cx1), (y + h).min(cy1));
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
         for yy in y0..y1 {
             let row = (yy * self.w) as usize;
-            self.px[row + x0 as usize..row + x1.max(x0) as usize].fill(c);
+            self.px[row + x0 as usize..row + x1 as usize].fill(c);
         }
     }
     pub fn fill_alpha(&mut self, x: i32, y: i32, w: i32, h: i32, c: Color, a: f32) {

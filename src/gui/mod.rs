@@ -227,6 +227,11 @@ pub struct Gui {
     hist_pend: bool,
     /// inspector size as last drawn (it follows its content)
     insp_size: (i32, i32),
+    /// a click or drag inside a graph-on-parent box: (path of GOP boxes from the shown
+    /// canvas, offset from the shown canvas's coordinates to the inner canvas's)
+    gop: Option<(Vec<usize>, (i32, i32))>,
+    /// drawing the contents of a GOP box (no selection or text editing shown)
+    inner_draw: bool,
 }
 
 /// Test hook: RPD_GUI_SCRIPT=<file> drives the editor from a list of commands
@@ -296,7 +301,7 @@ fn iem_args(b: &BoxD) -> Option<(String, Vec<f32>)> {
 
 /// A subpatch's name for the top bar ("pd foo" -> "foo").
 fn sub_label(b: &BoxD) -> String {
-    let t = b.text.strip_prefix("pd").map(|t| t.trim()).unwrap_or(&b.text);
+    let t = if b.kind == Kind::Sub { b.text.strip_prefix("pd").map(|t| t.trim()).unwrap_or(&b.text) } else { &b.text };
     if t.is_empty() { "(subpatch)".into() } else { t.to_string() }
 }
 
@@ -403,6 +408,8 @@ impl Gui {
             hist_tags: vec![],
             hist_pend: false,
             insp_size: (0, 0),
+            gop: None,
+            inner_draw: false,
             script: std::env::var("RPD_GUI_SCRIPT").ok().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| Script {
                 lines: t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect(),
                 pos: 0,
@@ -454,6 +461,9 @@ impl Gui {
     }
 
     fn reset_view_state(&mut self) {
+        if self.in_abstraction() {
+            self.edit = false;
+        }
         self.sel.clear();
         self.sel_conn = None;
         self.te = None;
@@ -612,6 +622,10 @@ impl Gui {
             }
         }
         let (w, h) = match b.kind {
+            _ if b.gop().is_some() => {
+                let gp = b.gop().unwrap();
+                (gp.w, gp.h)
+            }
             Kind::Array | Kind::Raw => return None,
             Kind::Float | Kind::Symbol | Kind::List => (atom_width(b) * CW + 4, LH + 3),
             Kind::Sub if !b.text.starts_with("pd") => {
@@ -998,6 +1012,16 @@ impl Gui {
     fn motion(&mut self, e: &mut Engine, m: (i32, i32)) {
         self.mouse = m;
         let p = self.to_patch(m);
+        if let Some((path, off)) = self.gop.clone() {
+            if matches!(self.drag, Drag::Value { .. } | Drag::Draw { .. }) {
+                let q = (p.0 + off.0, p.1 + off.1);
+                let n = self.docs[self.cur].view.len();
+                self.docs[self.cur].view.extend(path);
+                self.drag_inner(e, q);
+                self.docs[self.cur].view.truncate(n);
+                return;
+            }
+        }
         match std::mem::replace(&mut self.drag, Drag::None) {
             Drag::Move { last, .. } => {
                 let (dx, dy) = (p.0 - last.0, p.1 - last.1);
@@ -1016,18 +1040,9 @@ impl Gui {
             }
             Drag::Rubber { a, .. } => self.drag = Drag::Rubber { a, b: p },
             Drag::Connect { src, outlet, .. } => self.drag = Drag::Connect { src, outlet, to: p },
-            Drag::Value { idx, y0, v0, kind, .. } => {
-                self.value_drag(e, idx, y0, v0, kind, p);
-                self.drag = Drag::Value { idx, y0, v0, moved: true, kind };
-            }
-            Drag::Draw { idx, last } => {
-                // fill in between mouse events, like Pd
-                let steps = (p.0 - last.0).abs().max(1);
-                for k in 1..=steps {
-                    let q = (last.0 + (p.0 - last.0) * k / steps, last.1 + (p.1 - last.1) * k / steps);
-                    self.draw_array(idx, q);
-                }
-                self.drag = Drag::Draw { idx, last: p };
+            d @ (Drag::Value { .. } | Drag::Draw { .. }) => {
+                self.drag = d;
+                self.drag_inner(e, p);
             }
             Drag::Map => {
                 self.minimap_jump(m);
@@ -1110,7 +1125,11 @@ impl Gui {
             self.finish_edit(e);
             let hit = self.hit_box(self.cv(), p, e);
             if let Some(i) = hit {
-                self.run_click(e, i, p);
+                if self.cv().boxes[i].gop().is_some() {
+                    self.gop_click(e, i, p);
+                } else {
+                    self.run_click(e, i, p);
+                }
             }
             return;
         }
@@ -1178,8 +1197,93 @@ impl Gui {
         self.drag = Drag::Move { last: p };
     }
 
+    /// Continue a number/slider drag or array drawing at patch point `p`.
+    fn drag_inner(&mut self, e: &mut Engine, p: (i32, i32)) {
+        match std::mem::replace(&mut self.drag, Drag::None) {
+            Drag::Value { idx, y0, v0, kind, .. } => {
+                self.value_drag(e, idx, y0, v0, kind, p);
+                self.drag = Drag::Value { idx, y0, v0, moved: true, kind };
+            }
+            Drag::Draw { idx, last } => {
+                // fill in between mouse events, like Pd
+                let steps = (p.0 - last.0).abs().max(1);
+                for k in 1..=steps {
+                    let q = (last.0 + (p.0 - last.0) * k / steps, last.1 + (p.1 - last.1) * k / steps);
+                    self.draw_array(idx, q);
+                }
+                self.drag = Drag::Draw { idx, last: p };
+            }
+            d => self.drag = d,
+        }
+    }
+
+    /// Run-mode click on a graph-on-parent box: pass it to the inner object under the
+    /// pointer (through nested GOPs), with the view temporarily inside the box.
+    fn gop_click(&mut self, e: &mut Engine, i: usize, p: (i32, i32)) {
+        let mut path = vec![];
+        let mut idx = i;
+        let mut q = p;
+        loop {
+            let c = self.cv_path(&path);
+            let b = &c.boxes[idx];
+            let (Some(gp), Some(sub)) = (b.gop(), b.sub.as_deref()) else { break };
+            q = (q.0 - b.x + gp.xm, q.1 - b.y + gp.ym);
+            path.push(idx);
+            let inside = |g: &Geo| g.x >= gp.xm && g.y >= gp.ym && g.x + g.w <= gp.xm + gp.w && g.y + g.h <= gp.ym + gp.h;
+            let hit = (0..sub.boxes.len()).rev().find(|&j| self.geo(sub, j, e).map(|g| inside(&g) && g.contains(q)).unwrap_or(false));
+            match hit {
+                Some(j) => idx = j,
+                None => return,
+            }
+            if self.cv_path(&path).boxes[idx].gop().is_none() {
+                break;
+            }
+        }
+        let n = self.docs[self.cur].view.len();
+        self.docs[self.cur].view.extend(path.iter().copied());
+        self.drag = Drag::None;
+        self.run_click(e, idx, q);
+        let opened = self.docs[self.cur].view.len() > n + path.len();
+        if opened {
+            // the click opened a subpatch or abstraction inside the GOP: stay there
+            self.gop = None;
+            return;
+        }
+        self.docs[self.cur].view.truncate(n);
+        // typing into atom boxes inside a GOP isn't supported: drags only
+        self.atom_type = None;
+        self.gop = if matches!(self.drag, Drag::None) { None } else { Some((path, (q.0 - p.0, q.1 - p.1))) };
+    }
+
+    /// The shown canvas, then down through boxes `path`.
+    fn cv_path(&self, path: &[usize]) -> &CanvasD {
+        let mut c = self.cv();
+        for &i in path {
+            c = c.boxes[i].sub.as_deref().unwrap();
+        }
+        c
+    }
+
+    /// Is the shown canvas (or one it is inside) an abstraction instance?
+    fn in_abstraction(&self) -> bool {
+        let d = &self.docs[self.cur];
+        let mut c = &d.root;
+        for &i in &d.view {
+            let b = &c.boxes[i];
+            if b.kind == Kind::Obj {
+                return true;
+            }
+            c = b.sub.as_deref().unwrap();
+        }
+        false
+    }
+
     fn up(&mut self, e: &mut Engine, m: (i32, i32)) {
         let p = self.to_patch(m);
+        if self.gop.take().is_some() {
+            self.drag = Drag::None;
+            return;
+        }
         match std::mem::replace(&mut self.drag, Drag::None) {
             Drag::Rubber { a, b } => {
                 let (x0, x1) = (a.0.min(b.0), a.0.max(b.0));
@@ -1248,6 +1352,10 @@ impl Gui {
     }
 
     fn set_edit(&mut self, e: &mut Engine, on: bool) {
+        if on && self.in_abstraction() {
+            e.w.post("this is an abstraction instance: edit its file to change it");
+            return;
+        }
         if !on {
             self.finish_edit(e);
             self.sel.clear();
@@ -1289,7 +1397,11 @@ impl Gui {
             }
             Kind::Obj => {
                 if b.inst.abstraction {
-                    e.w.post(&format!("{}: abstractions open read-only in a later version", b.class()));
+                    // like Pd: clicking an abstraction opens it (read-only here)
+                    if b.sub.is_some() {
+                        self.docs[self.cur].view.push(i);
+                        self.reset_view_state();
+                    }
                     return;
                 }
                 let Some((name, a)) = iem_args(b) else { return };
@@ -1555,6 +1667,13 @@ impl Gui {
     }
 
     fn ctrl_key(&mut self, e: &mut Engine, k: Keycode, shift: bool) {
+        // inside an abstraction instance: nothing that edits
+        let edits = matches!(k, Keycode::Num1 | Keycode::Num2 | Keycode::Num3 | Keycode::Num4 | Keycode::Num5 | Keycode::V | Keycode::D | Keycode::X)
+            || (shift && matches!(k, Keycode::L | Keycode::B | Keycode::T | Keycode::N | Keycode::J | Keycode::I | Keycode::U | Keycode::C | Keycode::A));
+        if edits && self.in_abstraction() {
+            e.w.post("this is an abstraction instance: edit its file to change it");
+            return;
+        }
         match (k, shift) {
             (Keycode::E, false) => self.set_edit(e, !self.edit),
             (Keycode::Z, false) => self.undo(e),
@@ -1912,10 +2031,15 @@ impl Gui {
     fn draw_box(&mut self, e: &Engine, c: &CanvasD, i: usize, g: &Geo, tx: &dyn Fn(i32) -> i32, ty: &dyn Fn(i32) -> i32) {
         let z = self.z;
         let b = &c.boxes[i];
-        let selected = self.sel.contains(&i);
+        let selected = !self.inner_draw && self.sel.contains(&i);
         let col = if selected { SEL } else { FG };
         let (x, y, w, h) = (tx(g.x), ty(g.y), g.w * z, g.h * z);
-        let editing = self.te.as_ref().filter(|t| t.idx == i);
+        let editing = self.te.as_ref().filter(|t| t.idx == i && !self.inner_draw);
+        if let (Some(gp), None) = (b.gop(), editing) {
+            self.draw_gop(e, b, gp, x, y, w, h, col);
+            self.draw_iolets(e, b, g, x, y, h, col, tx);
+            return;
+        }
         let val = b.inst.main.and_then(|id| e.obj_ref(id)).and_then(|o| o.gui_value());
         let mut iolets = true;
         match b.kind {
@@ -2077,28 +2201,62 @@ impl Gui {
             _ => {}
         }
         if iolets {
-            // control inlets/outlets are solid tabs; signal ones are two lines (the box
-            // edge and a second line one pixel inside it)
-            for k in 0..g.nin {
-                let ix = tx(g.io_x(k, g.nin));
-                let sig = b.inst.ins.get(k).map(|&(id, i)| e.obj_ref(id).is_some() && e.is_sig_in(id, i)).unwrap_or(false);
-                if sig {
-                    self.fb.fill(ix, y, IOW * z, z, col);
-                    self.fb.fill(ix, y + 2 * z, IOW * z, z, col);
-                } else {
-                    self.fb.fill(ix, y, IOW * z, 2 * z, col);
-                }
+            self.draw_iolets(e, b, g, x, y, h, col, tx);
+        }
+    }
+
+    /// Inlet/outlet tabs: control ones solid, signal ones two lines (the box edge and a
+    /// second line one pixel inside it).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_iolets(&mut self, e: &Engine, b: &BoxD, g: &Geo, _x: i32, y: i32, h: i32, col: Color, tx: &dyn Fn(i32) -> i32) {
+        let z = self.z;
+        // control inlets/outlets are solid tabs; signal ones are two lines (the box
+        // edge and a second line one pixel inside it)
+        for k in 0..g.nin {
+            let ix = tx(g.io_x(k, g.nin));
+            let sig = b.inst.ins.get(k).map(|&(id, i)| e.obj_ref(id).is_some() && e.is_sig_in(id, i)).unwrap_or(false);
+            if sig {
+                self.fb.fill(ix, y, IOW * z, z, col);
+                self.fb.fill(ix, y + 2 * z, IOW * z, z, col);
+            } else {
+                self.fb.fill(ix, y, IOW * z, 2 * z, col);
             }
-            for k in 0..g.nout {
-                let ox = tx(g.io_x(k, g.nout));
-                let sig = b.inst.outs.get(k).map(|&(id, o)| e.obj_ref(id).is_some() && e.is_sig_out(id, o)).unwrap_or(false);
-                if sig {
-                    self.fb.fill(ox, y + h - z, IOW * z, z, col);
-                    self.fb.fill(ox, y + h - 3 * z, IOW * z, z, col);
-                } else {
-                    self.fb.fill(ox, y + h - 2 * z, IOW * z, 2 * z, col);
-                }
+        }
+        for k in 0..g.nout {
+            let ox = tx(g.io_x(k, g.nout));
+            let sig = b.inst.outs.get(k).map(|&(id, o)| e.obj_ref(id).is_some() && e.is_sig_out(id, o)).unwrap_or(false);
+            if sig {
+                self.fb.fill(ox, y + h - z, IOW * z, z, col);
+                self.fb.fill(ox, y + h - 3 * z, IOW * z, z, col);
+            } else {
+                self.fb.fill(ox, y + h - 2 * z, IOW * z, 2 * z, col);
             }
+        }
+    }
+
+    /// A graph-on-parent box: its frame, the inner objects that lie inside the GOP area, and
+    /// its text unless the name is hidden.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_gop(&mut self, e: &Engine, b: &BoxD, gp: Gop, x: i32, y: i32, w: i32, h: i32, col: Color) {
+        let z = self.z;
+        let Some(sub) = b.sub.as_deref() else { return };
+        self.fb.rect(x, y, w, h, col, z);
+        let (ox, oy) = (x - gp.xm * z, y - gp.ym * z);
+        let tx = move |px: i32| ox + px * z;
+        let ty = move |py: i32| oy + py * z;
+        let was = self.inner_draw;
+        self.inner_draw = true;
+        for j in 0..sub.boxes.len() {
+            let Some(gj) = self.geo(sub, j, e) else { continue };
+            // Pd shows only what lies wholly inside the GOP rectangle
+            if gj.x < gp.xm || gj.y < gp.ym || gj.x + gj.w > gp.xm + gp.w || gj.y + gj.h > gp.ym + gp.h {
+                continue;
+            }
+            self.draw_box(e, sub, j, &gj, &tx, &ty);
+        }
+        self.inner_draw = was;
+        if !gp.hide {
+            self.font.text(&mut self.fb, x + 2 * z, y + z, &b.text, col, z);
         }
     }
 
@@ -2264,7 +2422,7 @@ impl Gui {
             .boxes
             .iter()
             .enumerate()
-            .filter(|(_, b)| b.kind == Kind::Sub && b.text.starts_with("pd"))
+            .filter(|(_, b)| b.sub.is_some() && ((b.kind == Kind::Sub && b.text.starts_with("pd")) || b.inst.abstraction))
             .map(|(i, b)| {
                 let mut v = d.view.clone();
                 v.push(i);

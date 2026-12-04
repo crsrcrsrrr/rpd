@@ -80,6 +80,28 @@ impl BoxD {
 
 pub type Conn = (usize, usize, usize, usize);
 
+/// A subpatch or abstraction shown on its parent ("graph on parent"): a w x h box showing the
+/// inner area starting at (xm, ym).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Gop {
+    pub w: i32,
+    pub h: i32,
+    pub xm: i32,
+    pub ym: i32,
+    pub hide: bool,
+}
+
+impl BoxD {
+    /// Graph-on-parent view of a subpatch or abstraction box.
+    pub fn gop(&self) -> Option<Gop> {
+        match self.kind {
+            Kind::Sub if self.text.starts_with("pd") => self.sub.as_ref()?.gop(),
+            Kind::Obj if self.inst.abstraction => self.sub.as_ref()?.gop(),
+            _ => None,
+        }
+    }
+}
+
 /// Stands for the `#X f N` record in `BoxD::extra`.
 const WIDTH_MARK: &str = "\0width";
 
@@ -114,6 +136,28 @@ impl CanvasD {
         h.push(TAtom::F(0.0));
         CanvasD::new(h)
     }
+    /// Graph-on-parent settings from `#X coords x1 y1 x2 y2 w h flag [xmargin ymargin]`, if the
+    /// flag is on (1 = graph on parent, 2 = also hide the name).  Graphs (arrays) are drawn
+    /// their own way and don't use this.
+    pub fn gop(&self) -> Option<Gop> {
+        for r in &self.post {
+            let a = rec_atoms(r);
+            if a.len() >= 9 && a[1] == TAtom::S(sym("coords")) {
+                let f = |i: usize| match a.get(i) {
+                    Some(TAtom::F(x)) => *x,
+                    _ => 0.0,
+                };
+                let flag = f(8) as i32;
+                if flag & 1 == 0 && flag & 2 == 0 {
+                    return None;
+                }
+                let (w, h) = (f(6) as i32, f(7) as i32);
+                return Some(Gop { w: if w > 0 { w } else { 200 }, h: if h > 0 { h } else { 140 }, xm: f(9) as i32, ym: f(10) as i32, hide: flag & 2 != 0 });
+            }
+        }
+        None
+    }
+
     /// For a graph: (x1, y1, x2, y2, pixel width, pixel height) from `#X coords`.
     pub fn coords(&self) -> Option<[f32; 6]> {
         for r in &self.post {
@@ -603,6 +647,26 @@ pub fn update_ports(e: &mut Engine, c: &CanvasD) -> (Vec<ObjId>, Vec<ObjId>) {
     (ins, outs)
 }
 
+/// Load an abstraction instance as a document (so it can be shown, opened and drawn on its
+/// parent), like patch::load_abstraction does for the engine alone.
+fn load_abstraction(e: &mut Engine, parent: CanvasId, path: &Path, args: &[Atom], depth: usize) -> Result<(CanvasD, Vec<ObjId>, Vec<ObjId>), String> {
+    let text = std::fs::read_to_string(path).map_err(|err| format!("{}: {}", path.display(), err))?;
+    if depth + 1 > 100 {
+        return Err("abstraction nesting too deep (recursive abstraction?)".into());
+    }
+    let mut c = parse(&text)?;
+    let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let d0 = e.w.dollar0();
+    let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    c.ec = e.new_canvas(Some(parent), dir, &name, d0, true);
+    c.env = vec![Atom::F(d0)];
+    c.env.extend_from_slice(args);
+    c.paths = vec![];
+    instantiate(e, &mut c, depth + 1);
+    let (ins, outs) = update_ports(e, &c);
+    Ok((c, ins, outs))
+}
+
 fn sub_name(b: &BoxD) -> String {
     let mut w = b.text.split_whitespace();
     match w.next() {
@@ -643,11 +707,12 @@ fn inst_box(e: &mut Engine, ec: CanvasId, env: &[Atom], paths: &[PathBuf], b: &m
                 } else if !e.registry.contains_key(name.as_str()) || name.contains('/') {
                     if let Some(p) = patch::locate_abstraction(e, ec, paths, &name) {
                         done = true;
-                        match patch::load_abstraction(e, ec, &p, &atoms[1..], depth) {
-                            Ok((_, i, o)) => {
+                        match load_abstraction(e, ec, &p, &atoms[1..], depth) {
+                            Ok((sub, i, o)) => {
                                 inst.ins = i.into_iter().map(|x| (x, 0)).collect();
                                 inst.outs = o.into_iter().map(|x| (x, 0)).collect();
                                 inst.abstraction = true;
+                                b.sub = Some(Box::new(sub));
                             }
                             Err(err) => {
                                 e.w.error(&err);
@@ -749,8 +814,10 @@ fn restore_state(e: &mut Engine, insts: &[CanvasId], extra: &[String]) {
 /// Ask every abstraction's [savestate] for its state and store it in the boxes' `#A` records.
 pub fn collect_state(e: &mut Engine, c: &mut CanvasD) {
     for b in &mut c.boxes {
-        if let Some(sub) = &mut b.sub {
-            collect_state(e, sub);
+        if b.kind == Kind::Sub {
+            if let Some(sub) = &mut b.sub {
+                collect_state(e, sub);
+            }
         }
         if !(b.inst.abstraction || b.inst.clone) {
             continue;
@@ -780,6 +847,10 @@ fn snapshot_arrays(b: &mut BoxD) {
 
 fn uninst_box(e: &mut Engine, b: &mut BoxD) {
     snapshot_arrays(b);
+    if b.kind == Kind::Obj {
+        // an abstraction's contents come from its file and go with its instance
+        b.sub = None;
+    }
     for &id in &b.inst.objs {
         e.delete_obj(id);
     }
