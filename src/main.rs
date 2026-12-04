@@ -477,6 +477,9 @@ fn run_split(e: Engine, mut g: gui::Gui, mut step: impl FnMut(&mut Engine) -> Op
     use std::sync::Mutex;
     let shared = Mutex::new(Locked(e));
     let stop = AtomicBool::new(false);
+    // std's mutex isn't fair: an engine that is behind (always has a block to compute) would
+    // take the lock straight back every time and the editor would never get a frame in
+    let gui_waiting = AtomicBool::new(false);
     let mut restart = false;
     std::thread::scope(|sc| {
         let engine = std::thread::Builder::new()
@@ -493,13 +496,21 @@ fn run_split(e: Engine, mut g: gui::Gui, mut step: impl FnMut(&mut Engine) -> Op
                         Some(false) => std::thread::sleep(Duration::from_micros(500)),
                         Some(true) => {}
                     }
+                    // let a waiting editor have its frame (but don't wait on it forever)
+                    let mut spins = 0;
+                    while gui_waiting.load(Ordering::Acquire) && spins < 200 && !stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_micros(50));
+                        spins += 1;
+                    }
                 }
                 stop.store(true, Ordering::Relaxed);
             })
             .expect("engine thread");
         while !stop.load(Ordering::Relaxed) {
             let ok = {
+                gui_waiting.store(true, Ordering::Release);
                 let mut l = shared.lock().unwrap_or_else(|p| p.into_inner());
+                gui_waiting.store(false, Ordering::Release);
                 g.frame(&mut l.0)
             };
             g.present();
@@ -869,14 +880,21 @@ fn session(o: &Opts, io: &io::IoSettings, dev: Option<Device>, err: Option<Strin
         }
         None => {
             // no audio: follow the system clock
-            let start = Instant::now();
-            let t0 = e.w.time;
+            let mut start = Instant::now();
+            let mut t0 = e.w.time;
             let step = move |e: &mut Engine| -> Option<bool> {
                 drain(e, &rx.lock().unwrap_or_else(|p| p.into_inner()));
                 if e.w.quit || quit.load(Ordering::Relaxed) || limit.map(|l| e.w.time >= l).unwrap_or(false) {
                     return None;
                 }
-                let due = t0 + start.elapsed().as_secs_f64() * 1000.0;
+                let mut due = t0 + start.elapsed().as_secs_f64() * 1000.0;
+                // more than a second behind (the patch is too heavy for real time): forget the
+                // backlog rather than racing to catch up forever, as Pd's scheduler does
+                if due - e.w.time > 1000.0 {
+                    start = Instant::now();
+                    t0 = e.w.time;
+                    due = t0;
+                }
                 if e.w.time <= due {
                     Midi::pump(&mut midi, e);
                     e.tick();

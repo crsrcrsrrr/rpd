@@ -369,9 +369,8 @@ impl Gui {
         let h = rows.len() as i32 * ROW_H + 16 + if self.io.note.is_some() { ROW_H } else { 0 };
         let h = h.min(self.fb.h - y0 - 4);
         self.io.rect = (x0, y0, W, h);
-        self.fb.fill_alpha(x0 + 4, y0 + 4, W, h, rgb(0, 0, 0), 0.5);
-        self.fb.fill(x0, y0, W, h, rgb(18, 18, 22));
-        self.fb.rect(x0, y0, W, h, BAR_LINE, 1);
+        // plain black, no frame or rules (the user's choice)
+        self.fb.fill(x0, y0, W, h, rgb(0, 0, 0));
         let mut y = y0 + 8;
         let mut hit = vec![];
         let cols = ((W - LABEL_W - 40) / CW) as usize;
@@ -380,7 +379,6 @@ impl Gui {
             match &row {
                 Row::Heading(t) => {
                     self.font.text(&mut self.fb, x0 + 12, ty, t, SEL, 1);
-                    self.fb.fill(x0 + 12 + (t.len() as i32 + 1) * CW, y + ROW_H / 2, W - 24 - (t.len() as i32 + 1) * CW, 1, BAR_LINE);
                 }
                 Row::Status(t) => {
                     let t: String = t.chars().take(((W - 24) / CW) as usize).collect();
