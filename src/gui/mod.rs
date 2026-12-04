@@ -68,6 +68,8 @@ const HELP: &[&str] = &[
     "Ctrl+M        minimap on/off (click or drag on it to move the view)",
     "Ctrl+K        dac~ scope on/off (bottom right)",
     "              SCOPE / MAP / INSP / DSP / EDIT in the top bar are buttons too",
+    "top bar path  click a parent to go out, a subpatch chip to go in",
+    "diamond       top right: hollow = saved, filled = unsaved changes (click to save)",
     "Ctrl+R        console history panel   wheel        scroll (Shift: sideways)",
     "              (otherwise messages pop up bottom right for 10 s)",
     "",
@@ -191,6 +193,8 @@ pub struct Gui {
     /// redraw needed (input, resize); also when `sig` (what the view shows) changes
     dirty: bool,
     sig: u64,
+    /// clickable parts of the top bar's path: (x0, x1, target view)
+    crumbs: Vec<(i32, i32, Vec<usize>)>,
 }
 
 /// Test hook: RPD_GUI_SCRIPT=<file> drives the editor from a list of commands
@@ -256,6 +260,12 @@ fn iem_args(b: &BoxD) -> Option<(String, Vec<f32>)> {
         return None;
     }
     Some((name, w.map(|s| s.parse::<f32>().unwrap_or(f32::NAN)).collect()))
+}
+
+/// A subpatch's name for the top bar ("pd foo" -> "foo").
+fn sub_label(b: &BoxD) -> String {
+    let t = b.text.strip_prefix("pd").map(|t| t.trim()).unwrap_or(&b.text);
+    if t.is_empty() { "(subpatch)".into() } else { t.to_string() }
 }
 
 fn arg(a: &[f32], i: usize, def: f32) -> f32 {
@@ -356,6 +366,7 @@ impl Gui {
             prof_parts: [Duration::ZERO; 3],
             dirty: true,
             sig: 0,
+            crumbs: vec![],
             script: std::env::var("RPD_GUI_SCRIPT").ok().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| Script {
                 lines: t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect(),
                 pos: 0,
@@ -1148,7 +1159,20 @@ impl Gui {
 
     fn bar_click(&mut self, e: &mut Engine, m: (i32, i32)) {
         let w = self.fb.w;
-        if m.0 < 50 {
+        if let Some(v) = self.crumbs.iter().find(|c| m.0 >= c.0 && m.0 < c.1).map(|c| c.2.clone()) {
+            if v != self.docs[self.cur].view {
+                self.docs[self.cur].view = v;
+                self.reset_view_state();
+            }
+            return;
+        }
+        if m.0 >= w - 26 {
+            if self.docs[self.cur].untitled {
+                self.start_prompt(PromptKind::SaveAs);
+            } else {
+                self.save(e, None);
+            }
+        } else if m.0 < 50 {
             self.set_edit(e, !self.edit);
         } else if m.0 > w - 190 && m.0 < w - 110 {
             e.set_dsp(!e.w.dsp_on);
@@ -1905,7 +1929,8 @@ impl Gui {
                         s.chars().skip(s.chars().count() - cols).collect()
                     };
                 }
-                self.font.text(&mut self.fb, x + 2 * z, y + z, &s, if typing.is_some() { SEL } else { col }, z);
+                let tcol = if typing.is_some() { SEL } else { col };
+                self.font.text_mid_sharp(&mut self.fb, x + 3 * z, y as f32 + h as f32 / 2.0, &s, tcol, z);
                 // label: params are width min max position label receive send
                 if let Some(l) = param_name(b, 4) {
                     let l = inspector::unescape(&l);
@@ -2097,22 +2122,7 @@ impl Gui {
         let (mode, mc) = if self.edit { ("EDIT", SEL) } else { ("RUN ", DIM) };
         self.fb.fill(3, 3, 40, TOP - 6, mc);
         self.font.text(&mut self.fb, 9, ty, mode, BADGE_TEXT, 1);
-        let d = &self.docs[self.cur];
-        let mut crumbs = self.doc_name(self.cur);
-        let mut c = &d.root;
-        for &i in &d.view {
-            let b = &c.boxes[i];
-            crumbs.push_str(" > ");
-            crumbs.push_str(&b.text);
-            c = b.sub.as_deref().unwrap();
-        }
-        if d.dirty {
-            crumbs.push('*');
-        }
-        if self.docs.len() > 1 {
-            crumbs = format!("[{}/{}] {}", self.cur + 1, self.docs.len(), crumbs);
-        }
-        self.font.text(&mut self.fb, 52, ty, &crumbs, FG, 1);
+        self.draw_crumbs(w - 366, ty);
         // toggles: minimap, inspector
         for (x, bw, label, on) in [(w - 358, 54, "SCOPE", self.scope), (w - 298, 44, "MAP", self.minimap), (w - 248, 50, "INSP", self.insp)] {
             if on {
@@ -2128,6 +2138,94 @@ impl Gui {
         self.font.text(&mut self.fb, w - 186, ty, ds, BADGE_TEXT, 1);
         let right = format!("{}x  F1", self.z);
         self.font.text(&mut self.fb, w - 100, ty, &right, DIM, 1);
+        self.draw_save_mark(w - 22, self.docs[self.cur].dirty);
+    }
+
+    /// The save indicator: a 1:2 diamond, hollow when saved, filled when there are unsaved changes.
+    fn draw_save_mark(&mut self, x: i32, dirty: bool) {
+        let (hw, hh) = (4.0f32, 8.0f32);
+        let cx = x as f32 + hw + 0.5;
+        let cy = TOP as f32 / 2.0;
+        if dirty {
+            for row in 0..(2.0 * hh) as i32 {
+                let yy = cy - hh + row as f32 + 0.5;
+                let half = hw * (1.0 - (yy - cy).abs() / hh);
+                // coverage-weighted span so the slanted edges stay smooth
+                let (l, r) = (cx - half, cx + half);
+                for px in l.floor() as i32..=r.ceil() as i32 {
+                    let cov = ((px as f32 + 1.0).min(r) - (px as f32).max(l)).clamp(0.0, 1.0);
+                    self.fb.fill_alpha(px, yy as i32, 1, 1, SEL, cov);
+                }
+            }
+        } else {
+            let p = [(cx, cy - hh), (cx + hw, cy), (cx, cy + hh), (cx - hw, cy)];
+            for k in 0..4 {
+                let (a, b) = (p[k], p[(k + 1) % 4]);
+                self.fb.line(a.0, a.1, b.0, b.1, DIM, 1.0);
+            }
+        }
+    }
+
+    /// The path of the shown canvas (click a part to go out to it), then the subpatches of
+    /// this canvas as chips (click one to go in).  Stops before `limit`.
+    fn draw_crumbs(&mut self, limit: i32, ty: i32) {
+        let d = &self.docs[self.cur];
+        let mut parts: Vec<(String, Vec<usize>)> = vec![];
+        let mut label = self.doc_name(self.cur);
+        if self.docs.len() > 1 {
+            label = format!("[{}/{}] {}", self.cur + 1, self.docs.len(), label);
+        }
+        parts.push((label, vec![]));
+        let mut c = &d.root;
+        for (k, &i) in d.view.iter().enumerate() {
+            let b = &c.boxes[i];
+            parts.push((sub_label(b), d.view[..=k].to_vec()));
+            c = b.sub.as_deref().unwrap();
+        }
+        let kids: Vec<(String, Vec<usize>)> = c
+            .boxes
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.kind == Kind::Sub && b.text.starts_with("pd"))
+            .map(|(i, b)| {
+                let mut v = d.view.clone();
+                v.push(i);
+                (sub_label(b), v)
+            })
+            .collect();
+        self.crumbs.clear();
+        let mut x = 52;
+        let last = parts.len() - 1;
+        for (k, (name, view)) in parts.into_iter().enumerate() {
+            if k > 0 {
+                self.font.text(&mut self.fb, x, ty, ">", DIM, 1);
+                x += 2 * CW;
+            }
+            let wd = name.chars().count() as i32 * CW;
+            if x + wd > limit {
+                return;
+            }
+            self.font.text(&mut self.fb, x, ty, &name, if k == last { FG } else { DIM }, 1);
+            if k != last {
+                self.fb.fill(x, ty + LH - 2, wd, 1, BAR_LINE);
+            }
+            self.crumbs.push((x, x + wd, view));
+            x += wd + CW;
+        }
+        x += CW;
+        for (name, view) in kids {
+            let wd = (name.chars().count() as i32 + 2) * CW;
+            if x + wd > limit {
+                if x + 3 * CW <= limit {
+                    self.font.text(&mut self.fb, x, ty, "...", DIM, 1);
+                }
+                return;
+            }
+            self.fb.rect(x, 4, wd, TOP - 8, BAR_LINE, 1);
+            self.font.text(&mut self.fb, x + CW, ty, &name, DIM, 1);
+            self.crumbs.push((x, x + wd, view));
+            x += wd + 4;
+        }
     }
 
     fn draw_console(&mut self) {

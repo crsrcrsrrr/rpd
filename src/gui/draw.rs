@@ -187,6 +187,40 @@ impl Font {
         self.text_alpha(fb, x, y, s, c, z, 1.0);
     }
 
+    /// Text whose capitals/digits are centred on `cy`, drawn with crisper (contrast-boosted)
+    /// edges: for short values in small boxes.
+    pub fn text_mid_sharp(&mut self, fb: &mut Fb, x: i32, cy: f32, s: &str, c: Color, z: i32) {
+        let px = 12.0 * z as f32;
+        let cap = self.glyph(('0', z), px).0.height as f32;
+        let base = (cy + cap / 2.0).round() as i32;
+        for (i, ch) in s.chars().enumerate() {
+            if ch == ' ' {
+                continue;
+            }
+            let (m, bmp) = self.glyph((ch, z), px);
+            let gx = x + i as i32 * CW * z + m.xmin;
+            let gy = base - m.height as i32 - m.ymin;
+            for row in 0..m.height {
+                for col in 0..m.width {
+                    // steepen the coverage ramp: faint fringe pixels drop out, stems go solid
+                    let a = bmp[row * m.width + col] as i32;
+                    let a = ((a - 48) * 256 / 160).clamp(0, 256);
+                    if a > 0 {
+                        fb.blend_i(gx + col as i32, gy + row as i32, c, a);
+                    }
+                }
+            }
+        }
+    }
+
+    fn glyph(&mut self, key: (char, i32), px: f32) -> &(fontdue::Metrics, Vec<u8>) {
+        if !self.cache.contains_key(&key) {
+            let g = self.font.rasterize(key.0, px);
+            self.cache.insert(key, g);
+        }
+        &self.cache[&key]
+    }
+
     /// Text at opacity `alpha` (0..1).
     #[allow(clippy::too_many_arguments)]
     pub fn text_alpha(&mut self, fb: &mut Fb, x: i32, y: i32, s: &str, c: Color, z: i32, alpha: f32) {
