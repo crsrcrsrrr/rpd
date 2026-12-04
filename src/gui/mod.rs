@@ -2,6 +2,7 @@
 //! edit and run modes.  It runs on the engine thread, between scheduler ticks.
 
 pub mod doc;
+pub mod gauges;
 pub mod history;
 pub mod draw;
 pub mod inspector;
@@ -232,6 +233,7 @@ pub struct Gui {
     gop: Option<(Vec<usize>, (i32, i32))>,
     /// drawing the contents of a GOP box (no selection or text editing shown)
     inner_draw: bool,
+    gauges: gauges::Gauges,
 }
 
 /// Test hook: RPD_GUI_SCRIPT=<file> drives the editor from a list of commands
@@ -410,6 +412,7 @@ impl Gui {
             insp_size: (0, 0),
             gop: None,
             inner_draw: false,
+            gauges: gauges::Gauges::default(),
             script: std::env::var("RPD_GUI_SCRIPT").ok().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| Script {
                 lines: t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect(),
                 pos: 0,
@@ -766,6 +769,9 @@ impl Gui {
         }
         if std::mem::take(&mut self.hist_pend) {
             self.hist_check();
+        }
+        if self.gauges.update() {
+            self.dirty = true;
         }
         if self.last_draw.elapsed() >= FRAME {
             let sig = self.signature(e);
@@ -2372,7 +2378,8 @@ impl Gui {
         let (mode, mc) = if self.edit { ("EDIT", SEL) } else { ("RUN ", DIM) };
         self.fb.fill(3, 3, 40, TOP - 6, mc);
         self.font.text(&mut self.fb, 9, ty, mode, BADGE_TEXT, 1);
-        self.draw_crumbs(w - 422, ty);
+        self.draw_crumbs(w - 422 - gauges::GAUGES_W, ty);
+        self.draw_gauges(w - 418 - gauges::GAUGES_W);
         // toggles: minimap, inspector
         for (x, bw, label, on) in [(w - 414, 50, "HIST", self.hist), (w - 358, 54, "SCOPE", self.scope), (w - 298, 44, "MAP", self.minimap), (w - 248, 50, "INSP", self.insp)] {
             if on {
