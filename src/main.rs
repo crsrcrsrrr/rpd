@@ -53,7 +53,10 @@ patches and messages:
   -nostdin             don't read FUDI messages (\"name msg;\") from stdin
   -check               load the patches (no loadbang, no DSP), report errors and exit
   -verbose             print extra information
-  -gui                 open the patches in the SDL patch editor (or a new patch)
+  -nogui               no patch editor (by default the patches open in the editor,
+                       or a new patch if none is given; -batch/-render/-check never
+                       open it, nor does a session without a display)
+  -gui                 open the editor (the default; kept for old scripts)
 ";
 
 struct Opts {
@@ -108,7 +111,7 @@ fn parse_args() -> Result<Opts, String> {
         midi: true,
         midiin: vec![],
         midiout: vec![],
-        gui: false,
+        gui: true,
         prefs: true,
         stdpath: true,
     };
@@ -168,6 +171,7 @@ fn parse_args() -> Result<Opts, String> {
             "-midiout" => o.midiout.push(args.next().ok_or("-midiout needs a name")?),
             "-audioindev" => o.audioindev = Some(args.next().ok_or("-audioindev needs a name")?),
             "-gui" => o.gui = true,
+            "-nogui" => o.gui = false,
             "-noprefs" => o.prefs = false,
             "-nostdpath" => o.stdpath = false,
             "-stdpath" => o.stdpath = true,
@@ -179,6 +183,13 @@ fn parse_args() -> Result<Opts, String> {
             s if s.starts_with('-') => return Err(format!("unknown option {}", s)),
             _ => o.patches.push(PathBuf::from(a)),
         }
+    }
+    // with no display SDL still finds a driver (a DRM render node) and would draw an editor
+    // nobody can see: run without it instead
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if o.gui && !o.batch && !o.check && o.render.is_none() && !o.listdev && ["DISPLAY", "WAYLAND_DISPLAY", "SDL_VIDEODRIVER"].iter().all(|v| std::env::var_os(v).is_none()) {
+        eprintln!("gui: no display -- running without the editor (-nogui to say so)");
+        o.gui = false;
     }
     Ok(o)
 }

@@ -14,7 +14,7 @@ import os, subprocess, sys, time
 
 HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "net")
 RPD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "target", "release", "rpd")
-CMDS = {"pd": ["pd", "-nogui", "-nosound", "-nomidi", "-stderr", "-noprefs"], "rpd": [RPD, "-nosound", "-nomidi", "-nostdin"]}
+CMDS = {"pd": ["pd", "-nogui", "-nosound", "-nomidi", "-stderr", "-noprefs"], "rpd": [RPD, "-nogui", "-nosound", "-nomidi", "-nostdin"]}
 
 
 def run(prog, patch, sender):
