@@ -1990,7 +1990,9 @@ impl Gui {
         }
         if self.in_canvas(self.mouse) {
             self.placed_at_mouse = true;
-            self.to_patch(self.mouse)
+            // up and left of the pointer, so the pointer is on the box (Pd's canvas_howputnew)
+            let p = self.to_patch(self.mouse);
+            (p.0 - 3, p.1 - 3)
         } else {
             let s = self.cv().scroll;
             (s.0 + 30, s.1 + 30)
@@ -2063,7 +2065,7 @@ impl Gui {
         self.finish_edit(e);
         self.edit = true;
         self.autopatch = None;
-        let (x, y) = if self.in_canvas(self.mouse) { self.to_patch(self.mouse) } else { (30, 30) };
+        let (x, y) = if self.in_canvas(self.mouse) { let p = self.to_patch(self.mouse); (p.0 - 3, p.1 - 3) } else { (30, 30) };
         let mut n = 1;
         while e.w.arrays.contains_key(format!("array{}", n).as_str()) {
             n += 1;
