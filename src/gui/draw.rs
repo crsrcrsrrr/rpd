@@ -114,6 +114,10 @@ impl Fb {
         // walk the major axis, cover a short span across it
         let (a0, b0, a1, b1) = if steep { (y0, x0, y1, x1) } else { (x0, y0, x1, y1) };
         let (a0, b0, a1, b1) = if a0 > a1 { (a1, b1, a0, b0) } else { (a0, b0, a1, b1) };
+        // even widths: centre between pixels so a straight line covers whole pixels
+        // (a 2 px line on a pixel centre would draw as grey-white-grey, i.e. two thin lines)
+        let even = (wd.round() as i32) % 2 == 0 && (wd - wd.round()).abs() < 1e-3;
+        let (b0, b1) = if even { (b0 + 0.5, b1 + 0.5) } else { (b0, b1) };
         let k = (b1 - b0) / (a1 - a0);
         let scale = (1.0 + k * k).sqrt().recip();
         let (lo, hi) = (a0.round() as i32, a1.round() as i32);
