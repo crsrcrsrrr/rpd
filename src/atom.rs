@@ -302,11 +302,14 @@ fn parse_number(s: &str) -> Option<f32> {
     s.parse::<f64>().ok().map(|v| v as f32)
 }
 
-fn classify_token(text: String, escaped: bool) -> TAtom {
+fn classify_token(text: String, escaped: bool, dollar_escaped: bool) -> TAtom {
     if !escaped {
         if let Some(f) = parse_number(&text) {
             return TAtom::F(f);
         }
+    }
+    if dollar_escaped {
+        return TAtom::S(sym(&text));
     }
     // dollar detection: '$' followed by a digit
     let b = text.as_bytes();
@@ -326,19 +329,23 @@ enum Tok {
     Comma(bool),
 }
 
-fn tokenize(src: &str) -> Vec<Tok> {
+/// `fudi`: text as it arrives over a socket (Pd's plain binbuf_text), where `\$1` is the
+/// symbol "$1"; otherwise patch-file text, where `\$1` is how a dollar is saved.
+fn tokenize_mode(src: &str, fudi: bool) -> Vec<Tok> {
     let mut out = Vec::new();
     let mut chars = src.chars().peekable();
     let mut cur = String::new();
     let mut have = false;
     let mut escaped = false;
-    fn flush(cur: &mut String, have: &mut bool, escaped: &mut bool, out: &mut Vec<Tok>) {
+    let mut desc = false;
+    let flush = |cur: &mut String, have: &mut bool, escaped: &mut bool, desc: &mut bool, out: &mut Vec<Tok>| {
         if *have {
-            out.push(Tok::A(classify_token(std::mem::take(cur), *escaped)));
+            out.push(Tok::A(classify_token(std::mem::take(cur), *escaped, *desc)));
         }
         *have = false;
         *escaped = false;
-    }
+        *desc = false;
+    };
     while let Some(c) = chars.next() {
         match c {
             '\\' => match chars.next() {
@@ -349,17 +356,19 @@ fn tokenize(src: &str) -> Vec<Tok> {
                     have = true;
                     if n != '$' {
                         escaped = true;
+                    } else if fudi {
+                        desc = true;
                     }
                 }
                 None => {}
             },
-            ' ' | '\t' | '\n' | '\r' => flush(&mut cur, &mut have, &mut escaped, &mut out),
+            ' ' | '\t' | '\n' | '\r' => flush(&mut cur, &mut have, &mut escaped, &mut desc, &mut out),
             ';' => {
-                flush(&mut cur, &mut have, &mut escaped, &mut out);
+                flush(&mut cur, &mut have, &mut escaped, &mut desc, &mut out);
                 out.push(Tok::Semi(false));
             }
             ',' => {
-                flush(&mut cur, &mut have, &mut escaped, &mut out);
+                flush(&mut cur, &mut have, &mut escaped, &mut desc, &mut out);
                 out.push(Tok::Comma(false));
             }
             _ => {
@@ -368,8 +377,24 @@ fn tokenize(src: &str) -> Vec<Tok> {
             }
         }
     }
-    flush(&mut cur, &mut have, &mut escaped, &mut out);
+    flush(&mut cur, &mut have, &mut escaped, &mut desc, &mut out);
     out
+}
+
+fn tokenize(src: &str) -> Vec<Tok> {
+    tokenize_mode(src, false)
+}
+
+/// Parse text received over a socket: like parse_text, but `\$1` stays the symbol "$1".
+pub fn parse_fudi(src: &str) -> Vec<TAtom> {
+    tokenize_mode(src, true)
+        .into_iter()
+        .map(|t| match t {
+            Tok::A(a) => a,
+            Tok::Semi(_) => TAtom::Semi,
+            Tok::Comma(_) => TAtom::Comma,
+        })
+        .collect()
 }
 
 /// Parse FUDI / message text: `;` and `,` (escaped or not) become Semi/Comma atoms.
@@ -486,7 +511,7 @@ pub fn to_template(a: &[Atom]) -> Vec<TAtom> {
             Atom::S(s) => match &**s {
                 ";" => TAtom::Semi,
                 "," => TAtom::Comma,
-                _ => classify_token(s.to_string(), true),
+                _ => classify_token(s.to_string(), true, false),
             },
         })
         .collect()

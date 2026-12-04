@@ -130,7 +130,7 @@ impl Obj for Delay {
             }
             "stop" => cx.unclock(0),
             "tempo" => self.unit = parse_unit(m.arg_f(0), m.arg_s(1).as_deref().unwrap_or("msec")),
-            _ => {}
+            s => cx.error(&format!("delay: no method for '{}'", s)),
         }
     }
     fn clock(&mut self, _: u32, cx: &mut Cx) {

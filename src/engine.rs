@@ -697,7 +697,7 @@ impl Engine {
         let ids = match self.w.receivers.get(name) {
             Some(v) => v.clone(),
             None => {
-                self.w.error(&format!("{}: no such object", name));
+                self.w.error(&format!("{}: no such object ", name));
                 return;
             }
         };
