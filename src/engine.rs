@@ -144,6 +144,9 @@ pub struct World {
     pub scope_on: bool,
     /// while an abstraction's parent is being saved: state lists sent to [savestate]
     pub savestate_buf: Option<Vec<Vec<Atom>>>,
+    /// (object, outlet) of each message sent along cords since the editor last looked, so
+    /// it can light those cords up; None when no editor is watching
+    pub cord_log: Option<Vec<(ObjId, usize)>>,
 }
 
 /// Engine-level commands queued from object methods.
@@ -193,6 +196,7 @@ impl World {
             scope_pos: 0,
             scope_on: false,
             savestate_buf: None,
+            cord_log: None,
         }
     }
     pub fn bind(&mut self, name: &Sym, id: ObjId) {
@@ -654,6 +658,14 @@ impl Engine {
                 match o {
                     Out::Outlet(k, m) => {
                         let n = self.conns[id].get(k).map(|v| v.len()).unwrap_or(0);
+                        if n > 0 {
+                            if let Some(log) = &mut self.w.cord_log {
+                                // capped: a busy patch between two frames lights what it lights
+                                if log.len() < 8192 {
+                                    log.push((id, k));
+                                }
+                            }
+                        }
                         for j in 0..n {
                             let Some(&(t, i)) = self.conns[id][k].get(j) else { break };
                             self.deliver(t, i, m.clone());

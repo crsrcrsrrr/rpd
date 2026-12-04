@@ -1,6 +1,7 @@
-//! Cord routing: cords whose straight line would cross a box are routed around boxes with
-//! horizontal and vertical segments (A* over a sparse grid built from the boxes' edges, with
-//! a cost per bend).  Cords with a clear straight line stay straight, as in Pd.
+//! Cord routing: cords whose straight line would cross a box (their own two boxes included)
+//! are routed around boxes (A* over a sparse grid built from the boxes' edges, with a cost
+//! per bend), and the route's corners are cut at 45 degrees.  Cords with a clear straight line
+//! stay straight, as in Pd.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -10,6 +11,10 @@ const MARGIN: i32 = 12;
 /// Length of the straight bits leaving an outlet / entering an inlet.
 const STUB: i32 = 10;
 const BEND_COST: i64 = 40;
+/// Space kept around the cord's own two boxes: less than STUB, so the stubs are outside it.
+const OWN_MARGIN: i32 = 6;
+/// Longest 45-degree cut at a corner.
+const CHAMFER: i32 = 12;
 /// Give up on routing (and draw straight) past this many grid nodes.
 const MAX_NODES: usize = 40_000;
 
@@ -46,12 +51,17 @@ fn inside(p: (i32, i32), r: Rect) -> bool {
     p.0 > r.0 && p.0 < r.2 && p.1 > r.1 && p.1 < r.3
 }
 
-/// Path from outlet point `a` to inlet point `b` avoiding `obstacles` (the boxes other than
-/// the cord's own two).  Returns the corner points, `a` first and `b` last.
-pub fn route(a: (i32, i32), b: (i32, i32), obstacles: &[Rect]) -> Vec<(i32, i32)> {
-    let grown: Vec<Rect> = obstacles.iter().map(|r| (r.0 - MARGIN, r.1 - MARGIN, r.2 + MARGIN, r.3 + MARGIN)).collect();
-    // a cord that only grazes a box's margin stays straight
-    if !obstacles.iter().any(|&r| seg_hits_rect(a, b, (r.0 - 2, r.1 - 2, r.2 + 2, r.3 + 2))) {
+/// Path from outlet point `a` to inlet point `b` avoiding `obstacles` (the other boxes) and
+/// `own` (the cord's source and destination boxes: `a` is on the bottom edge of one, `b` on
+/// the top edge of the other).  Returns the corner points, `a` first and `b` last.
+pub fn route(a: (i32, i32), b: (i32, i32), obstacles: &[Rect], own: &[Rect]) -> Vec<(i32, i32)> {
+    let mut grown: Vec<Rect> = obstacles.iter().map(|r| (r.0 - MARGIN, r.1 - MARGIN, r.2 + MARGIN, r.3 + MARGIN)).collect();
+    grown.extend(own.iter().map(|r| (r.0 - OWN_MARGIN, r.1 - OWN_MARGIN, r.2 + OWN_MARGIN, r.3 + OWN_MARGIN)));
+    // a cord that only grazes a box's margin stays straight; its own boxes count only if it
+    // goes through them (leaving an outlet upwards, say)
+    let hits_other = obstacles.iter().any(|&r| seg_hits_rect(a, b, (r.0 - 2, r.1 - 2, r.2 + 2, r.3 + 2)));
+    let hits_own = own.iter().any(|&r| seg_hits_rect(a, b, (r.0 + 1, r.1 + 1, r.2 - 1, r.3 - 1)));
+    if !hits_other && !hits_own {
         return vec![a, b];
     }
     let s = (a.0, a.1 + STUB);
@@ -143,7 +153,37 @@ pub fn route(a: (i32, i32), b: (i32, i32), obstacles: &[Rect]) -> Vec<(i32, i32)
     let mut all = vec![a];
     all.extend(pts);
     all.push(b);
-    simplify(all)
+    chamfer(&simplify(all))
+}
+
+/// Cut each right-angle corner with a 45-degree segment (up to CHAMFER long on each side,
+/// and at most half of either neighbouring segment).
+fn chamfer(v: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    if v.len() < 3 {
+        return v.to_vec();
+    }
+    let mut out = vec![v[0]];
+    for i in 1..v.len() - 1 {
+        let (p, c, q) = (v[i - 1], v[i], v[i + 1]);
+        let axis = |u: (i32, i32), w: (i32, i32)| u.0 == w.0 || u.1 == w.1;
+        let turn = axis(p, c) && axis(c, q) && ((p.0 == c.0) != (c.0 == q.0));
+        if !turn {
+            out.push(c);
+            continue;
+        }
+        let len = |u: (i32, i32), w: (i32, i32)| (u.0 - w.0).abs() + (u.1 - w.1).abs();
+        let d = CHAMFER.min(len(p, c) / 2).min(len(c, q) / 2);
+        if d == 0 {
+            out.push(c);
+            continue;
+        }
+        let dir = |u: (i32, i32), w: (i32, i32)| ((w.0 - u.0).signum(), (w.1 - u.1).signum());
+        let (d1, d2) = (dir(p, c), dir(c, q));
+        out.push((c.0 - d1.0 * d, c.1 - d1.1 * d));
+        out.push((c.0 + d2.0 * d, c.1 + d2.1 * d));
+    }
+    out.push(v[v.len() - 1]);
+    out
 }
 
 /// Does segment p-q pass through the inside of r (not just along its edge)?
@@ -179,22 +219,43 @@ fn simplify(v: Vec<(i32, i32)>) -> Vec<(i32, i32)> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn straight_when_clear() {
-        assert_eq!(route((10, 20), (10, 100), &[(50, 40, 90, 60)]), vec![(10, 20), (10, 100)]);
+    /// every segment horizontal, vertical or at 45 degrees, and none entering a box
+    fn check(p: &[(i32, i32)], boxes: &[Rect]) {
+        for w in p.windows(2) {
+            let (dx, dy) = ((w[1].0 - w[0].0).abs(), (w[1].1 - w[0].1).abs());
+            assert!(dx == 0 || dy == 0 || dx == dy, "{:?} is neither straight nor 45 degrees", w);
+            for &r in boxes {
+                assert!(!seg_hits_rect(w[0], w[1], (r.0 + 1, r.1 + 1, r.2 - 1, r.3 - 1)), "{:?} goes through {:?}", w, r);
+            }
+        }
     }
 
     #[test]
-    fn goes_around_a_box() {
+    fn straight_when_clear() {
+        assert_eq!(route((10, 20), (10, 100), &[(50, 40, 90, 60)], &[]), vec![(10, 20), (10, 100)]);
+    }
+
+    #[test]
+    fn goes_around_a_box_with_45_degree_turns() {
         let obstacle = (0, 50, 40, 70);
-        let p = route((10, 20), (10, 100), &[obstacle]);
+        let p = route((10, 20), (10, 100), &[obstacle], &[]);
         assert!(p.len() > 2);
-        let g = (obstacle.0 - MARGIN, obstacle.1 - MARGIN, obstacle.2 + MARGIN, obstacle.3 + MARGIN);
-        for w in p.windows(2) {
-            assert!(w[0].0 == w[1].0 || w[0].1 == w[1].1, "{:?} not axis-aligned", w);
-            assert!(!crosses(w[0], w[1], g), "{:?} crosses the box", w);
-        }
+        check(&p, &[obstacle]);
+        assert!(p.windows(2).any(|w| (w[1].0 - w[0].0).abs() == (w[1].1 - w[0].1).abs()), "no 45 degree segment: {:?}", p);
         assert_eq!(p[0], (10, 20));
         assert_eq!(*p.last().unwrap(), (10, 100));
+    }
+
+    #[test]
+    fn avoids_its_own_boxes() {
+        // outlet at the bottom of the lower box, inlet on top of the upper one: the straight
+        // line would run back up through both
+        let src = (100, 200, 160, 220);
+        let dst = (100, 60, 160, 80);
+        let (a, b) = ((105, 220), (150, 60));
+        let p = route(a, b, &[], &[src, dst]);
+        assert!(p.len() > 2, "{:?}", p);
+        check(&p, &[src, dst]);
+        assert_eq!((p[0], *p.last().unwrap()), (a, b));
     }
 }

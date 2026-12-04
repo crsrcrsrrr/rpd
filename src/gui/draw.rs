@@ -108,6 +108,11 @@ impl Fb {
     }
     /// Antialiased line of width `wd` between pixel centres.
     pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, c: Color, wd: f32) {
+        self.line_alpha(x0, y0, x1, y1, c, wd, 1.0);
+    }
+    /// The same, `alpha` opaque.
+    #[allow(clippy::too_many_arguments)]
+    pub fn line_alpha(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, c: Color, wd: f32, alpha: f32) {
         let (dx, dy) = (x1 - x0, y1 - y0);
         let hw = wd / 2.0;
         if dx.abs() < 1e-3 && dy.abs() < 1e-3 {
@@ -130,7 +135,7 @@ impl Fb {
             let span = (hw + 1.5) / scale;
             for bb in (b - span).floor() as i32..=(b + span).ceil() as i32 {
                 let d = (bb as f32 - b).abs() * scale;
-                let cov = (hw + 0.5 - d).clamp(0.0, 1.0);
+                let cov = (hw + 0.5 - d).clamp(0.0, 1.0) * alpha;
                 if cov > 0.0 {
                     if steep {
                         self.blend(bb, a, c, cov);

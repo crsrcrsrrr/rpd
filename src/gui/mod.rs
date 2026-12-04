@@ -27,12 +27,27 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// grid spacing for snapping (Ctrl+G), in patch pixels
+const GRID: i32 = 10;
+
+/// One refresh of the display the window is on (60 Hz if it can't be told).
+fn refresh_interval(w: &sdl2::video::Window) -> Duration {
+    let hz = w.display_index().ok().and_then(|i| w.subsystem().current_display_mode(i).ok()).map(|m| m.refresh_rate).filter(|&r| r > 0).unwrap_or(60);
+    Duration::from_secs_f64(1.0 / hz.clamp(24, 500) as f64)
+}
+
+fn snap(v: i32) -> i32 {
+    (v as f32 / GRID as f32).round() as i32 * GRID
+}
+
 /// height of the top bar when shown
 const BAR_H: i32 = 22;
 const CON_LINES: i32 = 7;
 const IOW: i32 = 7;
 const IOH: i32 = 3;
 const FRAME: Duration = Duration::from_millis(16);
+/// how long a cord glows after carrying a message
+const FLASH: Duration = Duration::from_millis(250);
 /// console popups: shown this long, fading out over the last TOAST_FADE
 const TOAST_LIFE: Duration = Duration::from_secs(10);
 const TOAST_FADE: Duration = Duration::from_secs(3);
@@ -82,6 +97,7 @@ const HELP: &[&str] = &[
     "Ctrl+H        history panel: click a state to go there, a branch tag to switch branch",
     "Ctrl+,        audio & MIDI settings (devices, rate, buffer, channels, MIDI ports)",
     "triangle in the top-left corner: hide / show the top bar",
+    "Ctrl+G        snap boxes to a 10 px grid when moving and placing them",
     "Ctrl+J        route cords around boxes on/off (on: blocked cords go around)",
     "Ctrl+B        new branch at this state (editing after an undo forks a branch by itself)",
     "              (otherwise messages pop up bottom right for 10 s)",
@@ -212,6 +228,8 @@ pub struct Gui {
     map_rect: (i32, i32, i32, i32),
     map_xf: (f32, f32, f32),
     last_draw: Instant,
+    /// draw at most once per refresh of the display the window is on
+    frame_dt: Duration,
     bang_seen: HashMap<ObjId, (f32, Instant)>,
     msg_flash: HashMap<ObjId, Instant>,
     atom_type: Option<(usize, String)>,
@@ -247,6 +265,13 @@ pub struct Gui {
     routing: bool,
     /// a frame was drawn and not shown yet
     fresh: bool,
+    /// cords that carried a message lately: (object, outlet) -> when
+    flashes: HashMap<(ObjId, usize), Instant>,
+    /// snap boxes to the grid when moving and placing them (Ctrl+G)
+    grid: bool,
+    /// while moving boxes with the grid on: the box being steered and where it would be
+    /// without snapping
+    snap_anchor: Option<(usize, (i32, i32))>,
     /// the top bar is shown (the diamond at its left hides it; the one left in the corner
     /// brings it back)
     bar: bool,
@@ -384,6 +409,9 @@ impl Gui {
         let sdl = sdl2::init()?;
         let video = sdl.video()?;
         let window = video.window("rpd", 900, 650).resizable().position_centered().build().map_err(|e| e.to_string())?;
+        let frame_dt = refresh_interval(&window);
+        // light up cords as messages pass
+        e.w.cord_log = Some(vec![]);
         let canvas = window.into_canvas().build().map_err(|e| e.to_string())?;
         let tc = canvas.texture_creator();
         let (w, h) = canvas.output_size()?;
@@ -428,6 +456,7 @@ impl Gui {
             map_rect: (0, 0, 0, 0),
             map_xf: (0.0, 0.0, 0.0),
             last_draw: Instant::now() - FRAME,
+            frame_dt,
             bang_seen: HashMap::new(),
             msg_flash: HashMap::new(),
             atom_type: None,
@@ -451,6 +480,9 @@ impl Gui {
             routing: true,
             fresh: false,
             bar: true,
+            grid: false,
+            snap_anchor: None,
+            flashes: HashMap::new(),
             follow: None,
             placed_at_mouse: false,
             io: iopanel::IoPanel::default(),
@@ -627,6 +659,32 @@ impl Gui {
         } else {
             0
         }
+    }
+
+    /// Move the selection by a pointer movement of (dx, dy).  With the grid on, the anchor box
+    /// lands on grid points and the others keep their places relative to it.
+    fn move_sel(&mut self, dx: i32, dy: i32) {
+        let (dx, dy) = match (self.grid, self.snap_anchor) {
+            (true, Some((a, raw))) if a < self.cv().boxes.len() => {
+                let raw = (raw.0 + dx, raw.1 + dy);
+                self.snap_anchor = Some((a, raw));
+                let b = &self.cv().boxes[a];
+                (snap(raw.0) - b.x, snap(raw.1) - b.y)
+            }
+            _ => (dx, dy),
+        };
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        let sel = self.sel.clone();
+        let c = cvm(&mut self.docs, self.cur);
+        for i in sel {
+            if let Some(b) = c.boxes.get_mut(i) {
+                b.x += dx;
+                b.y += dy;
+            }
+        }
+        self.docs[self.cur].dirty = true;
     }
 
     /// Where the canvas starts: below the top bar, or at the top when it is hidden.
@@ -819,7 +877,8 @@ impl Gui {
                     return vec![a, b];
                 }
                 let obstacles: Vec<route::Rect> = rects.iter().enumerate().filter(|(i, _)| *i != cn.0 && *i != cn.2).filter_map(|(_, r)| *r).collect();
-                route::route(a, b, &obstacles)
+                let own: Vec<route::Rect> = [cn.0, cn.2].iter().filter_map(|&i| rects.get(i).copied().flatten()).collect();
+                route::route(a, b, &obstacles, &own)
             })
             .collect();
         let paths = std::rc::Rc::new(paths);
@@ -836,6 +895,15 @@ impl Gui {
     /// Handle events and redraw when due.  false once the user has quit.
     pub fn frame(&mut self, e: &mut Engine) -> bool {
         let evs: Vec<Event> = self.pump.poll_iter().collect();
+        if let Some(log) = &mut e.w.cord_log {
+            if !log.is_empty() {
+                let now = Instant::now();
+                for k in log.drain(..) {
+                    self.flashes.insert(k, now);
+                }
+            }
+        }
+        self.flashes.retain(|_, t| t.elapsed() < FLASH);
         if !evs.is_empty() || self.io.poll() {
             self.dirty = true;
         }
@@ -879,7 +947,7 @@ impl Gui {
         if self.gauges.update() {
             self.dirty = true;
         }
-        if self.last_draw.elapsed() >= FRAME {
+        if self.last_draw.elapsed() >= self.frame_dt {
             let sig = self.signature(e);
             if !self.dirty && sig == self.sig {
                 return true;
@@ -902,6 +970,11 @@ impl Gui {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         e.w.dsp_on.hash(&mut h);
+        (self.bar, self.grid, self.routing).hash(&mut h);
+        // glowing cords fade frame by frame
+        if !self.flashes.is_empty() {
+            Instant::now().hash(&mut h);
+        }
         if self.scope && e.w.dsp_on {
             // the scope moves while DSP runs
             Instant::now().hash(&mut h);
@@ -1059,6 +1132,9 @@ impl Gui {
     fn event(&mut self, e: &mut Engine, ev: Event) {
         match ev {
             Event::Quit { .. } => self.try_quit(e),
+            Event::Window { win_event: WindowEvent::Moved(..), .. } => {
+                self.frame_dt = refresh_interval(self.canvas.window());
+            }
             Event::Window { win_event: WindowEvent::SizeChanged(..), .. } | Event::Window { win_event: WindowEvent::Resized(..), .. } => {
                 if let Ok((w, h)) = self.canvas.output_size() {
                     if w as i32 != self.fb.w || h as i32 != self.fb.h {
@@ -1135,15 +1211,7 @@ impl Gui {
             } else {
                 let (dx, dy) = (p.0 - last.0, p.1 - last.1);
                 if dx != 0 || dy != 0 {
-                    let sel = self.sel.clone();
-                    let c = cvm(&mut self.docs, self.cur);
-                    for i in sel {
-                        if let Some(b) = c.boxes.get_mut(i) {
-                            b.x += dx;
-                            b.y += dy;
-                        }
-                    }
-                    self.docs[self.cur].dirty = true;
+                    self.move_sel(dx, dy);
                     self.follow = Some((doc, view, p));
                 }
                 return;
@@ -1163,13 +1231,7 @@ impl Gui {
             Drag::Move { last, .. } => {
                 let (dx, dy) = (p.0 - last.0, p.1 - last.1);
                 if dx != 0 || dy != 0 {
-                    let sel = self.sel.clone();
-                    let c = cvm(&mut self.docs, self.cur);
-                    for i in sel {
-                        c.boxes[i].x += dx;
-                        c.boxes[i].y += dy;
-                    }
-                    self.docs[self.cur].dirty = true;
+                    self.move_sel(dx, dy);
                     self.drag = Drag::Move { last: p };
                 } else {
                     self.drag = Drag::Move { last };
@@ -1349,6 +1411,8 @@ impl Gui {
         } else if !self.sel.contains(&i) {
             self.sel = vec![i];
         }
+        let b = &self.cv().boxes[i];
+        self.snap_anchor = Some((i, (b.x, b.y)));
         self.drag = Drag::Move { last: p };
     }
 
@@ -1498,6 +1562,10 @@ impl Gui {
             self.insp = !self.insp;
         } else if m.0 > w - 298 && m.0 < w - 254 {
             self.minimap = !self.minimap;
+        } else if m.0 > w - 582 && m.0 < w - 532 {
+            self.routing = !self.routing;
+        } else if m.0 > w - 526 && m.0 < w - 476 {
+            self.grid = !self.grid;
         } else if m.0 > w - 470 && m.0 < w - 420 {
             self.io_toggle();
         } else if m.0 > w - 414 && m.0 < w - 364 {
@@ -1840,6 +1908,7 @@ impl Gui {
         match (k, shift) {
             (Keycode::E, false) => self.set_edit(e, !self.edit),
             (Keycode::Comma, false) => self.io_toggle(),
+            (Keycode::G, false) => self.grid = !self.grid,
             (Keycode::Z, false) => self.undo(e),
             (Keycode::Z, true) | (Keycode::Y, false) => self.redo(e),
             (Keycode::H, false) => self.hist = !self.hist,
@@ -2019,14 +2088,20 @@ impl Gui {
                 if !self.cv().boxes[i].inst.outs.is_empty() {
                     self.autopatch = Some(i);
                 }
-                return (g.x, g.y + g.h + 10);
+                let p = (g.x, g.y + g.h + 10);
+                return if self.grid { (snap(p.0), snap(p.1)) } else { p };
             }
         }
         if self.in_canvas(self.mouse) {
             self.placed_at_mouse = true;
             // up and left of the pointer, so the pointer is on the box (Pd's canvas_howputnew)
             let p = self.to_patch(self.mouse);
-            (p.0 - 3, p.1 - 3)
+            let p = (p.0 - 3, p.1 - 3);
+            if self.grid {
+                (snap(p.0), snap(p.1))
+            } else {
+                p
+            }
         } else {
             let s = self.cv().scroll;
             (s.0 + 30, s.1 + 30)
@@ -2038,6 +2113,10 @@ impl Gui {
         if self.placed_at_mouse {
             let p = self.to_patch(self.mouse);
             self.follow = Some((self.cur, self.docs[self.cur].view.clone(), p));
+            if let Some(&i) = self.sel.first() {
+                let b = &self.cv().boxes[i];
+                self.snap_anchor = Some((i, (b.x, b.y)));
+            }
         }
     }
 
@@ -2117,6 +2196,27 @@ impl Gui {
 
     // ------------------------------------------------------------ drawing
 
+    /// Faint dots on the grid points (edit mode, grid on).
+    fn draw_grid(&mut self) {
+        let z = self.z;
+        let scroll = self.cv().scroll;
+        let step = GRID * z;
+        let (x0, y0) = (self.left(), self.top());
+        // first grid point at or after the canvas's top-left corner
+        let ox = (-scroll.0).rem_euclid(GRID) * z;
+        let oy = (-scroll.1).rem_euclid(GRID) * z;
+        let col = rgb(45, 45, 45);
+        let mut y = y0 + oy;
+        while y < self.fb.h {
+            let mut x = x0 + ox;
+            while x < self.fb.w {
+                self.fb.fill(x, y, z.max(1), z.max(1), col);
+                x += step;
+            }
+            y += step;
+        }
+    }
+
     fn draw(&mut self, e: &Engine) {
         let title = format!("{}{} - rpd", self.doc_name(self.cur), if self.docs[self.cur].dirty { "*" } else { "" });
         if title != self.title {
@@ -2127,6 +2227,9 @@ impl Gui {
         self.fb.clear(BG);
         let ch = self.con_h();
         self.fb.set_clip(self.left(), self.top(), self.fb.w - self.left(), self.fb.h - self.top() - ch);
+        if self.grid && self.edit {
+            self.draw_grid();
+        }
         let t0 = Instant::now();
         self.draw_canvas(e);
         self.prof_parts[0] += t0.elapsed();
@@ -2199,6 +2302,18 @@ impl Gui {
                 let sig = Self::is_sig_conn(c, cn, e);
                 let col = if self.sel_conn == Some(k) { SEL } else { FG };
                 let w = if sig { 2.0 } else { 1.0 } * z as f32;
+                // a control cord that just carried a message glows, fading out
+                if !sig {
+                    let src = c.boxes.get(cn.0).and_then(|b| b.inst.outs.get(cn.1)).copied();
+                    if let Some(t) = src.and_then(|s| self.flashes.get(&s)) {
+                        let a = 1.0 - t.elapsed().as_secs_f32() / FLASH.as_secs_f32();
+                        if a > 0.0 {
+                            for s in path.windows(2) {
+                                self.fb.line_alpha(tx(s[0].0) as f32, ty(s[0].1) as f32, tx(s[1].0) as f32, ty(s[1].1) as f32, FG, 5.0 * z as f32, 0.45 * a);
+                            }
+                        }
+                    }
+                }
                 for s in path.windows(2) {
                     self.fb.line(tx(s[0].0) as f32, ty(s[0].1) as f32, tx(s[1].0) as f32, ty(s[1].1) as f32, col, w);
                 }
@@ -2575,10 +2690,16 @@ impl Gui {
         self.draw_bar_toggle();
         self.fb.fill(16, 3, 40, self.top() - 6, mc);
         self.font.text(&mut self.fb, 22, ty, mode, BADGE_TEXT, 1);
-        self.draw_crumbs(w - 478 - gauges::GAUGES_W, ty);
-        self.draw_gauges(w - 474 - gauges::GAUGES_W);
+        // the patch path comes first: on a narrow window the CPU / MEM gauges make room for it
+        let gx = w - 586 - gauges::GAUGES_W;
+        if gx - 65 >= 180 {
+            self.draw_crumbs(gx - 4, ty);
+            self.draw_gauges(gx);
+        } else {
+            self.draw_crumbs(w - 590, ty);
+        }
         // toggles: minimap, inspector
-        for (x, bw, label, on) in [(w - 470, 50, "I/O", self.io.open), (w - 414, 50, "HIST", self.hist), (w - 358, 54, "SCOPE", self.scope), (w - 298, 44, "MAP", self.minimap), (w - 248, 50, "INSP", self.insp)] {
+        for (x, bw, label, on) in [(w - 582, 50, "ROUTE", self.routing), (w - 526, 50, "GRID", self.grid), (w - 470, 50, "I/O", self.io.open), (w - 414, 50, "HIST", self.hist), (w - 358, 54, "SCOPE", self.scope), (w - 298, 44, "MAP", self.minimap), (w - 248, 50, "INSP", self.insp)] {
             if on {
                 self.fb.fill(x, 3, bw, self.top() - 6, SEL);
             } else {
