@@ -197,10 +197,30 @@ impl fmt::Display for Msg {
             _ => put(f, &self.sel)?,
         }
         for a in &self.args {
-            put(f, &a.to_string())?;
+            match a {
+                Atom::S(s) => put(f, &print_sym(s))?,
+                _ => put(f, &a.to_string())?,
+            }
         }
         Ok(())
     }
+}
+
+/// A symbol as Pd's atom_string shows it: `\` and `$` before a digit get a backslash.
+/// (";" and "," stand for Pd's separator atoms here, so they stay bare.)
+pub fn print_sym(s: &str) -> String {
+    if !s.contains('\\') && !s.contains('$') {
+        return s.to_string();
+    }
+    let b: Vec<char> = s.chars().collect();
+    let mut o = String::new();
+    for (i, &c) in b.iter().enumerate() {
+        if c == '\\' || (c == '$' && b.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
+            o.push('\\');
+        }
+        o.push(c);
+    }
+    o
 }
 
 /// Format a float like C's `%g` (what Pd uses for printing and saving).
@@ -498,4 +518,17 @@ mod tests {
         assert_eq!(parse_text("1e3 -5 - +2 foo")[0], TAtom::F(1000.0));
         assert_eq!(parse_text("-")[0], TAtom::S(sym("-")));
     }
+}
+
+/// Atoms as written, without `$` substitution (`$1` stays the symbol "$1").
+pub fn literal(a: &[TAtom]) -> Vec<Atom> {
+    a.iter()
+        .map(|a| match a {
+            TAtom::F(f) => Atom::F(*f),
+            TAtom::S(s) | TAtom::DollSym(s) => Atom::S(s.clone()),
+            TAtom::Semi => Atom::S(sym(";")),
+            TAtom::Comma => Atom::S(sym(",")),
+            TAtom::Dollar(n) => Atom::S(sym(&format!("${}", n))),
+        })
+        .collect()
 }

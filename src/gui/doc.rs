@@ -43,6 +43,7 @@ pub struct Inst {
     pub main: Option<ObjId>,
     pub array: Option<Array>,
     pub abstraction: bool,
+    pub clone: bool,
 }
 
 pub struct BoxD {
@@ -629,9 +630,10 @@ fn inst_box(e: &mut Engine, ec: CanvasId, env: &[Atom], paths: &[PathBuf], b: &m
                 if name == "clone" {
                     done = true;
                     match clone::create_clone(e, ec, &atoms[1..], paths, depth) {
-                        Ok((i, o)) => {
+                        Ok((i, o, _)) => {
                             inst.ins = i.into_iter().map(|x| (x, 0)).collect();
                             inst.outs = o.into_iter().map(|x| (x, 0)).collect();
+                            inst.clone = true;
                         }
                         Err(err) => {
                             e.w.error(&format!("clone: {}", err));
@@ -721,7 +723,47 @@ fn inst_box(e: &mut Engine, ec: CanvasId, env: &[Atom], paths: &[PathBuf], b: &m
     }
     inst.objs = (id0..e.next_id()).filter(|&i| e.obj_ref(i).is_some() && e.obj_canvas(i) == ec).collect();
     inst.canvases = (c0..e.canvases.len()).filter(|&k| e.canvases[k].parent == Some(ec) && e.canvases[k].alive).collect();
+    if inst.abstraction || inst.clone {
+        restore_state(e, &inst.canvases, &b.extra);
+    }
     b.inst = inst;
+}
+
+fn is_state_rec(r: &str) -> bool {
+    r.starts_with("#A saved") || r.starts_with("#A set")
+}
+
+/// Replay `#A saved` / `#A set n` records to an abstraction's or clone's instances.
+fn restore_state(e: &mut Engine, insts: &[CanvasId], extra: &[String]) {
+    let mut phase = insts.len().saturating_sub(1);
+    for r in extra.iter().filter(|r| is_state_rec(r)) {
+        let a = literal(&parse_text(r)[2..]);
+        if r.starts_with("#A set") {
+            phase = a.first().map(|x| x.getf()).unwrap_or(0.0) as usize;
+        } else if let Some(&c) = insts.get(phase) {
+            e.canvas_saved(c, &a);
+        }
+    }
+}
+
+/// Ask every abstraction's [savestate] for its state and store it in the boxes' `#A` records.
+pub fn collect_state(e: &mut Engine, c: &mut CanvasD) {
+    for b in &mut c.boxes {
+        if let Some(sub) = &mut b.sub {
+            collect_state(e, sub);
+        }
+        if !(b.inst.abstraction || b.inst.clone) {
+            continue;
+        }
+        b.extra.retain(|r| !is_state_rec(r));
+        for rec in e.state_records(&b.inst.canvases, b.inst.clone) {
+            let t: Vec<TAtom> = rec.iter().map(|a| match a {
+                Atom::F(f) => TAtom::F(*f),
+                Atom::S(s) => TAtom::S(s.clone()),
+            }).collect();
+            b.extra.push(file_atoms(&t));
+        }
+    }
 }
 
 /// Copy live array contents back into the document (before a canvas is rebuilt).

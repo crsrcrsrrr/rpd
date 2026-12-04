@@ -425,6 +425,7 @@ impl Gui {
             d.root.header[2] = TAtom::F(w as f32);
             d.root.header[3] = TAtom::F(h as f32);
         }
+        collect_state(e, &mut d.root);
         let mut text = String::new();
         save_canvas(&d.root, &mut text);
         match std::fs::write(&d.path, text) {

@@ -426,6 +426,44 @@ def c_subpatch_abs():
 
 
 @test
+def c_savestate():
+    p = P()
+    p.obj("t_ss 1")
+    p.lines.append("#A saved 1 2 foo;")
+    p.lines.append("#A saved bar \\$1;")
+    p.obj("t_ss 2")
+    p.obj("clone t_ss 3")
+    p.lines.append("#A set 0;")
+    p.lines.append("#A saved zero;")
+    p.lines.append("#A set 2;")
+    p.lines.append("#A saved two;")
+    p.lines.append("#A set 2;")
+    p.obj("clone t_ss 2")
+    p.lines.append("#A saved last;")
+    p.lines.append("#A set 7;")
+    p.lines.append("#A saved ignored;")
+    sv = p.obj("savestate")
+    p.c(sv, 0, p.obj("print top"))
+    m = p.msg("5")
+    lb = p.obj("loadbang")
+    p.c(lb, 0, m)
+    p.c(m, 0, sv)
+    p.finish()
+
+    a = P()
+    sv = a.obj("savestate")
+    pr = a.obj("print state-\\$1")
+    a.c(sv, 0, pr)
+    inner = P()
+    sv2 = inner.obj("savestate")
+    inner.c(sv2, 0, inner.obj("print inner-state"))
+    a.subpatch("in", inner)
+    lb = a.obj("loadbang")
+    a.c(lb, 0, a.obj("print loaded-\\$1"))
+    return p, {"t_ss.pd": a}
+
+
+@test
 def c_gui():
     p = P()
     tg = p.obj("tgl 15 1 empty empty empty 17 7 0 10 #fcfcfc #000000 #000000 1 7")

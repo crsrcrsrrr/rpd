@@ -145,6 +145,8 @@ pub struct World {
     pub scope_len: usize,
     pub scope_pos: usize,
     pub scope_on: bool,
+    /// while an abstraction's parent is being saved: state lists sent to [savestate]
+    pub savestate_buf: Option<Vec<Vec<Atom>>>,
 }
 
 /// Engine-level commands queued from object methods.
@@ -193,6 +195,7 @@ impl World {
             scope_len: 4096,
             scope_pos: 0,
             scope_on: false,
+            savestate_buf: None,
         }
     }
     pub fn bind(&mut self, name: &Sym, id: ObjId) {
@@ -1074,5 +1077,63 @@ impl Engine {
             self.flush(id, vec![o]);
         }
         self.dsp_msgs = msgs;
+    }
+
+    // ---------------------------------------------------------------- savestate
+
+    /// [savestate] objects of a canvas, in Pd's order (subpatches but not nested abstractions).
+    fn savestates(&self, c: CanvasId, v: &mut Vec<ObjId>) {
+        for it in &self.canvases[c].items {
+            match *it {
+                Item::Obj(id) if self.objs[id].is_some() && &*self.info[id].name == "savestate" => v.push(id),
+                Item::Canvas(cc) if self.canvases[cc].alive && !self.canvases[cc].is_abstraction => self.savestates(cc, v),
+                _ => {}
+            }
+        }
+    }
+
+    /// `saved` message to an abstraction (from `#A saved ...` in its parent's file).
+    pub fn canvas_saved(&mut self, c: CanvasId, args: &[Atom]) {
+        let mut v = vec![];
+        self.savestates(c, &mut v);
+        for id in v {
+            let l = args.to_vec();
+            self.call(id, move |_, cx| cx.outatoms(0, l));
+        }
+    }
+
+    /// Ask an abstraction's [savestate] objects for their state (Pd's canvas_statesavers_doit).
+    pub fn statesavers(&mut self, c: CanvasId) -> Vec<Vec<Atom>> {
+        let mut v = vec![];
+        self.savestates(c, &mut v);
+        let was = self.w.savestate_buf.replace(vec![]);
+        for id in v {
+            self.call(id, |_, cx| cx.outb(1));
+        }
+        std::mem::replace(&mut self.w.savestate_buf, was).unwrap_or_default()
+    }
+
+    /// The `#A` records that follow an abstraction (one canvas) or clone (its instances) when saved.
+    pub fn state_records(&mut self, insts: &[CanvasId], clone: bool) -> Vec<Vec<Atom>> {
+        let saved = |l: Vec<Atom>| {
+            let mut r = vec![Atom::S(sym("#A")), Atom::S(sym("saved"))];
+            r.extend(l);
+            r
+        };
+        if !clone {
+            return insts.first().map(|&c| self.statesavers(c).into_iter().map(saved).collect()).unwrap_or_default();
+        }
+        let mut out = vec![];
+        for (i, &c) in insts.iter().enumerate() {
+            let st = self.statesavers(c);
+            if !st.is_empty() {
+                out.push(vec![Atom::S(sym("#A")), Atom::S(sym("set")), Atom::F(i as f32)]);
+                out.extend(st.into_iter().map(saved));
+            }
+        }
+        if !out.is_empty() {
+            out.push(vec![Atom::S(sym("#A")), Atom::S(sym("set")), Atom::F(insts.len() as f32 - 1.0)]);
+        }
+        out
     }
 }

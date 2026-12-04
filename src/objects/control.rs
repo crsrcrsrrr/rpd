@@ -575,7 +575,7 @@ impl Obj for Print {
                     format!("list {}", m)
                 }
             }
-            "symbol" => format!("symbol {}", m.arg_s(0).unwrap_or_else(|| sym(""))),
+            "symbol" => format!("symbol {}", print_sym(&m.arg_s(0).unwrap_or_else(|| sym("")))),
             _ => m.to_string(),
         };
         if self.prefix.is_empty() {

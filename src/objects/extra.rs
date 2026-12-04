@@ -4,6 +4,7 @@ use super::control::Nop;
 use super::*;
 
 pub fn register(r: &mut HashMap<&'static str, Ctor>) {
+    r.insert("savestate", |_, _| ok(SaveState));
     r.insert("bob~", |_, _| ok(Bob { state: [0.0; 4], derivs: [0.0; 4], sat: 3.0, oversample: 2, sr: 44100.0 }));
     r.insert("poly", |a, _| {
         let n = argf(a, 0, 1.0).max(1.0) as usize;
@@ -554,6 +555,27 @@ impl Obj for LrShift {
         for i in 0..n {
             let j = i + self.n;
             outs[i as usize] = if j >= 0 && j < n { ins[j as usize] } else { 0.0 };
+        }
+    }
+}
+
+/// [savestate]: lets an abstraction store a list in its parent patch (see Engine::statesavers).
+struct SaveState;
+impl Obj for SaveState {
+    fn ninlets(&self) -> usize {
+        1
+    }
+    fn noutlets(&self) -> usize {
+        2
+    }
+    fn msg(&mut self, _: usize, m: &Msg, cx: &mut Cx) {
+        if !matches!(&*m.sel, "list" | "float" | "symbol" | "bang") {
+            cx.error(&format!("savestate: no method for '{}'", m.sel));
+            return;
+        }
+        match cx.w.savestate_buf.as_mut() {
+            Some(b) => b.push(m.to_list()),
+            None => cx.error("savestate: ignoring message sent when not saving parent"),
         }
     }
 }

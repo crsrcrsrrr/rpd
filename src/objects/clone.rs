@@ -86,7 +86,7 @@ impl Obj for CloneOut {
     }
 }
 
-pub fn create_clone(e: &mut Engine, canvas: CanvasId, args: &[Atom], paths: &[PathBuf], depth: usize) -> Result<(Vec<ObjId>, Vec<ObjId>), String> {
+pub fn create_clone(e: &mut Engine, canvas: CanvasId, args: &[Atom], paths: &[PathBuf], depth: usize) -> Result<(Vec<ObjId>, Vec<ObjId>, Vec<CanvasId>), String> {
     let mut i = 0;
     let mut start = 0usize;
     let mut prepend = true;
@@ -116,14 +116,16 @@ pub fn create_clone(e: &mut Engine, canvas: CanvasId, args: &[Atom], paths: &[Pa
     let rest = &args[(i + 2).min(args.len())..];
     let path = find_abstraction_by_canvas(e, canvas, &name, paths).ok_or_else(|| format!("{}: abstraction not found", name))?;
     let mut insts = vec![];
+    let mut inst_canvases = vec![];
     for k in 0..n {
         let mut a = vec![];
         if prepend {
             a.push(Atom::F((start + k) as f32));
         }
         a.extend_from_slice(rest);
-        let (_, ins, outs) = load_abstraction(e, canvas, &path, &a, depth)?;
+        let (c, ins, outs) = load_abstraction(e, canvas, &path, &a, depth)?;
         insts.push((ins, outs));
+        inst_canvases.push(c);
     }
     let (ins0, outs0) = insts[0].clone();
     let mut box_ins = vec![];
@@ -151,5 +153,5 @@ pub fn create_clone(e: &mut Engine, canvas: CanvasId, args: &[Atom], paths: &[Pa
         }
         box_outs.push(id);
     }
-    Ok((box_ins, box_outs))
+    Ok((box_ins, box_outs, inst_canvases))
 }

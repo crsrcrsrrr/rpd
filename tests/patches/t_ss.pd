@@ -1,0 +1,12 @@
+#N canvas 0 50 450 300 12;
+#X obj 10 10 savestate;
+#X obj 25 30 print state-\$1;
+#X connect 0 0 1 0;
+#N canvas 0 50 450 300 in 0;
+#X obj 10 10 savestate;
+#X obj 25 30 print inner-state;
+#X connect 0 0 1 0;
+#X restore 40 50 pd in;
+#X obj 55 70 loadbang;
+#X obj 70 90 print loaded-\$1;
+#X connect 3 0 4 0;

@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 enum Entry {
     Obj(ObjId),
     /// subpatch / abstraction box: per inlet and outlet, the object that stands in for it
-    Box { inlets: Vec<ObjId>, outlets: Vec<ObjId> },
+    /// `insts`: abstraction or clone instance canvases (targets of `#A saved`), `phase`: the
+    /// instance `#A saved` goes to (clone's `#A set n`)
+    Box { inlets: Vec<ObjId>, outlets: Vec<ObjId>, insts: Vec<CanvasId>, phase: usize },
     /// comment, failed object, scalar...
     Nothing,
 }
@@ -60,7 +62,7 @@ fn load(e: &mut Engine, canvas: CanvasId, text: &str, args: Vec<Atom>, inherited
         if rec.len() < 2 {
             continue;
         }
-        if rec[0] == TAtom::S(sym("#A")) {
+        if rec[0] == TAtom::S(sym("#A")) && matches!(rec[1], TAtom::F(_)) {
             if let (Some(fr), TAtom::F(start)) = (stack.last(), &rec[1]) {
                 if let Some(arr) = &fr.last_array {
                     let mut a = arr.borrow_mut();
@@ -119,6 +121,8 @@ fn load(e: &mut Engine, canvas: CanvasId, text: &str, args: Vec<Atom>, inherited
                 parent.entries.push(Entry::Box {
                     inlets: fr.inlets.iter().map(|x| x.1).collect(),
                     outlets: fr.outlets.iter().map(|x| x.1).collect(),
+                    insts: vec![],
+                    phase: 0,
                 });
                 if let Some(TAtom::S(s)) = rec.get(4) {
                     if &**s == "pd" {
@@ -165,6 +169,17 @@ fn load(e: &mut Engine, canvas: CanvasId, text: &str, args: Vec<Atom>, inherited
                 let (obj, arr) = objects::tables::ArrayObj::create(&name, size, &mut e.w, id);
                 e.add(fr.canvas, sym("array"), Box::new(obj));
                 fr.last_array = Some(arr);
+            }
+            ("#A", "saved") | ("#A", "set") => {
+                let fr = stack.last_mut().ok_or("no canvas")?;
+                let args = literal(&rec[2..]);
+                if let Some(Entry::Box { insts, phase, .. }) = fr.entries.last_mut() {
+                    if &**kind == "set" {
+                        *phase = args.first().map(|a| a.getf()).unwrap_or(0.0) as usize;
+                    } else if let Some(&c) = insts.get(*phase) {
+                        e.canvas_saved(c, &args);
+                    }
+                }
             }
             ("#A", _) => {
                 let fr = stack.last_mut().ok_or("no canvas")?;
@@ -277,7 +292,7 @@ fn create_obj(e: &mut Engine, fr: &mut Frame, atoms: &[Atom], x: f32, depth: usi
     if name == "clone" {
         let paths = fr.paths.clone();
         return match objects::clone::create_clone(e, fr.canvas, &atoms[1..], &paths, depth) {
-            Ok((ins, outs)) => Entry::Box { inlets: ins, outlets: outs },
+            Ok((ins, outs, insts)) => Entry::Box { inlets: ins, outlets: outs, phase: insts.len().saturating_sub(1), insts },
             Err(err) => {
                 e.w.error(&format!("clone: {}", err));
                 Entry::Nothing
@@ -287,7 +302,7 @@ fn create_obj(e: &mut Engine, fr: &mut Frame, atoms: &[Atom], x: f32, depth: usi
     if !e.registry.contains_key(name.as_str()) || name.contains('/') {
         if let Some(p) = find_abstraction(e, fr, &name) {
             return match load_abstraction(e, fr.canvas, &p, &atoms[1..], depth) {
-                Ok((_, ins, outs)) => Entry::Box { inlets: ins, outlets: outs },
+                Ok((c, ins, outs)) => Entry::Box { inlets: ins, outlets: outs, insts: vec![c], phase: 0 },
                 Err(err) => {
                     e.w.error(&err);
                     Entry::Nothing
