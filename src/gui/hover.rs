@@ -76,7 +76,7 @@ impl Gui {
         }
         let bottom = self.fb.h - self.con_h() - 4;
         if y + h > bottom {
-            y = (my - 12 - h).max(TOP + 4);
+            y = (my - 12 - h).max(self.top() + 4);
         }
         (x, y)
     }

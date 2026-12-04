@@ -515,7 +515,7 @@ impl Gui {
 
     pub(super) fn in_panel(&self, m: (i32, i32)) -> bool {
         let (w, h) = self.insp_size;
-        self.insp && m.0 < w && m.1 >= TOP && m.1 < (TOP + h).min(self.fb.h - self.con_h())
+        self.insp && m.0 < w && m.1 >= self.top() && m.1 < (self.top() + h).min(self.fb.h - self.con_h())
     }
 
     /// Panel width, height and label column width for these fields.
@@ -546,14 +546,14 @@ impl Gui {
     /// A click inside the panel.  false: it landed on nothing editable, so the canvas
     /// under the (see-through) panel should get it.
     pub(super) fn insp_click(&mut self, e: &mut Engine, m: (i32, i32)) -> bool {
-        if m.1 < TOP + HEAD_H {
+        if m.1 < self.top() + HEAD_H {
             if m.0 >= self.insp_size.0 - 30 {
                 self.insp_commit(e);
                 self.insp = false;
             }
             return true;
         }
-        let row = (m.1 - TOP - HEAD_H).div_euclid(ROW_H);
+        let row = (m.1 - self.top() - HEAD_H).div_euclid(ROW_H);
         let fields = self.insp_fields(e).1;
         let Some(fd) = fields.get(row as usize).filter(|f| f.kind != FK::Info) else {
             self.insp_commit(e);
@@ -608,19 +608,20 @@ impl Gui {
         let x0 = 0;
         let (title, fields) = self.insp_fields(e);
         let (pw, ph, label_w) = self.insp_layout(&title, &fields);
-        let bottom = (TOP + ph).min(self.fb.h - self.con_h());
-        self.insp_size = (pw, bottom - TOP);
-        self.fb.fill_alpha(x0, TOP, pw, bottom - TOP, rgb(16, 16, 16), BG_ALPHA);
-        self.fb.rect(x0, TOP - 1, pw, bottom - TOP + 1, BAR_LINE, 1);
-        self.font.text(&mut self.fb, x0 + 10, TOP + 7, &format!("Inspector  {}", title), SEL, 1);
+        let bottom = (self.top() + ph).min(self.fb.h - self.con_h());
+        self.insp_size = (pw, bottom - self.top());
+        self.fb.fill_alpha(x0, self.top(), pw, bottom - self.top(), rgb(16, 16, 16), BG_ALPHA);
+        let top = self.top();
+        self.fb.rect(x0, self.top() - 1, pw, bottom - self.top() + 1, BAR_LINE, 1);
+        self.font.text(&mut self.fb, x0 + 10, top + 7, &format!("Inspector  {}", title), SEL, 1);
         // close button
-        self.font.text(&mut self.fb, pw - 22, TOP + 7, "x", DIM, 1);
-        self.fb.fill(x0, TOP + HEAD_H - 3, pw - 1, 1, BAR_LINE);
+        self.font.text(&mut self.fb, pw - 22, top + 7, "x", DIM, 1);
+        self.fb.fill(x0, self.top() + HEAD_H - 3, pw - 1, 1, BAR_LINE);
         let vx = x0 + label_w;
         let vw = pw - label_w - 10;
         let cols = ((vw - 10) / CW).max(1) as usize;
         for (k, fd) in fields.iter().enumerate() {
-            let y = TOP + HEAD_H + k as i32 * ROW_H;
+            let y = self.top() + HEAD_H + k as i32 * ROW_H;
             if y + ROW_H > bottom {
                 break;
             }

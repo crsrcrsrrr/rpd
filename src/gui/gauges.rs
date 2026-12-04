@@ -70,11 +70,11 @@ impl Gui {
     /// Two small gauges at x: CPU (green, amber past 50%, red past 80% of one core) and memory
     /// (scaled to 1 GB, the bar wraps past it).
     pub(super) fn draw_gauges(&mut self, x: i32) {
-        let ty = (TOP - LH) / 2;
+        let ty = (BAR_H - LH) / 2;
         let cpu = self.gauges.cpu;
         let mem = self.gauges.mem;
         let bar = |g: &mut Gui, x: i32, frac: f32, col: Color| {
-            let (bw, bh) = (36, TOP - 12);
+            let (bw, bh) = (36, BAR_H - 12);
             g.fb.rect(x, 6, bw, bh, BAR_LINE, 1);
             let fw = ((bw - 2) as f32 * frac.clamp(0.0, 1.0)).round() as i32;
             g.fb.fill(x + 1, 7, fw, bh - 2, col);

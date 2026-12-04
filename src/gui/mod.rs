@@ -27,7 +27,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const TOP: i32 = 22;
+/// height of the top bar when shown
+const BAR_H: i32 = 22;
 const CON_LINES: i32 = 7;
 const IOW: i32 = 7;
 const IOH: i32 = 3;
@@ -80,6 +81,7 @@ const HELP: &[&str] = &[
     "Ctrl+Z        undo     Ctrl+Shift+Z / Ctrl+Y redo   (every edit is kept in a history tree)",
     "Ctrl+H        history panel: click a state to go there, a branch tag to switch branch",
     "Ctrl+,        audio & MIDI settings (devices, rate, buffer, channels, MIDI ports)",
+    "diamond at the top left: hide / show the top bar",
     "Ctrl+J        route cords around boxes on/off (on: blocked cords go around)",
     "Ctrl+B        new branch at this state (editing after an undo forks a branch by itself)",
     "              (otherwise messages pop up bottom right for 10 s)",
@@ -245,6 +247,9 @@ pub struct Gui {
     routing: bool,
     /// a frame was drawn and not shown yet
     fresh: bool,
+    /// the top bar is shown (the diamond at its left hides it; the one left in the corner
+    /// brings it back)
+    bar: bool,
     /// a box just placed at the mouse follows it until the next click, as in Pd:
     /// (document, view, last pointer position in patch coordinates)
     follow: Option<(usize, Vec<usize>, (i32, i32))>,
@@ -445,6 +450,7 @@ impl Gui {
             gauges: gauges::Gauges::default(),
             routing: true,
             fresh: false,
+            bar: true,
             follow: None,
             placed_at_mouse: false,
             io: iopanel::IoPanel::default(),
@@ -623,13 +629,32 @@ impl Gui {
         }
     }
 
+    /// Where the canvas starts: below the top bar, or at the top when it is hidden.
+    fn top(&self) -> i32 {
+        if self.bar { BAR_H } else { 0 }
+    }
+
+    /// The bar's hide / show diamond: (x0, x1, y1) of its click area.
+    const BAR_TOGGLE: (i32, i32, i32) = (0, 18, BAR_H);
+
+    fn draw_bar_toggle(&mut self) {
+        // a 1:2 diamond, like the save mark: outlined in the bar, filled in the corner
+        let (cx, cy) = (9, BAR_H / 2);
+        if self.bar {
+            self.fb.diamond(cx as f32, cy as f32, 4.0, 8.0, DIM, false);
+        } else {
+            self.fb.fill_alpha(0, 0, 18, BAR_H, BAR, 0.8);
+            self.fb.diamond(cx as f32, cy as f32, 4.0, 8.0, DIM, true);
+        }
+    }
+
     fn to_patch(&self, m: (i32, i32)) -> (i32, i32) {
         let d = &self.docs[self.cur];
         let mut c = &d.root;
         for &i in &d.view {
             c = c.boxes[i].sub.as_deref().unwrap();
         }
-        ((m.0 - self.left()).div_euclid(self.z) + c.scroll.0, (m.1 - TOP).div_euclid(self.z) + c.scroll.1)
+        ((m.0 - self.left()).div_euclid(self.z) + c.scroll.0, (m.1 - self.top()).div_euclid(self.z) + c.scroll.1)
     }
 
     /// Screen x where the canvas starts (right of the inspector when it is open).
@@ -638,7 +663,7 @@ impl Gui {
     }
 
     fn in_canvas(&self, m: (i32, i32)) -> bool {
-        m.1 >= TOP && m.1 < self.fb.h - self.con_h() && m.0 >= self.left() && !self.in_minimap(m)
+        m.1 >= self.top() && m.1 < self.fb.h - self.con_h() && m.0 >= self.left() && !self.in_minimap(m)
     }
 
     fn cv(&self) -> &CanvasD {
@@ -771,6 +796,7 @@ impl Gui {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         c.ec.hash(&mut h);
         self.routing.hash(&mut h);
+        self.bar.hash(&mut h);
         c.conns.hash(&mut h);
         for g in &geos {
             g.as_ref().map(|g| (g.x, g.y, g.w, g.h, g.nin, g.nout)).hash(&mut h);
@@ -1211,7 +1237,11 @@ impl Gui {
             self.motion(e, m);
             return;
         }
-        if m.1 < TOP {
+        if !self.bar && m.0 < Self::BAR_TOGGLE.1 && m.1 < Self::BAR_TOGGLE.2 {
+            self.bar = true;
+            return;
+        }
+        if m.1 < self.top() {
             self.bar_click(e, m);
             return;
         }
@@ -1457,7 +1487,9 @@ impl Gui {
             } else {
                 self.save(e, None);
             }
-        } else if m.0 < 50 {
+        } else if m.0 < Self::BAR_TOGGLE.1 {
+            self.bar = false;
+        } else if m.0 < 68 {
             self.set_edit(e, !self.edit);
         } else if m.0 > w - 190 && m.0 < w - 110 {
             e.set_dsp(!e.w.dsp_on);
@@ -1911,6 +1943,8 @@ impl Gui {
     }
 
     fn start_prompt(&mut self, kind: PromptKind) {
+        // prompts are typed into the bar
+        self.bar = true;
         let d = &self.docs[self.cur];
         let dir = d.path.parent().map(|p| p.display().to_string()).unwrap_or_default();
         let text = match kind {
@@ -2092,7 +2126,7 @@ impl Gui {
         self.fb.no_clip();
         self.fb.clear(BG);
         let ch = self.con_h();
-        self.fb.set_clip(self.left(), TOP, self.fb.w - self.left(), self.fb.h - TOP - ch);
+        self.fb.set_clip(self.left(), self.top(), self.fb.w - self.left(), self.fb.h - self.top() - ch);
         let t0 = Instant::now();
         self.draw_canvas(e);
         self.prof_parts[0] += t0.elapsed();
@@ -2144,6 +2178,7 @@ impl Gui {
 
     fn draw_canvas(&mut self, e: &Engine) {
         let z = self.z;
+        let top = self.top();
         // borrow the documents out of self while drawing into self.fb
         let docs = std::mem::take(&mut self.docs);
         {
@@ -2155,7 +2190,7 @@ impl Gui {
             let s = c.scroll;
             let ox = self.left();
             let tx = move |x: i32| (x - s.0) * z + ox;
-            let ty = move |y: i32| (y - s.1) * z + TOP;
+            let ty = move |y: i32| (y - s.1) * z + top;
             let geos: Vec<Option<Geo>> = (0..c.boxes.len()).map(|i| self.geo(c, i, e)).collect();
             // cords
             let paths = self.cord_paths(c, e);
@@ -2331,7 +2366,7 @@ impl Gui {
                         let (y1, y2) = if k[1] == k[3] { (1.0, -1.0) } else { (k[1], k[3]) };
                         let px = |idx: f32| x as f32 + (idx - x1) / (x2 - x1) * w as f32;
                         let py = |v: f32| (y as f32 + (v - y1) / (y2 - y1) * h as f32).clamp(y as f32 - 2.0, (y + h) as f32 + 2.0);
-                        self.fb.set_clip(x, y.max(TOP), w, h);
+                        self.fb.set_clip(x, y.max(self.top()), w, h);
                         let mut prev: Option<(f32, f32)> = None;
                         let stride = (n / (w.max(1) as usize * 2)).max(1);
                         // Pd's plot styles: 0 points, 1 polygon, 2 bezier (drawn as polygon)
@@ -2354,7 +2389,7 @@ impl Gui {
                         }
                         let ch = self.con_h();
                         let l = self.left();
-                        self.fb.set_clip(l, TOP, self.fb.w - l, self.fb.h - TOP - ch);
+                        self.fb.set_clip(l, self.top(), self.fb.w - l, self.fb.h - self.top() - ch);
                         let name = ab.params.first().map(|t| t.to_text()).unwrap_or_default();
                         self.font.text(&mut self.fb, x + 2 * z, ly, &name, DIM, z);
                         ly += LH * z;
@@ -2518,10 +2553,14 @@ impl Gui {
     }
 
     fn draw_bar(&mut self, e: &Engine) {
+        if !self.bar {
+            self.draw_bar_toggle();
+            return;
+        }
         let w = self.fb.w;
-        self.fb.fill(0, 0, w, TOP, BAR);
-        self.fb.fill(0, TOP - 1, w, 1, BAR_LINE);
-        let ty = (TOP - LH) / 2;
+        self.fb.fill(0, 0, w, self.top(), BAR);
+        self.fb.fill(0, self.top() - 1, w, 1, BAR_LINE);
+        let ty = (self.top() - LH) / 2;
         if let Some((kind, text)) = &self.prompt {
             let label = match kind {
                 PromptKind::SaveAs => "save as: ",
@@ -2533,22 +2572,23 @@ impl Gui {
             return;
         }
         let (mode, mc) = if self.edit { ("EDIT", SEL) } else { ("RUN ", DIM) };
-        self.fb.fill(3, 3, 40, TOP - 6, mc);
-        self.font.text(&mut self.fb, 9, ty, mode, BADGE_TEXT, 1);
+        self.draw_bar_toggle();
+        self.fb.fill(21, 3, 40, self.top() - 6, mc);
+        self.font.text(&mut self.fb, 27, ty, mode, BADGE_TEXT, 1);
         self.draw_crumbs(w - 478 - gauges::GAUGES_W, ty);
         self.draw_gauges(w - 474 - gauges::GAUGES_W);
         // toggles: minimap, inspector
         for (x, bw, label, on) in [(w - 470, 50, "I/O", self.io.open), (w - 414, 50, "HIST", self.hist), (w - 358, 54, "SCOPE", self.scope), (w - 298, 44, "MAP", self.minimap), (w - 248, 50, "INSP", self.insp)] {
             if on {
-                self.fb.fill(x, 3, bw, TOP - 6, SEL);
+                self.fb.fill(x, 3, bw, self.top() - 6, SEL);
             } else {
-                self.fb.rect(x, 3, bw, TOP - 6, BAR_LINE, 1);
+                self.fb.rect(x, 3, bw, self.top() - 6, BAR_LINE, 1);
             }
             let tx = x + (bw - label.len() as i32 * CW) / 2;
             self.font.text(&mut self.fb, tx, ty, label, if on { BADGE_TEXT } else { DIM }, 1);
         }
         let (ds, dc) = if e.w.dsp_on { ("DSP ON ", ON) } else { ("DSP OFF", DIM) };
-        self.fb.fill(w - 190, 3, 80, TOP - 6, dc);
+        self.fb.fill(w - 190, 3, 80, self.top() - 6, dc);
         self.font.text(&mut self.fb, w - 186, ty, ds, BADGE_TEXT, 1);
         let right = format!("{}x  F1", self.z);
         self.font.text(&mut self.fb, w - 100, ty, &right, DIM, 1);
@@ -2558,7 +2598,7 @@ impl Gui {
     /// The save indicator: a 1:2 diamond, hollow when saved, filled when there are unsaved changes.
     fn draw_save_mark(&mut self, x: i32, dirty: bool) {
         let cx = x as f32 + 4.5;
-        let cy = TOP as f32 / 2.0;
+        let cy = self.top() as f32 / 2.0;
         if dirty {
             self.fb.diamond(cx, cy, 4.0, 8.0, SEL, true);
         } else {
@@ -2594,7 +2634,7 @@ impl Gui {
             })
             .collect();
         self.crumbs.clear();
-        let mut x = 52;
+        let mut x = 70;
         let last = parts.len() - 1;
         for (k, (name, view)) in parts.into_iter().enumerate() {
             if k > 0 {
@@ -2621,7 +2661,7 @@ impl Gui {
                 }
                 return;
             }
-            self.fb.rect(x, 4, wd, TOP - 8, BAR_LINE, 1);
+            self.fb.rect(x, 4, wd, self.top() - 8, BAR_LINE, 1);
             self.font.text(&mut self.fb, x + CW, ty, &name, DIM, 1);
             self.crumbs.push((x, x + wd, view));
             x += wd + 4;
@@ -2664,7 +2704,7 @@ impl Gui {
             let bw = line.chars().count() as i32 * CW + 16;
             let bh = LH + 8;
             y -= bh;
-            if y < TOP + 4 {
+            if y < self.top() + 4 {
                 break;
             }
             let x = w - bw - 8;
@@ -2684,8 +2724,8 @@ impl Gui {
         let (w, h) = (self.fb.w, self.fb.h);
         let bw = (HELP.iter().map(|l| l.len()).max().unwrap_or(0) as i32 * CW + 24).min(w - 20);
         let bh = HELP.len() as i32 * LH + 20;
-        let (x, y) = ((w - bw) / 2, ((h - bh) / 2).max(TOP + 4));
-        self.fb.fill_alpha(0, TOP, w, h - TOP, rgb(0, 0, 0), 0.5);
+        let (x, y) = ((w - bw) / 2, ((h - bh) / 2).max(self.top() + 4));
+        self.fb.fill_alpha(0, self.top(), w, h - self.top(), rgb(0, 0, 0), 0.5);
         self.fb.fill(x, y, bw, bh, rgb(20, 20, 20));
         self.fb.rect(x, y, bw, bh, FG, 1);
         for (k, l) in HELP.iter().enumerate() {

@@ -18,7 +18,7 @@ impl Gui {
         }
         let bottom = self.fb.h - self.con_h() - 8;
         let (x, y) = (self.fb.w - SCOPE_W - 8, bottom - SCOPE_H);
-        (y > TOP + 8).then_some((x, y, SCOPE_W, SCOPE_H))
+        (y > self.top() + 8).then_some((x, y, SCOPE_W, SCOPE_H))
     }
 
     pub(super) fn draw_scope(&mut self, e: &Engine) {

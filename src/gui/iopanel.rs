@@ -348,7 +348,7 @@ impl Gui {
         }
         let mut rows = self.io_rows();
         let x0 = ((self.fb.w - W) / 2).max(0);
-        let y0 = TOP + 20;
+        let y0 = self.top() + 20;
         // too many MIDI ports to fit: show a window of them, scrolled with the wheel
         let note = if self.io.note.is_some() { 1 } else { 0 };
         let fit = ((self.fb.h - y0 - 4 - 16) / ROW_H - note).max(1) as usize;

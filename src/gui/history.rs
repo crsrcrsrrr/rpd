@@ -309,11 +309,11 @@ impl Gui {
     }
 
     pub(super) fn in_history(&self, m: (i32, i32)) -> bool {
-        self.hist && m.0 >= self.panel_x() && m.1 >= TOP && m.1 < self.fb.h - self.con_h()
+        self.hist && m.0 >= self.panel_x() && m.1 >= self.top() && m.1 < self.fb.h - self.con_h()
     }
 
     fn rows(&self) -> i32 {
-        ((self.fb.h - self.con_h() - TOP - 2 * ROW_H - 8) / ROW_H).max(1)
+        ((self.fb.h - self.con_h() - self.top() - 2 * ROW_H - 8) / ROW_H).max(1)
     }
 
     /// The current patch as history text.
@@ -418,14 +418,14 @@ impl Gui {
             }
         }
         self.hist_tags = tags;
-        if m.1 < TOP + ROW_H + 4 {
+        if m.1 < self.top() + ROW_H + 4 {
             if m.0 >= x0 + PANEL_W - 70 {
                 self.hist_check();
                 self.start_prompt(PromptKind::Branch);
             }
             return;
         }
-        let row = (m.1 - TOP - ROW_H - 6) / ROW_H;
+        let row = (m.1 - self.top() - ROW_H - 6) / ROW_H;
         let h = &self.docs[self.cur].hist;
         let idx = h.nodes.len() as i64 - 1 - h.scroll as i64 - row as i64;
         if idx >= 0 && (idx as usize) < h.nodes.len() {
@@ -435,8 +435,8 @@ impl Gui {
 
     pub(super) fn draw_history(&mut self) {
         let x0 = self.panel_x();
-        let y0 = TOP;
-        let h = self.fb.h - self.con_h() - TOP;
+        let y0 = self.top();
+        let h = self.fb.h - self.con_h() - self.top();
         self.fb.fill(x0, y0, PANEL_W, h, CON_BG);
         self.fb.fill(x0, y0, 1, h, BAR_LINE);
         let ty = y0 + 3;

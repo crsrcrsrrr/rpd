@@ -12,7 +12,7 @@ impl Gui {
     pub(super) fn view_rect(&self) -> (i32, i32, i32, i32) {
         let s = self.cv().scroll;
         let w = self.fb.w;
-        let h = self.fb.h - TOP - self.con_h();
+        let h = self.fb.h - self.top() - self.con_h();
         (s.0, s.1, (w / self.z).max(1), (h / self.z).max(1))
     }
 
@@ -50,7 +50,7 @@ impl Gui {
         let (w, h) = ((bw * s).round().max(20.0) as i32, (bh * s).round().max(20.0) as i32);
         let bottom = self.fb.h - self.con_h() - 8;
         let (mx, my) = (self.left() + 8, bottom - h);
-        if my < TOP + 8 {
+        if my < self.top() + 8 {
             self.map_rect = (0, 0, 0, 0);
             return;
         }
