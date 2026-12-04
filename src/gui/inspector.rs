@@ -515,7 +515,7 @@ impl Gui {
 
     pub(super) fn in_panel(&self, m: (i32, i32)) -> bool {
         let (w, h) = self.insp_size;
-        self.insp && m.0 < w && m.1 >= self.top() && m.1 < (self.top() + h).min(self.fb.h - self.con_h())
+        self.insp && m.0 >= self.left() && m.0 < self.left() + w && m.1 >= self.top() && m.1 < (self.top() + h).min(self.fb.h - self.con_h())
     }
 
     /// Panel width, height and label column width for these fields.
@@ -547,7 +547,7 @@ impl Gui {
     /// under the (see-through) panel should get it.
     pub(super) fn insp_click(&mut self, e: &mut Engine, m: (i32, i32)) -> bool {
         if m.1 < self.top() + HEAD_H {
-            if m.0 >= self.insp_size.0 - 30 {
+            if m.0 - self.left() >= self.insp_size.0 - 30 {
                 self.insp_commit(e);
                 self.insp = false;
             }
@@ -605,7 +605,7 @@ impl Gui {
     }
 
     pub(super) fn draw_inspector(&mut self, e: &Engine) {
-        let x0 = 0;
+        let x0 = self.left();
         let (title, fields) = self.insp_fields(e);
         let (pw, ph, label_w) = self.insp_layout(&title, &fields);
         let bottom = (self.top() + ph).min(self.fb.h - self.con_h());

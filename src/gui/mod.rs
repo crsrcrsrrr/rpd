@@ -1,6 +1,7 @@
 //! The patch editor: an SDL2 window onto the running engine, with Pd-style
 //! edit and run modes.  It runs on the engine thread, between scheduler ticks.
 
+pub mod browser;
 pub mod doc;
 pub mod gauges;
 pub mod history;
@@ -97,6 +98,7 @@ const HELP: &[&str] = &[
     "Ctrl+H        history panel: click a state to go there, a branch tag to switch branch",
     "Ctrl+,        audio & MIDI settings (devices, rate, buffer, channels, MIDI ports)",
     "triangle in the top-left corner: hide / show the top bar",
+    "Ctrl+Shift+F  files sidebar: browse, open patches, click a sound to hear it, WAV converts",
     "Ctrl+G        snap boxes to a 10 px grid when moving and placing them",
     "Ctrl+J        route cords around boxes on/off (on: blocked cords go around)",
     "Ctrl+B        new branch at this state (editing after an undo forks a branch by itself)",
@@ -265,6 +267,8 @@ pub struct Gui {
     routing: bool,
     /// a frame was drawn and not shown yet
     fresh: bool,
+    /// the file sidebar
+    files: browser::Browser,
     /// cords that carried a message lately: (object, outlet) -> when
     flashes: HashMap<(ObjId, usize), Instant>,
     /// snap boxes to the grid when moving and placing them (Ctrl+G)
@@ -483,6 +487,7 @@ impl Gui {
             grid: false,
             snap_anchor: None,
             flashes: HashMap::new(),
+            files: browser::Browser::default(),
             follow: None,
             placed_at_mouse: false,
             io: iopanel::IoPanel::default(),
@@ -719,7 +724,11 @@ impl Gui {
 
     /// Screen x where the canvas starts (right of the inspector when it is open).
     fn left(&self) -> i32 {
-        0
+        if self.files.open {
+            browser::SIDE_W
+        } else {
+            0
+        }
     }
 
     fn in_canvas(&self, m: (i32, i32)) -> bool {
@@ -904,6 +913,9 @@ impl Gui {
             }
         }
         self.flashes.retain(|_, t| t.elapsed() < FLASH);
+        if self.files.open || e.w.preview.is_some() {
+            self.browser_poll(e);
+        }
         if !evs.is_empty() || self.io.poll() {
             self.dirty = true;
         }
@@ -971,6 +983,16 @@ impl Gui {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         e.w.dsp_on.hash(&mut h);
         (self.bar, self.grid, self.routing).hash(&mut h);
+        if self.files.open {
+            (self.files.busy(), self.in_browser(self.mouse)).hash(&mut h);
+            if self.in_browser(self.mouse) {
+                self.mouse.hash(&mut h);
+            }
+        }
+        // a playing preview moves its progress bar
+        if e.w.preview.is_some() || self.files.busy() {
+            Instant::now().hash(&mut h);
+        }
         // glowing cords fade frame by frame
         if !self.flashes.is_empty() {
             Instant::now().hash(&mut h);
@@ -1165,6 +1187,7 @@ impl Gui {
             }
             Event::MouseWheel { y, .. } if self.in_io(self.mouse) => self.io.wheel(-y),
             Event::MouseWheel { y, .. } if self.in_history(self.mouse) => self.history_wheel(-y),
+            Event::MouseWheel { y, .. } if self.in_browser(self.mouse) => self.browser_wheel(-y),
             Event::MouseWheel { x, y, .. } => {
                 let km = Mod::from_bits_truncate(self.mod_state());
                 let (dx, dy) = if km.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD) { (-y, 0) } else { (x, -y) };
@@ -1317,6 +1340,11 @@ impl Gui {
         }
         if self.in_history(m) && self.prompt.is_none() {
             self.history_click(e, m);
+            return;
+        }
+        if self.in_browser(m) && self.prompt.is_none() {
+            self.insp_commit(e);
+            self.browser_click(e, m);
             return;
         }
         if self.in_minimap(m) && self.prompt.is_none() {
@@ -1553,6 +1581,8 @@ impl Gui {
             } else {
                 self.save(e, None);
             }
+        } else if m.0 >= 62 && m.0 < 110 {
+            self.browser_toggle(e);
         } else if m.0 < 60 {
             self.set_edit(e, !self.edit);
         } else if m.0 > w - 190 && m.0 < w - 110 {
@@ -1935,6 +1965,7 @@ impl Gui {
             (Keycode::B, true) => self.place_obj(e, "bng 19 250 50 0 empty empty empty 0 -10 0 12 #fcfcfc #000000 #000000"),
             (Keycode::T, true) => self.place_obj(e, "tgl 19 0 empty empty empty 0 -10 0 12 #fcfcfc #000000 #000000 0 1"),
             (Keycode::N, true) => self.place_obj(e, "nbx 5 14 -1e+37 1e+37 0 0 empty empty empty 0 -8 0 10 #fcfcfc #000000 #000000 0 256"),
+            (Keycode::F, true) => self.browser_toggle(e),
             (Keycode::J, true) => self.place_obj(e, "hsl 128 17 0 127 0 0 empty empty empty -2 -8 0 10 #fcfcfc #000000 #000000 0 1"),
             (Keycode::V, true) => self.place_obj(e, "vsl 17 128 0 127 0 0 empty empty empty 0 -9 0 10 #fcfcfc #000000 #000000 0 1"),
             (Keycode::I, true) => self.place_obj(e, "hradio 19 1 0 8 empty empty empty 0 -8 0 10 #fcfcfc #000000 #000000 0"),
@@ -2234,6 +2265,9 @@ impl Gui {
         self.draw_canvas(e);
         self.prof_parts[0] += t0.elapsed();
         self.fb.no_clip();
+        if self.files.open {
+            self.draw_browser(e);
+        }
         if self.minimap {
             self.draw_minimap(e);
         } else {
@@ -2690,6 +2724,14 @@ impl Gui {
         self.draw_bar_toggle();
         self.fb.fill(16, 3, 40, self.top() - 6, mc);
         self.font.text(&mut self.fb, 22, ty, mode, BADGE_TEXT, 1);
+        // FILES: the sidebar
+        let fon = self.files.open;
+        if fon {
+            self.fb.fill(62, 3, 48, self.top() - 6, SEL);
+        } else {
+            self.fb.rect(62, 3, 48, self.top() - 6, BAR_LINE, 1);
+        }
+        self.font.text(&mut self.fb, 62 + (48 - 5 * CW) / 2, ty, "FILES", if fon { BADGE_TEXT } else { DIM }, 1);
         // the patch path comes first: on a narrow window the CPU / MEM gauges make room for it
         let gx = w - 586 - gauges::GAUGES_W;
         if gx - 65 >= 180 {
@@ -2755,7 +2797,7 @@ impl Gui {
             })
             .collect();
         self.crumbs.clear();
-        let mut x = 65;
+        let mut x = 117;
         let last = parts.len() - 1;
         for (k, (name, view)) in parts.into_iter().enumerate() {
             if k > 0 {

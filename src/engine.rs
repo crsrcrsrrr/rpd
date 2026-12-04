@@ -101,6 +101,16 @@ pub struct DelLine {
 }
 
 /// Shared state reachable from object methods.
+/// A sound being auditioned: interleaved samples, played at `step` file frames per
+/// output frame (file rate / output rate).
+pub struct Preview {
+    pub data: std::sync::Arc<Vec<f32>>,
+    pub ch: usize,
+    pub pos: f64,
+    pub step: f64,
+    pub gain: f32,
+}
+
 pub struct World {
     pub sr: f64,
     pub n: usize,
@@ -147,6 +157,9 @@ pub struct World {
     /// (object, outlet) of each message sent along cords since the editor last looked, so
     /// it can light those cords up; None when no editor is watching
     pub cord_log: Option<Vec<(ObjId, usize)>>,
+    /// a sound file the editor's browser is auditioning, mixed into the output after
+    /// the patch (DSP on or off)
+    pub preview: Option<Preview>,
 }
 
 /// Engine-level commands queued from object methods.
@@ -197,6 +210,7 @@ impl World {
             scope_on: false,
             savestate_buf: None,
             cord_log: None,
+            preview: None,
         }
     }
     pub fn bind(&mut self, name: &Sym, id: ObjId) {
@@ -845,6 +859,31 @@ impl Engine {
             }
         } else {
             self.w.dac.iter_mut().for_each(|x| *x = 0.0);
+        }
+        if self.w.preview.is_some() {
+            self.mix_preview();
+        }
+    }
+
+    /// Add this block of the auditioned file to the output (linear interpolation, a mono
+    /// file on every channel), and let it go at its end.
+    fn mix_preview(&mut self) {
+        let (n, nout) = (self.w.n, self.w.nout);
+        let Some(p) = &mut self.w.preview else { return };
+        let frames = p.data.len() / p.ch.max(1);
+        for i in 0..n {
+            let k = p.pos as usize;
+            if k + 1 >= frames {
+                self.w.preview = None;
+                return;
+            }
+            let f = (p.pos - k as f64) as f32;
+            for c in 0..nout {
+                let sc = if p.ch == 1 { 0 } else if c < p.ch { c } else { continue };
+                let (a, b) = (p.data[k * p.ch + sc], p.data[(k + 1) * p.ch + sc]);
+                self.w.dac[c * n + i] += (a + (b - a) * f) * p.gain;
+            }
+            p.pos += p.step;
         }
     }
 

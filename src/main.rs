@@ -7,6 +7,7 @@ mod io;
 mod jackio;
 mod objects;
 mod patch;
+mod sound;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use engine::Engine;
