@@ -3,6 +3,7 @@
 mod atom;
 mod engine;
 mod gui;
+mod io;
 mod objects;
 mod patch;
 
@@ -25,8 +26,12 @@ audio:
   -nosound             run in real time without audio devices
   -listdev             list audio devices and exit
   -audiodev <name>     use the output device whose name contains <name>
+  -audioindev <name>   use the input device whose name contains <name>
   -midiin <name>       also connect MIDI input from the port whose name contains <name>
-  -midiout <name>      send MIDI to the port whose name contains <name>
+                       (repeatable)
+  -midiout <name>      send MIDI to the port whose name contains <name> (repeatable)
+                       Saved settings from the editor's I/O panel (~/.config/rpd/io.conf)
+                       are the defaults; these flags override them.
   -nomidi              no MIDI (by default virtual ports named rpd are created)
   -jack / -alsa        choose the audio API (default: JACK if a server is running)
 
@@ -68,11 +73,12 @@ struct Opts {
     verbose: bool,
     listdev: bool,
     audiodev: Option<String>,
+    audioindev: Option<String>,
     check: bool,
     api: Option<String>,
     midi: bool,
-    midiin: Option<String>,
-    midiout: Option<String>,
+    midiin: Vec<String>,
+    midiout: Vec<String>,
     gui: bool,
     prefs: bool,
     stdpath: bool,
@@ -96,16 +102,35 @@ fn parse_args() -> Result<Opts, String> {
         verbose: false,
         listdev: false,
         audiodev: None,
+        audioindev: None,
         check: false,
         api: None,
         midi: true,
-        midiin: None,
-        midiout: None,
+        midiin: vec![],
+        midiout: vec![],
         gui: false,
         prefs: true,
         stdpath: true,
     };
-    let mut args = std::env::args().skip(1);
+    // the editor's saved audio/MIDI settings are the defaults for live runs; flags override
+    let all: Vec<String> = std::env::args().skip(1).collect();
+    let offline = all.iter().any(|a| matches!(a.as_str(), "-batch" | "-render" | "-check" | "-noprefs" | "-listdev"));
+    if !offline {
+        if let Some(c) = io::IoSettings::load() {
+            o.nosound = !c.audio;
+            o.api = c.api;
+            o.audiodev = c.outdev;
+            o.audioindev = c.indev;
+            o.sr = c.sr;
+            o.audiobuf = c.audiobuf;
+            o.nin = c.nin;
+            o.nout = c.nout;
+            o.midi = c.midi;
+            o.midiin = c.midiin;
+            o.midiout = c.midiout;
+        }
+    }
+    let mut args = all.into_iter();
     let num = |a: Option<String>, flag: &str| -> Result<f64, String> { a.and_then(|s| s.parse().ok()).ok_or(format!("{} needs a number", flag)) };
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -139,8 +164,9 @@ fn parse_args() -> Result<Opts, String> {
             "-alsa" => o.api = Some("alsa".into()),
             "-audiodev" => o.audiodev = Some(args.next().ok_or("-audiodev needs a name")?),
             "-nomidi" => o.midi = false,
-            "-midiin" => o.midiin = Some(args.next().ok_or("-midiin needs a name")?),
-            "-midiout" => o.midiout = Some(args.next().ok_or("-midiout needs a name")?),
+            "-midiin" => o.midiin.push(args.next().ok_or("-midiin needs a name")?),
+            "-midiout" => o.midiout.push(args.next().ok_or("-midiout needs a name")?),
+            "-audioindev" => o.audioindev = Some(args.next().ok_or("-audioindev needs a name")?),
             "-gui" => o.gui = true,
             "-noprefs" => o.prefs = false,
             "-nostdpath" => o.stdpath = false,
@@ -282,16 +308,19 @@ fn spawn_stdin() -> mpsc::Receiver<String> {
 
 /// MIDI I/O through midir: virtual ports named "rpd" plus optional connections.
 struct Midi {
+    /// the ports in use, for the editor's status lines
+    names: Vec<String>,
     rx: mpsc::Receiver<Vec<u8>>,
     _ins: Vec<midir::MidiInputConnection<()>>,
     outs: Vec<midir::MidiOutputConnection>,
 }
 
 impl Midi {
-    fn open(o: &Opts) -> Option<Midi> {
+    fn open(o: &io::IoSettings) -> Option<Midi> {
         if !o.midi {
             return None;
         }
+        let mut names = vec![];
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
         let mut ins = vec![];
         let mut outs = vec![];
@@ -303,42 +332,54 @@ impl Midi {
             use midir::os::unix::{VirtualInput, VirtualOutput};
             if let Ok(mi) = midir::MidiInput::new("rpd") {
                 match mi.create_virtual("rpd in", cb(tx.clone()), ()) {
-                    Ok(c) => ins.push(c),
+                    Ok(c) => {
+                        ins.push(c);
+                        names.push("in: rpd in (virtual)".to_string());
+                    }
                     Err(e) => eprintln!("midi: can't create input port: {}", e),
                 }
             }
             if let Ok(mo) = midir::MidiOutput::new("rpd") {
                 match mo.create_virtual("rpd out") {
-                    Ok(c) => outs.push(c),
+                    Ok(c) => {
+                        outs.push(c);
+                        names.push("out: rpd out (virtual)".to_string());
+                    }
                     Err(e) => eprintln!("midi: can't create output port: {}", e),
                 }
             }
         }
-        if let Some(name) = &o.midiin {
+        for name in &o.midiin {
             if let Ok(mi) = midir::MidiInput::new("rpd-in") {
                 let port = mi.ports().into_iter().find(|p| mi.port_name(p).map(|n| n.contains(name.as_str())).unwrap_or(false));
                 match port {
                     Some(p) => match mi.connect(&p, "rpd in", cb(tx.clone()), ()) {
-                        Ok(c) => ins.push(c),
+                        Ok(c) => {
+                            ins.push(c);
+                            names.push(format!("in: {}", name));
+                        }
                         Err(e) => eprintln!("midi: {}: {}", name, e),
                     },
                     None => eprintln!("midi: no input port matching '{}'", name),
                 }
             }
         }
-        if let Some(name) = &o.midiout {
+        for name in &o.midiout {
             if let Ok(mo) = midir::MidiOutput::new("rpd-out") {
                 let port = mo.ports().into_iter().find(|p| mo.port_name(p).map(|n| n.contains(name.as_str())).unwrap_or(false));
                 match port {
                     Some(p) => match mo.connect(&p, "rpd out") {
-                        Ok(c) => outs.push(c),
+                        Ok(c) => {
+                            outs.push(c);
+                            names.push(format!("out: {}", name));
+                        }
                         Err(e) => eprintln!("midi: {}: {}", name, e),
                     },
                     None => eprintln!("midi: no output port matching '{}'", name),
                 }
             }
         }
-        Some(Midi { rx, _ins: ins, outs })
+        Some(Midi { names, rx, _ins: ins, outs })
     }
     /// Move pending input into the engine and send its output.
     fn pump(m: &mut Option<Midi>, e: &mut Engine) {
@@ -393,44 +434,21 @@ fn render(o: &Opts, file: &PathBuf, secs: f64) -> Result<(), String> {
     Ok(())
 }
 
-fn run_nosound(o: &Opts, quit: Arc<AtomicBool>) {
+/// Batch mode: compute as fast as possible, no editor, no devices.
+fn run_batch(o: &Opts, quit: Arc<AtomicBool>) {
     let sr = o.sr.unwrap_or(48000.0);
-    let (mut e, mut gui) = setup_gui(o, sr, o.gui && !o.batch);
-    let quit = quit.clone();
+    let (mut e, _) = setup_gui(o, sr, false);
     let rx = if o.stdin { Some(spawn_stdin()) } else { None };
-    let mut midi = if o.batch { None } else { Midi::open(o) };
-    let start = Instant::now();
     let limit = o.time.map(|t| t * 1000.0);
-    let batch = o.batch;
-    // one scheduler step: Some(did work) or None to stop
-    let step = move |e: &mut Engine| -> Option<bool> {
+    run_alone(&mut e, |e| {
         drain(e, &rx);
-        if e.w.quit || quit.load(Ordering::Relaxed) {
+        if e.w.quit || quit.load(Ordering::Relaxed) || limit.map(|l| e.w.time >= l).unwrap_or(false) {
             return None;
         }
-        if let Some(l) = limit {
-            if e.w.time >= l {
-                return None;
-            }
-        }
-        if batch {
-            e.tick();
-            e.w.midi_out.clear();
-            return Some(true);
-        }
-        let due = start.elapsed().as_secs_f64() * 1000.0;
-        if e.w.time <= due {
-            Midi::pump(&mut midi, e);
-            e.tick();
-            Some(true)
-        } else {
-            Some(false)
-        }
-    };
-    match gui.take() {
-        Some(g) => run_split(e, g, step),
-        None => run_alone(&mut e, step),
-    }
+        e.tick();
+        e.w.midi_out.clear();
+        Some(true)
+    });
 }
 
 /// Run the scheduler on this thread until it stops.
@@ -447,17 +465,19 @@ struct Locked(Engine);
 // SAFETY: the engine is not thread-safe (it uses Rc and RefCell, and the editor's documents
 // hold Rcs into it), so it is only ever touched by the thread holding the mutex: the engine
 // thread while it computes blocks, the editor thread while it handles input and draws.  No
-// Rc or RefCell is used by both threads at once, and the editor is dropped under the lock
-// after the engine thread has finished.
+// Rc or RefCell is used by both threads at once, and the editor is dropped (or handed back)
+// only after the engine thread has finished.
 unsafe impl Send for Locked {}
 
 /// Run the scheduler/DSP on its own thread and the editor on this one.  The engine thread
 /// takes the lock only while it computes blocks; the editor takes it to handle input and
-/// draw a frame, and shows the frame (texture upload, present) without it.
-fn run_split(e: Engine, mut g: gui::Gui, mut step: impl FnMut(&mut Engine) -> Option<bool> + Send) {
+/// draw a frame, and shows the frame (texture upload, present) without it.  Returns the
+/// engine and editor when the editor asks for new audio/MIDI settings.
+fn run_split(e: Engine, mut g: gui::Gui, mut step: impl FnMut(&mut Engine) -> Option<bool> + Send) -> Option<(Engine, gui::Gui)> {
     use std::sync::Mutex;
     let shared = Mutex::new(Locked(e));
     let stop = AtomicBool::new(false);
+    let mut restart = false;
     std::thread::scope(|sc| {
         let engine = std::thread::Builder::new()
             .name("rpd engine".into())
@@ -486,29 +506,38 @@ fn run_split(e: Engine, mut g: gui::Gui, mut step: impl FnMut(&mut Engine) -> Op
             if !ok {
                 break;
             }
+            if g.io_request.is_some() {
+                restart = true;
+                break;
+            }
             std::thread::sleep(Duration::from_millis(2));
         }
         stop.store(true, Ordering::Relaxed);
         let _ = engine.join();
-        // the editor's documents hold Rcs into the engine: drop them under the lock
-        let l = shared.lock().unwrap_or_else(|p| p.into_inner());
-        drop(g);
-        drop(l);
     });
+    let e = shared.into_inner().unwrap_or_else(|p| p.into_inner()).0;
+    if restart {
+        return Some((e, g));
+    }
+    // the editor's documents hold Rcs into the engine: drop the editor first
+    drop(g);
+    drop(e);
+    None
 }
 
-fn find_output(host: &cpal::Host, name: &Option<String>) -> Option<cpal::Device> {
+fn find_device(host: &cpal::Host, name: &Option<String>, output: bool) -> Option<cpal::Device> {
     if let Some(n) = name {
-        if let Ok(devs) = host.output_devices() {
-            for d in devs {
-                if d.name().map(|s| s.contains(n.as_str())).unwrap_or(false) {
-                    return Some(d);
-                }
-            }
+        let devs = if output { host.output_devices().ok().map(|d| d.collect::<Vec<_>>()) } else { host.input_devices().ok().map(|d| d.collect::<Vec<_>>()) };
+        if let Some(d) = devs.unwrap_or_default().into_iter().find(|d| d.name().map(|s| s.contains(n.as_str())).unwrap_or(false)) {
+            return Some(d);
         }
-        eprintln!("warning: no output device matching '{}', using default", n);
+        eprintln!("warning: no {} device matching '{}', using default", if output { "output" } else { "input" }, n);
     }
-    host.default_output_device()
+    if output {
+        host.default_output_device()
+    } else {
+        host.default_input_device()
+    }
 }
 
 fn pick_rate(dev: &cpal::Device, want: Option<f64>) -> Result<(cpal::SupportedStreamConfig, f64), String> {
@@ -527,65 +556,66 @@ fn pick_rate(dev: &cpal::Device, want: Option<f64>) -> Result<(cpal::SupportedSt
     Ok((def, sr))
 }
 
-fn pick_host(api: &Option<String>) -> cpal::Host {
-    let want_jack = match api.as_deref() {
-        Some("jack") => true,
-        Some(_) => false,
-        None => true,
-    };
-    if want_jack {
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        if let Ok(h) = cpal::host_from_id(cpal::HostId::Jack) {
-            if h.default_output_device().is_some() {
-                return h;
-            }
-        }
-        if api.is_some() {
-            eprintln!("warning: JACK not available, using the default audio API");
-        }
-    }
-    cpal::default_host()
+/// An output device picked (not yet started): enough to know the sample rate.
+struct Device {
+    host: cpal::Host,
+    dev: cpal::Device,
+    cfg: cpal::SupportedStreamConfig,
+    sr: f64,
 }
 
-fn run_audio(o: &Opts, quit: Arc<AtomicBool>) -> Result<(), String> {
-    let host = pick_host(&o.api);
-    let dev = find_output(&host, &o.audiodev).ok_or("no audio output device")?;
-    let (cfg, sr) = pick_rate(&dev, o.sr)?;
-    if o.sr.is_some() && o.sr != Some(sr) {
-        eprintln!("warning: device can't do {} Hz, using {}", o.sr.unwrap(), sr);
+fn open_device(io: &io::IoSettings) -> Result<Device, String> {
+    let host = io::pick_host(&io.api);
+    let dev = find_device(&host, &io.outdev, true).ok_or("no audio output device")?;
+    let (cfg, sr) = pick_rate(&dev, io.sr)?;
+    if io.sr.is_some() && io.sr != Some(sr) {
+        eprintln!("warning: device can't do {} Hz, using {}", io.sr.unwrap(), sr);
     }
+    Ok(Device { host, dev, cfg, sr })
+}
+
+/// Running streams and the engine's ends of their rings.
+struct Audio {
+    _out: cpal::Stream,
+    _in: Option<cpal::Stream>,
+    prod: rtrb::Producer<f32>,
+    in_cons: Option<rtrb::Consumer<f32>>,
+    cap: usize,
+    devch: usize,
+    in_devch: usize,
+    live: Arc<io::Live>,
+    playing: Arc<AtomicBool>,
+    status: io::IoStatus,
+}
+
+fn build_audio(d: Device, io: &io::IoSettings) -> Result<Audio, String> {
+    let Device { host, dev, cfg, sr } = d;
     let is_jack = format!("{:?}", host.id()) == "Jack";
     let fmt = cfg.sample_format();
     let mut config: cpal::StreamConfig = cfg.into();
     config.buffer_size = cpal::BufferSize::Default;
     if is_jack {
         // JACK makes as many ports as we ask for
-        config.channels = o.nout.max(1) as u16;
+        config.channels = io.nout.max(1) as u16;
     }
     let devch = config.channels as usize;
-    let nout = o.nout;
-    let block = 64usize;
     // the ring is large; the engine keeps it filled to `audiobuf` plus one device period
     let cap = 32768 * devch;
-    let (mut prod, mut cons) = rtrb::RingBuffer::<f32>::new(cap);
-    let period = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let underruns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (prod, mut cons) = rtrb::RingBuffer::<f32>::new(cap);
+    let live = Arc::new(io::Live::default());
     // JACK calls back as soon as the stream is built; only count underruns once we've filled
     // the ring and started playing (before that the output is silence anyway)
     let playing = Arc::new(AtomicBool::new(false));
-    let (period_cb, under_cb, play_cb) = (period.clone(), underruns.clone(), playing.clone());
-    let (period_cb2, under_cb2, play_cb2) = (period.clone(), underruns.clone(), playing.clone());
+    let (l1, p1) = (live.clone(), playing.clone());
+    let (l2, p2) = (live.clone(), playing.clone());
     let err_fn = |err| eprintln!("audio error: {}", err);
-    // load the patch (and editor) before the stream exists: JACK starts calling back as soon
-    // as the stream is built, and it would only find an empty ring while we load
-    let (mut e, mut gui) = setup_gui(o, sr, o.gui);
     let ostream = match fmt {
         cpal::SampleFormat::F32 => dev.build_output_stream(
             &config,
             move |out: &mut [f32], _| {
-                period_cb.store(out.len(), Ordering::Relaxed);
-                if cons.slots() < out.len() && play_cb.load(Ordering::Relaxed) {
-                    under_cb.fetch_add(1, Ordering::Relaxed);
+                l1.period.store(out.len(), Ordering::Relaxed);
+                if cons.slots() < out.len() && p1.load(Ordering::Relaxed) {
+                    l1.underruns.fetch_add(1, Ordering::Relaxed);
                 }
                 for s in out.iter_mut() {
                     *s = cons.pop().unwrap_or(0.0);
@@ -594,31 +624,34 @@ fn run_audio(o: &Opts, quit: Arc<AtomicBool>) -> Result<(), String> {
             err_fn,
             None,
         ),
-        cpal::SampleFormat::I16 => dev.build_output_stream(
-            &config,
-            move |out: &mut [i16], _| {
-                period_cb2.store(out.len(), Ordering::Relaxed);
-                if cons.slots() < out.len() && play_cb2.load(Ordering::Relaxed) {
-                    under_cb2.fetch_add(1, Ordering::Relaxed);
-                }
-                for s in out.iter_mut() {
-                    *s = (cons.pop().unwrap_or(0.0).clamp(-1.0, 1.0) * 32767.0) as i16;
-                }
-            },
-            err_fn,
-            None,
-        ),
+        cpal::SampleFormat::I16 => {
+            let mut cons = cons;
+            dev.build_output_stream(
+                &config,
+                move |out: &mut [i16], _| {
+                    l2.period.store(out.len(), Ordering::Relaxed);
+                    if cons.slots() < out.len() && p2.load(Ordering::Relaxed) {
+                        l2.underruns.fetch_add(1, Ordering::Relaxed);
+                    }
+                    for s in out.iter_mut() {
+                        *s = (cons.pop().unwrap_or(0.0).clamp(-1.0, 1.0) * 32767.0) as i16;
+                    }
+                },
+                err_fn,
+                None,
+            )
+        }
         f => return Err(format!("unsupported sample format {:?}", f)),
     }
     .map_err(|e| e.to_string())?;
 
     // optional input
-    let nin = o.nin;
+    let nin = io.nin;
     let mut in_cons = None;
     let mut in_devch = 0;
-    let mut _istream = None;
+    let mut istream = None;
     if nin > 0 {
-        if let Some(idev) = host.default_input_device() {
+        if let Some(idev) = find_device(&host, &io.indev, false) {
             if let Ok(icfg) = idev.default_input_config() {
                 let mut ic: cpal::StreamConfig = icfg.clone().into();
                 ic.sample_rate = cpal::SampleRate(sr as u32);
@@ -654,7 +687,7 @@ fn run_audio(o: &Opts, quit: Arc<AtomicBool>) -> Result<(), String> {
                     Ok(s) => {
                         if s.play().is_ok() {
                             in_cons = Some(ic2);
-                            _istream = Some(s);
+                            istream = Some(s);
                         }
                     }
                     Err(e) => eprintln!("warning: audio input disabled: {}", e),
@@ -662,77 +695,206 @@ fn run_audio(o: &Opts, quit: Arc<AtomicBool>) -> Result<(), String> {
             }
         }
     }
+    let status = io::IoStatus {
+        audio: true,
+        api: format!("{:?}", host.id()),
+        dev: dev.name().unwrap_or_default(),
+        sr,
+        devch,
+        error: None,
+        midi_ports: vec![],
+        live: Some(live.clone()),
+    };
+    Ok(Audio { _out: ostream, _in: istream, prod, in_cons, cap, devch, in_devch, live, playing, status })
+}
 
-    if o.verbose {
-        eprintln!("audio: {} @ {} Hz, {} device channels, buffer {} ms", dev.name().unwrap_or_default(), sr, devch, o.audiobuf);
-    }
-    let rx = if o.stdin { Some(spawn_stdin()) } else { None };
-    let mut midi = Midi::open(o);
-    let limit = o.time.map(|t| t * 1000.0);
-    let mut inbuf = vec![0.0f32; block * in_devch.max(1)];
-    let target_base = ((o.audiobuf / 1000.0) * sr) as usize * devch;
-    let quit2 = quit.clone();
-    let step = move |e: &mut Engine| -> Option<bool> {
-        drain(e, &rx);
-        if e.w.quit || quit2.load(Ordering::Relaxed) {
-            return None;
-        }
-        if let Some(l) = limit {
-            if e.w.time >= l {
-                return None;
+/// Everything but batch/render/check: audio (or the system clock), MIDI, the editor if
+/// wanted.  The editor can ask for new audio/MIDI settings; then the devices are reopened
+/// while the patch keeps running.
+fn run_live(o: &Opts, quit: Arc<AtomicBool>) {
+    let mut io = io_from_opts(o);
+    let mut dev = None;
+    let mut err = None;
+    if io.audio {
+        match open_device(&io) {
+            Ok(d) => dev = Some(d),
+            Err(e) => {
+                eprintln!("audio: {} -- running without sound", e);
+                err = Some(e);
             }
         }
-        let mut did = false;
-        let target = (target_base + period.load(Ordering::Relaxed)).min(cap - block * devch);
-        while cap - prod.slots() < target && prod.slots() >= block * devch {
-            if let Some(ic) = &mut in_cons {
-                if ic.slots() >= block * in_devch {
-                    for x in inbuf.iter_mut() {
-                        *x = ic.pop().unwrap_or(0.0);
-                    }
-                    for c in 0..nin.min(in_devch) {
-                        for i in 0..block {
-                            e.w.adc[c * block + i] = inbuf[i * in_devch + c];
+    }
+    let sr = dev.as_ref().map(|d| d.sr).or(o.sr).unwrap_or(48000.0);
+    let (mut e, mut gui) = setup_gui(o, sr, o.gui);
+    let rx = Arc::new(std::sync::Mutex::new(if o.stdin { Some(spawn_stdin()) } else { None }));
+    loop {
+        if let Some(g) = &mut gui {
+            g.io_settings = io.clone();
+        }
+        let next = session(o, &io, dev.take(), err.take(), e, gui, &quit, rx.clone());
+        let Some((e2, mut g2)) = next else { break };
+        io = g2.io_request.take().unwrap();
+        if io.audio {
+            match open_device(&io) {
+                Ok(d) => dev = Some(d),
+                Err(x) => {
+                    e2.w.error(&format!("audio: {} -- running without sound", x));
+                    err = Some(x);
+                }
+            }
+        }
+        e = e2;
+        gui = Some(g2);
+    }
+}
+
+fn io_from_opts(o: &Opts) -> io::IoSettings {
+    io::IoSettings {
+        audio: !o.nosound,
+        api: o.api.clone(),
+        outdev: o.audiodev.clone(),
+        indev: o.audioindev.clone(),
+        sr: o.sr,
+        audiobuf: o.audiobuf,
+        nin: o.nin,
+        nout: o.nout,
+        midi: o.midi,
+        midiin: o.midiin.clone(),
+        midiout: o.midiout.clone(),
+    }
+}
+
+/// One run with fixed devices.  Some((engine, editor)) if the editor asked for new settings.
+#[allow(clippy::too_many_arguments)]
+fn session(o: &Opts, io: &io::IoSettings, dev: Option<Device>, err: Option<String>, mut e: Engine, mut gui: Option<gui::Gui>, quit: &Arc<AtomicBool>, rx: Arc<std::sync::Mutex<Option<mpsc::Receiver<String>>>>) -> Option<(Engine, gui::Gui)> {
+    let limit = o.time.map(|t| t * 1000.0);
+    let mut midi = Midi::open(io);
+    let midi_ports = midi.as_ref().map(|m| m.names.clone()).unwrap_or_default();
+    let mut audio = None;
+    let mut err = err;
+    if let Some(d) = dev {
+        if d.sr != e.w.sr || io.nout != e.w.nout || io.nin != e.w.nin {
+            e.set_io(d.sr, io.nin, io.nout);
+        }
+        match build_audio(d, io) {
+            Ok(a) => audio = Some(a),
+            Err(x) => {
+                e.w.error(&format!("audio: {} -- running without sound", x));
+                err = Some(x);
+            }
+        }
+    }
+    let mut status = audio.as_ref().map(|a| a.status.clone()).unwrap_or_else(|| io::IoStatus { sr: e.w.sr, error: err.clone(), ..Default::default() });
+    status.midi_ports = midi_ports;
+    if o.verbose {
+        if status.audio {
+            eprintln!("audio: {} ({}) @ {} Hz, {} device channels, buffer {} ms", status.dev, status.api, status.sr, status.devch, io.audiobuf);
+        } else {
+            eprintln!("audio: off (system clock)");
+        }
+    }
+    if let Some(g) = &mut gui {
+        g.io_status = status;
+    }
+    let quit = quit.clone();
+    let result = match audio {
+        Some(a) => {
+            let Audio { _out, _in, mut prod, mut in_cons, cap, devch, in_devch, live, playing, .. } = a;
+            let (nin, nout, block) = (io.nin, io.nout, 64usize);
+            let target_base = ((io.audiobuf / 1000.0) * e.w.sr) as usize * devch;
+            let mut inbuf = vec![0.0f32; block * in_devch.max(1)];
+            let live2 = live.clone();
+            let mut step = move |e: &mut Engine| -> Option<bool> {
+                drain(e, &rx.lock().unwrap_or_else(|p| p.into_inner()));
+                if e.w.quit || quit.load(Ordering::Relaxed) || limit.map(|l| e.w.time >= l).unwrap_or(false) {
+                    return None;
+                }
+                let mut did = false;
+                let target = (target_base + live2.period.load(Ordering::Relaxed)).min(cap - block * devch);
+                while cap - prod.slots() < target && prod.slots() >= block * devch {
+                    if let Some(ic) = &mut in_cons {
+                        if ic.slots() >= block * in_devch {
+                            for x in inbuf.iter_mut() {
+                                *x = ic.pop().unwrap_or(0.0);
+                            }
+                            for c in 0..nin.min(in_devch) {
+                                for i in 0..block {
+                                    e.w.adc[c * block + i] = inbuf[i * in_devch + c];
+                                }
+                            }
+                        } else {
+                            e.w.adc.iter_mut().for_each(|x| *x = 0.0);
+                        }
+                        // drop excess input to keep latency bounded
+                        while ic.slots() > block * in_devch * 8 {
+                            let _ = ic.pop();
                         }
                     }
+                    Midi::pump(&mut midi, e);
+                    e.tick();
+                    for i in 0..block {
+                        for c in 0..devch {
+                            let v = if c < nout { e.w.dac[c * block + i] } else { 0.0 };
+                            let _ = prod.push(v);
+                        }
+                    }
+                    did = true;
+                    if e.w.quit {
+                        break;
+                    }
+                }
+                Some(did)
+            };
+            // fill the ring before the device starts pulling from it (no underruns at startup)
+            if step(&mut e).is_none() {
+                return None;
+            }
+            if let Err(x) = _out.play() {
+                e.w.error(&format!("audio: {}", x));
+            }
+            playing.store(true, Ordering::Relaxed);
+            let r = match gui.take() {
+                Some(g) => run_split(e, g, step),
+                None => {
+                    run_alone(&mut e, step);
+                    None
+                }
+            };
+            if o.verbose {
+                eprintln!("audio: {} underruns", live.underruns.load(Ordering::Relaxed));
+            }
+            drop(_in);
+            drop(_out);
+            r
+        }
+        None => {
+            // no audio: follow the system clock
+            let start = Instant::now();
+            let t0 = e.w.time;
+            let step = move |e: &mut Engine| -> Option<bool> {
+                drain(e, &rx.lock().unwrap_or_else(|p| p.into_inner()));
+                if e.w.quit || quit.load(Ordering::Relaxed) || limit.map(|l| e.w.time >= l).unwrap_or(false) {
+                    return None;
+                }
+                let due = t0 + start.elapsed().as_secs_f64() * 1000.0;
+                if e.w.time <= due {
+                    Midi::pump(&mut midi, e);
+                    e.tick();
+                    Some(true)
                 } else {
-                    e.w.adc.iter_mut().for_each(|x| *x = 0.0);
+                    Some(false)
                 }
-                // drop excess input to keep latency bounded
-                while ic.slots() > block * in_devch * 8 {
-                    let _ = ic.pop();
+            };
+            match gui.take() {
+                Some(g) => run_split(e, g, step),
+                None => {
+                    run_alone(&mut e, step);
+                    None
                 }
-            }
-            Midi::pump(&mut midi, e);
-            e.tick();
-            for i in 0..block {
-                for c in 0..devch {
-                    let v = if c < nout { e.w.dac[c * block + i] } else { 0.0 };
-                    let _ = prod.push(v);
-                }
-            }
-            did = true;
-            if e.w.quit {
-                break;
             }
         }
-        Some(did)
     };
-    // fill the ring before the device starts pulling from it (no underruns at startup)
-    let mut step = step;
-    if step(&mut e).is_none() {
-        return Ok(());
-    }
-    ostream.play().map_err(|e| e.to_string())?;
-    playing.store(true, Ordering::Relaxed);
-    match gui.take() {
-        Some(g) => run_split(e, g, step),
-        None => run_alone(&mut e, step),
-    }
-    if o.verbose {
-        eprintln!("audio: {} underruns", underruns.load(Ordering::Relaxed));
-    }
-    Ok(())
+    result
 }
 
 fn list_devices() {
@@ -784,18 +946,12 @@ fn main() {
             if let Some((f, s)) = &o.render {
                 return render(&o, f, *s);
             }
-            if o.nosound || o.batch {
-                run_nosound(&o, quit);
+            if o.batch {
+                run_batch(&o, quit);
                 return Ok(());
             }
-            match run_audio(&o, quit.clone()) {
-                Ok(()) => Ok(()),
-                Err(e) => {
-                    eprintln!("audio: {} -- running without sound", e);
-                    run_nosound(&o, quit);
-                    Ok(())
-                }
-            }
+            run_live(&o, quit);
+            Ok(())
         })
         .expect("thread")
         .join();

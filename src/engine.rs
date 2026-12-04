@@ -576,6 +576,20 @@ impl Engine {
         }
     }
 
+    /// New audio settings while running: sample rate and channel counts.  Logical time
+    /// carries on (the sample counter is rescaled) and the DSP chain is rebuilt.
+    pub fn set_io(&mut self, sr: f64, nin: usize, nout: usize) {
+        let n = self.w.n;
+        self.w.samples = (self.w.time * sr / 1000.0).round() as u64;
+        self.w.sr = sr;
+        self.w.nin = nin;
+        self.w.nout = nout;
+        self.w.dac = vec![0.0; nout * n];
+        self.w.adc = vec![0.0; nin * n];
+        self.w.scope.clear();
+        self.w.dsp_dirty = true;
+    }
+
     pub fn set_dsp(&mut self, on: bool) {
         if on != self.w.dsp_on {
             self.w.dsp_on = on;

@@ -5,6 +5,7 @@ pub mod doc;
 pub mod gauges;
 pub mod history;
 pub mod hover;
+pub mod iopanel;
 pub mod route;
 pub mod draw;
 pub mod inspector;
@@ -76,6 +77,7 @@ const HELP: &[&str] = &[
     "Ctrl+R        console history panel   wheel        scroll (Shift: sideways)",
     "Ctrl+Z        undo     Ctrl+Shift+Z / Ctrl+Y redo   (every edit is kept in a history tree)",
     "Ctrl+H        history panel: click a state to go there, a branch tag to switch branch",
+    "Ctrl+,        audio & MIDI settings (devices, rate, buffer, channels, MIDI ports)",
     "Ctrl+J        route cords around boxes on/off (on: blocked cords go around)",
     "Ctrl+B        new branch at this state (editing after an undo forks a branch by itself)",
     "              (otherwise messages pop up bottom right for 10 s)",
@@ -241,6 +243,13 @@ pub struct Gui {
     routing: bool,
     /// a frame was drawn and not shown yet
     fresh: bool,
+    /// the audio/MIDI configurator
+    io: iopanel::IoPanel,
+    /// audio/MIDI settings in use, and what they gave
+    pub io_settings: crate::io::IoSettings,
+    pub io_status: crate::io::IoStatus,
+    /// Apply was pressed: the run loop reopens the devices with these
+    pub io_request: Option<crate::io::IoSettings>,
     /// the box the pointer rests on (for the hover card)
     hover: Option<hover::Hover>,
     /// (layout key, path of each cord) for the shown canvas
@@ -426,6 +435,10 @@ impl Gui {
             gauges: gauges::Gauges::default(),
             routing: true,
             fresh: false,
+            io: iopanel::IoPanel::default(),
+            io_settings: crate::io::IoSettings::default(),
+            io_status: crate::io::IoStatus::default(),
+            io_request: None,
             hover: None,
             routes: std::cell::RefCell::new((0, std::rc::Rc::new(vec![]))),
             script: std::env::var("RPD_GUI_SCRIPT").ok().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| Script {
@@ -783,7 +796,7 @@ impl Gui {
     /// Handle events and redraw when due.  false once the user has quit.
     pub fn frame(&mut self, e: &mut Engine) -> bool {
         let evs: Vec<Event> = self.pump.poll_iter().collect();
-        if !evs.is_empty() {
+        if !evs.is_empty() || self.io.poll() {
             self.dirty = true;
         }
         for ev in evs {
@@ -855,6 +868,9 @@ impl Gui {
         }
         self.console.len().hash(&mut h);
         self.hover_ready().hash(&mut h);
+        if self.io.open {
+            (self.io_status.underruns(), self.io_status.period_frames(), self.io.is_scanning()).hash(&mut h);
+        }
         // popups that are fading (or just expired) need a frame each
         self.toasts.len().hash(&mut h);
         if !self.show_console && self.toasts.iter().any(|t| t.1.elapsed() > TOAST_LIFE - TOAST_FADE) {
@@ -1031,6 +1047,7 @@ impl Gui {
                 }
                 self.hist_pend = true;
             }
+            Event::MouseWheel { y, .. } if self.in_io(self.mouse) => self.io.wheel(-y),
             Event::MouseWheel { y, .. } if self.in_history(self.mouse) => self.history_wheel(-y),
             Event::MouseWheel { x, y, .. } => {
                 let km = Mod::from_bits_truncate(self.mod_state());
@@ -1159,6 +1176,12 @@ impl Gui {
         self.hover = None;
         if m.1 < TOP {
             self.bar_click(e, m);
+            return;
+        }
+        if self.io.open {
+            if self.in_io(m) {
+                self.io_click(m);
+            }
             return;
         }
         if self.in_history(m) && self.prompt.is_none() {
@@ -1406,6 +1429,8 @@ impl Gui {
             self.insp = !self.insp;
         } else if m.0 > w - 298 && m.0 < w - 254 {
             self.minimap = !self.minimap;
+        } else if m.0 > w - 470 && m.0 < w - 420 {
+            self.io_toggle();
         } else if m.0 > w - 414 && m.0 < w - 364 {
             self.hist = !self.hist;
         } else if m.0 > w - 358 && m.0 < w - 304 {
@@ -1590,6 +1615,9 @@ impl Gui {
     }
 
     fn text_input(&mut self, _e: &mut Engine, s: &str) {
+        if self.io_text(s) {
+            return;
+        }
         if let Some((_, t)) = &mut self.prompt {
             t.push_str(s);
             return;
@@ -1631,6 +1659,9 @@ impl Gui {
         let ctrl = km.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD | Mod::LGUIMOD | Mod::RGUIMOD);
         let shift = km.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD);
         self.shift = shift;
+        if !ctrl && self.io_key(k) {
+            return;
+        }
         if let Some((kind, text)) = &mut self.prompt {
             match k {
                 Keycode::Return | Keycode::KpEnter => {
@@ -1739,6 +1770,7 @@ impl Gui {
         }
         match (k, shift) {
             (Keycode::E, false) => self.set_edit(e, !self.edit),
+            (Keycode::Comma, false) => self.io_toggle(),
             (Keycode::Z, false) => self.undo(e),
             (Keycode::Z, true) | (Keycode::Y, false) => self.redo(e),
             (Keycode::H, false) => self.hist = !self.hist,
@@ -2025,6 +2057,7 @@ impl Gui {
             self.draw_history();
         }
         self.draw_hover(e);
+        self.draw_io();
         self.draw_bar(e);
         if self.show_console {
             self.draw_console();
@@ -2447,10 +2480,10 @@ impl Gui {
         let (mode, mc) = if self.edit { ("EDIT", SEL) } else { ("RUN ", DIM) };
         self.fb.fill(3, 3, 40, TOP - 6, mc);
         self.font.text(&mut self.fb, 9, ty, mode, BADGE_TEXT, 1);
-        self.draw_crumbs(w - 422 - gauges::GAUGES_W, ty);
-        self.draw_gauges(w - 418 - gauges::GAUGES_W);
+        self.draw_crumbs(w - 478 - gauges::GAUGES_W, ty);
+        self.draw_gauges(w - 474 - gauges::GAUGES_W);
         // toggles: minimap, inspector
-        for (x, bw, label, on) in [(w - 414, 50, "HIST", self.hist), (w - 358, 54, "SCOPE", self.scope), (w - 298, 44, "MAP", self.minimap), (w - 248, 50, "INSP", self.insp)] {
+        for (x, bw, label, on) in [(w - 470, 50, "I/O", self.io.open), (w - 414, 50, "HIST", self.hist), (w - 358, 54, "SCOPE", self.scope), (w - 298, 44, "MAP", self.minimap), (w - 248, 50, "INSP", self.insp)] {
             if on {
                 self.fb.fill(x, 3, bw, TOP - 6, SEL);
             } else {
