@@ -1,12 +1,18 @@
-//! The inspector: a properties panel docked on the left (Pd's "Properties" dialogs).
+//! The inspector: a properties panel floating at the top left (Pd's "Properties" dialogs).
 //! It shows the selected box; values are edited in place and applied to the running patch.
+//! The panel is as big as its fields need and its background is 75% transparent, so the
+//! patch shows through.
 
 use super::*;
 
-pub const PANEL_W: i32 = 300;
 const ROW_H: i32 = LH + 8;
 const HEAD_H: i32 = 30;
-const LABEL_W: i32 = 112;
+const MIN_W: i32 = 200;
+const MAX_W: i32 = 520;
+/// value fields are at least this many characters wide (room to type)
+const MIN_VALUE_COLS: i32 = 10;
+/// background opacity (75% transparent)
+const BG_ALPHA: f32 = 0.25;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum FK {
@@ -508,35 +514,61 @@ impl Gui {
     }
 
     pub(super) fn in_panel(&self, m: (i32, i32)) -> bool {
-        self.insp && m.0 < PANEL_W && m.1 >= TOP && m.1 < self.fb.h - self.con_h()
+        let (w, h) = self.insp_size;
+        self.insp && m.0 < w && m.1 >= TOP && m.1 < (TOP + h).min(self.fb.h - self.con_h())
     }
 
-    pub(super) fn insp_click(&mut self, e: &mut Engine, m: (i32, i32)) {
-        if m.1 < TOP + HEAD_H && m.0 >= PANEL_W - 30 {
-            self.insp_commit(e);
-            self.insp = false;
-            return;
+    /// Panel width, height and label column width for these fields.
+    fn insp_layout(&self, title: &str, fields: &[Field]) -> (i32, i32, i32) {
+        let chars = |s: &str| s.chars().count() as i32;
+        let label_w = fields.iter().filter(|f| !(f.kind == FK::Info && f.label.starts_with("  ("))).map(|f| chars(&f.label)).max().unwrap_or(0) * CW + 24;
+        let mut need = (chars(&format!("Inspector  {}", title)) + 4) * CW + 20;
+        for (k, f) in fields.iter().enumerate() {
+            let w = if f.kind == FK::Info && f.label.starts_with("  (") {
+                24 + (chars(f.label.trim_start()) + 1 + chars(&f.value)) * CW + 10
+            } else {
+                let editing = self.insp_edit.as_ref().filter(|x| x.0 == k).map(|x| chars(&x.1) + 1);
+                let cols = match f.kind {
+                    FK::Check => 3,
+                    FK::Info => chars(&f.value),
+                    FK::Color => chars(&f.value).max(MIN_VALUE_COLS) + 3,
+                    _ => editing.unwrap_or(0).max(chars(&f.value)).max(MIN_VALUE_COLS),
+                };
+                label_w + cols * CW + 18
+            };
+            need = need.max(w);
+        }
+        let w = need.clamp(MIN_W, MAX_W.min(self.fb.w - 20).max(MIN_W));
+        let h = HEAD_H + fields.len() as i32 * ROW_H + 6;
+        (w, h, label_w)
+    }
+
+    /// A click inside the panel.  false: it landed on nothing editable, so the canvas
+    /// under the (see-through) panel should get it.
+    pub(super) fn insp_click(&mut self, e: &mut Engine, m: (i32, i32)) -> bool {
+        if m.1 < TOP + HEAD_H {
+            if m.0 >= self.insp_size.0 - 30 {
+                self.insp_commit(e);
+                self.insp = false;
+            }
+            return true;
         }
         let row = (m.1 - TOP - HEAD_H).div_euclid(ROW_H);
-        if m.1 < TOP + HEAD_H || row < 0 {
-            self.insp_commit(e);
-            return;
-        }
         let fields = self.insp_fields(e).1;
-        let Some(fd) = fields.get(row as usize) else {
+        let Some(fd) = fields.get(row as usize).filter(|f| f.kind != FK::Info) else {
             self.insp_commit(e);
-            return;
+            return false;
         };
         if self.insp_edit.as_ref().map(|x| x.0) == Some(row as usize) {
-            return;
+            return true;
         }
         let (tg, kind, value) = (fd.tg, fd.kind, fd.value.clone());
         self.insp_commit(e);
         match kind {
-            FK::Info => {}
             FK::Check => self.insp_apply(e, tg, kind, if value == "1" { "0" } else { "1" }),
             _ => self.insp_edit = Some((row as usize, value)),
         }
+        true
     }
 
     pub(super) fn insp_commit(&mut self, e: &mut Engine) {
@@ -573,19 +605,19 @@ impl Gui {
     }
 
     pub(super) fn draw_inspector(&mut self, e: &Engine) {
-        let (w, h) = (self.fb.w, self.fb.h);
         let x0 = 0;
-        let _ = w;
-        let bottom = h - self.con_h();
-        self.fb.fill(x0, TOP, PANEL_W, bottom - TOP, rgb(16, 16, 16));
-        self.fb.fill(x0 + PANEL_W - 1, TOP, 1, bottom - TOP, BAR_LINE);
         let (title, fields) = self.insp_fields(e);
+        let (pw, ph, label_w) = self.insp_layout(&title, &fields);
+        let bottom = (TOP + ph).min(self.fb.h - self.con_h());
+        self.insp_size = (pw, bottom - TOP);
+        self.fb.fill_alpha(x0, TOP, pw, bottom - TOP, rgb(16, 16, 16), BG_ALPHA);
+        self.fb.rect(x0, TOP - 1, pw, bottom - TOP + 1, BAR_LINE, 1);
         self.font.text(&mut self.fb, x0 + 10, TOP + 7, &format!("Inspector  {}", title), SEL, 1);
         // close button
-        self.font.text(&mut self.fb, PANEL_W - 22, TOP + 7, "x", DIM, 1);
-        self.fb.fill(x0, TOP + HEAD_H - 3, PANEL_W - 1, 1, BAR_LINE);
-        let vx = x0 + LABEL_W;
-        let vw = PANEL_W - LABEL_W - 10;
+        self.font.text(&mut self.fb, pw - 22, TOP + 7, "x", DIM, 1);
+        self.fb.fill(x0, TOP + HEAD_H - 3, pw - 1, 1, BAR_LINE);
+        let vx = x0 + label_w;
+        let vw = pw - label_w - 10;
         let cols = ((vw - 10) / CW).max(1) as usize;
         for (k, fd) in fields.iter().enumerate() {
             let y = TOP + HEAD_H + k as i32 * ROW_H;
@@ -598,7 +630,7 @@ impl Gui {
                 self.font.text(&mut self.fb, x0 + 24, y + 4, &t, DIM, 1);
                 continue;
             }
-            let label: String = fd.label.chars().take(((LABEL_W - 14) / CW) as usize).collect();
+            let label: String = fd.label.chars().take(((label_w - 14) / CW) as usize).collect();
             self.font.text(&mut self.fb, x0 + 10, y + 4, &label, DIM, 1);
             let editing = self.insp_edit.as_ref().filter(|x| x.0 == k).map(|x| x.1.clone());
             match fd.kind {
@@ -614,7 +646,7 @@ impl Gui {
                 }
                 _ => {
                     let col = if editing.is_some() { SEL } else { BAR_LINE };
-                    self.fb.fill(vx - 4, y + 2, vw, ROW_H - 4, rgb(8, 8, 8));
+                    self.fb.fill_alpha(vx - 4, y + 2, vw, ROW_H - 4, rgb(8, 8, 8), BG_ALPHA);
                     self.fb.rect(vx - 4, y + 2, vw, ROW_H - 4, col, 1);
                     let mut s = match &editing {
                         Some(t) => format!("{}_", t),

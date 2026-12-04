@@ -12,7 +12,6 @@ use crate::atom::*;
 use crate::engine::*;
 use doc::*;
 use draw::*;
-use inspector::PANEL_W;
 use sdl2::event::{Event, WindowEvent};
 use sdl2::keyboard::{Keycode, Mod};
 use sdl2::messagebox::{self, ButtonData, ClickedButton, MessageBoxButtonFlag, MessageBoxFlag};
@@ -226,6 +225,8 @@ pub struct Gui {
     hist_tags: Vec<(i32, i32, i32, usize)>,
     /// an input that may have edited the patch arrived: check for a new history node
     hist_pend: bool,
+    /// inspector size as last drawn (it follows its content)
+    insp_size: (i32, i32),
 }
 
 /// Test hook: RPD_GUI_SCRIPT=<file> drives the editor from a list of commands
@@ -401,6 +402,7 @@ impl Gui {
             hist: false,
             hist_tags: vec![],
             hist_pend: false,
+            insp_size: (0, 0),
             script: std::env::var("RPD_GUI_SCRIPT").ok().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| Script {
                 lines: t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect(),
                 pos: 0,
@@ -578,11 +580,7 @@ impl Gui {
 
     /// Screen x where the canvas starts (right of the inspector when it is open).
     fn left(&self) -> i32 {
-        if self.insp {
-            PANEL_W
-        } else {
-            0
-        }
+        0
     }
 
     fn in_canvas(&self, m: (i32, i32)) -> bool {
@@ -1095,8 +1093,7 @@ impl Gui {
             self.drag = Drag::Map;
             return;
         }
-        if self.in_panel(m) && self.prompt.is_none() {
-            self.insp_click(e, m);
+        if self.in_panel(m) && self.prompt.is_none() && self.insp_click(e, m) {
             return;
         }
         self.insp_commit(e);
