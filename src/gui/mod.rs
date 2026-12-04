@@ -245,6 +245,11 @@ pub struct Gui {
     routing: bool,
     /// a frame was drawn and not shown yet
     fresh: bool,
+    /// a box just placed at the mouse follows it until the next click, as in Pd:
+    /// (document, view, last pointer position in patch coordinates)
+    follow: Option<(usize, Vec<usize>, (i32, i32))>,
+    /// the last place_pos was the mouse (not under a selected box)
+    placed_at_mouse: bool,
     /// the audio/MIDI configurator
     io: iopanel::IoPanel,
     /// audio/MIDI settings in use, and what they gave
@@ -440,6 +445,8 @@ impl Gui {
             gauges: gauges::Gauges::default(),
             routing: true,
             fresh: false,
+            follow: None,
+            placed_at_mouse: false,
             io: iopanel::IoPanel::default(),
             io_settings: crate::io::IoSettings::default(),
             io_status: crate::io::IoStatus::default(),
@@ -1094,6 +1101,26 @@ impl Gui {
     fn motion(&mut self, e: &mut Engine, m: (i32, i32)) {
         self.mouse = m;
         let p = self.to_patch(m);
+        if let Some((doc, view, last)) = self.follow.clone() {
+            if doc != self.cur || view != self.docs[self.cur].view || self.sel.is_empty() {
+                self.follow = None;
+            } else {
+                let (dx, dy) = (p.0 - last.0, p.1 - last.1);
+                if dx != 0 || dy != 0 {
+                    let sel = self.sel.clone();
+                    let c = cvm(&mut self.docs, self.cur);
+                    for i in sel {
+                        if let Some(b) = c.boxes.get_mut(i) {
+                            b.x += dx;
+                            b.y += dy;
+                        }
+                    }
+                    self.docs[self.cur].dirty = true;
+                    self.follow = Some((doc, view, p));
+                }
+                return;
+            }
+        }
         if let Some((path, off)) = self.gop.clone() {
             if matches!(self.drag, Drag::Value { .. } | Drag::Draw { .. }) {
                 let q = (p.0 + off.0, p.1 + off.1);
@@ -1179,6 +1206,11 @@ impl Gui {
     fn down(&mut self, e: &mut Engine, m: (i32, i32), clicks: u8, ctrl: bool) {
         self.mouse = m;
         self.hover = None;
+        // a box following the mouse: this click puts it down (typing into it carries on)
+        if self.follow.take().is_some() && self.in_canvas(m) {
+            self.motion(e, m);
+            return;
+        }
         if m.1 < TOP {
             self.bar_click(e, m);
             return;
@@ -1945,6 +1977,8 @@ impl Gui {
     /// Where a new box goes: under the single selected box (and wired to it), else at the mouse.
     fn place_pos(&mut self, e: &Engine) -> (i32, i32) {
         self.autopatch = None;
+        self.placed_at_mouse = false;
+        self.follow = None;
         if self.sel.len() == 1 && self.te.is_none() {
             let i = self.sel[0];
             if let Some(g) = self.geo(self.cv(), i, e) {
@@ -1955,10 +1989,19 @@ impl Gui {
             }
         }
         if self.in_canvas(self.mouse) {
+            self.placed_at_mouse = true;
             self.to_patch(self.mouse)
         } else {
             let s = self.cv().scroll;
             (s.0 + 30, s.1 + 30)
+        }
+    }
+
+    /// After placing: a box put at the mouse follows it until the next click.
+    fn start_follow(&mut self) {
+        if self.placed_at_mouse {
+            let p = self.to_patch(self.mouse);
+            self.follow = Some((self.cur, self.docs[self.cur].view.clone(), p));
         }
     }
 
@@ -1973,6 +2016,7 @@ impl Gui {
         let text: Vec<char> = text.chars().collect();
         let n = text.len();
         self.te = Some(TextEdit { idx: i, text, cur: n, fresh: true });
+        self.start_follow();
         if kind == Kind::Msg {
             // a message box is wired right away; an object once it has been typed
             self.autoconnect(e, i);
@@ -2003,6 +2047,7 @@ impl Gui {
         b.params = parse_text("0 0 0 0 - - - 0");
         let i = cvm(&mut self.docs, self.cur).add_box(e, b);
         self.finish_place(e, i);
+        self.start_follow();
     }
 
     fn place_obj(&mut self, e: &mut Engine, text: &str) {
@@ -2011,6 +2056,7 @@ impl Gui {
         let (x, y) = self.place_pos(e);
         let i = cvm(&mut self.docs, self.cur).add_box(e, BoxD::new(Kind::Obj, x, y, text));
         self.finish_place(e, i);
+        self.start_follow();
     }
 
     fn place_array(&mut self, e: &mut Engine) {
@@ -2029,6 +2075,8 @@ impl Gui {
         let new = cvm(&mut self.docs, self.cur).paste(e, &t, 0, 0);
         self.sel = new;
         self.touched(e);
+        self.placed_at_mouse = self.in_canvas(self.mouse);
+        self.start_follow();
     }
 
     // ------------------------------------------------------------ drawing
