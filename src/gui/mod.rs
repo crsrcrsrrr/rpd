@@ -4,6 +4,7 @@
 pub mod doc;
 pub mod gauges;
 pub mod history;
+pub mod route;
 pub mod draw;
 pub mod inspector;
 pub mod minimap;
@@ -74,6 +75,7 @@ const HELP: &[&str] = &[
     "Ctrl+R        console history panel   wheel        scroll (Shift: sideways)",
     "Ctrl+Z        undo     Ctrl+Shift+Z / Ctrl+Y redo   (every edit is kept in a history tree)",
     "Ctrl+H        history panel: click a state to go there, a branch tag to switch branch",
+    "Ctrl+J        route cords around boxes on/off (on: blocked cords go around)",
     "Ctrl+B        new branch at this state (editing after an undo forks a branch by itself)",
     "              (otherwise messages pop up bottom right for 10 s)",
     "",
@@ -234,6 +236,10 @@ pub struct Gui {
     /// drawing the contents of a GOP box (no selection or text editing shown)
     inner_draw: bool,
     gauges: gauges::Gauges,
+    /// route cords around boxes (Ctrl+J)
+    routing: bool,
+    /// (layout key, path of each cord) for the shown canvas
+    routes: std::cell::RefCell<(u64, std::rc::Rc<Vec<Vec<(i32, i32)>>>)>,
 }
 
 /// Test hook: RPD_GUI_SCRIPT=<file> drives the editor from a list of commands
@@ -413,6 +419,8 @@ impl Gui {
             gop: None,
             inner_draw: false,
             gauges: gauges::Gauges::default(),
+            routing: true,
+            routes: std::cell::RefCell::new((0, std::rc::Rc::new(vec![]))),
             script: std::env::var("RPD_GUI_SCRIPT").ok().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| Script {
                 lines: t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect(),
                 pos: 0,
@@ -704,19 +712,58 @@ impl Gui {
     }
 
     fn hit_conn(&self, c: &CanvasD, p: (i32, i32), e: &Engine) -> Option<usize> {
-        for (k, &cn) in c.conns.iter().enumerate() {
-            let Some((a, b)) = self.cord_pts(c, cn, e) else { continue };
-            let (ax, ay, bx, by) = (a.0 as f32, a.1 as f32, b.0 as f32, b.1 as f32);
-            let (px, py) = (p.0 as f32, p.1 as f32);
-            let (dx, dy) = (bx - ax, by - ay);
-            let l2 = dx * dx + dy * dy;
-            let t = if l2 > 0.0 { (((px - ax) * dx + (py - ay) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
-            let d = ((ax + t * dx - px).powi(2) + (ay + t * dy - py).powi(2)).sqrt();
-            if d <= 3.0 {
-                return Some(k);
+        let paths = self.cord_paths(c, e);
+        for (k, path) in paths.iter().enumerate() {
+            for w in path.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                let (ax, ay, bx, by) = (a.0 as f32, a.1 as f32, b.0 as f32, b.1 as f32);
+                let (px, py) = (p.0 as f32, p.1 as f32);
+                let (dx, dy) = (bx - ax, by - ay);
+                let l2 = dx * dx + dy * dy;
+                let t = if l2 > 0.0 { (((px - ax) * dx + (py - ay) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
+                let d = ((ax + t * dx - px).powi(2) + (ay + t * dy - py).powi(2)).sqrt();
+                if d <= 3.0 {
+                    return Some(k);
+                }
             }
         }
         None
+    }
+
+    /// The path of every cord of `c` (patch coordinates), routed around boxes when routing
+    /// is on.  Cached until the layout changes.
+    fn cord_paths(&self, c: &CanvasD, e: &Engine) -> std::rc::Rc<Vec<Vec<(i32, i32)>>> {
+        use std::hash::{Hash, Hasher};
+        let geos: Vec<Option<Geo>> = (0..c.boxes.len()).map(|i| self.geo(c, i, e)).collect();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        c.ec.hash(&mut h);
+        self.routing.hash(&mut h);
+        c.conns.hash(&mut h);
+        for g in &geos {
+            g.as_ref().map(|g| (g.x, g.y, g.w, g.h, g.nin, g.nout)).hash(&mut h);
+        }
+        let key = h.finish();
+        if self.routes.borrow().0 == key {
+            return self.routes.borrow().1.clone();
+        }
+        let rects: Vec<Option<route::Rect>> = geos.iter().map(|g| g.as_ref().map(|g| (g.x, g.y, g.x + g.w, g.y + g.h))).collect();
+        let paths: Vec<Vec<(i32, i32)>> = c
+            .conns
+            .iter()
+            .map(|&cn| {
+                let (Some(Some(ga)), Some(Some(gb))) = (geos.get(cn.0), geos.get(cn.2)) else { return vec![] };
+                let a = (ga.io_x(cn.1, ga.nout) + IOW / 2, ga.y + ga.h);
+                let b = (gb.io_x(cn.3, gb.nin) + IOW / 2, gb.y);
+                if !self.routing {
+                    return vec![a, b];
+                }
+                let obstacles: Vec<route::Rect> = rects.iter().enumerate().filter(|(i, _)| *i != cn.0 && *i != cn.2).filter_map(|(_, r)| *r).collect();
+                route::route(a, b, &obstacles)
+            })
+            .collect();
+        let paths = std::rc::Rc::new(paths);
+        *self.routes.borrow_mut() = (key, paths.clone());
+        paths
     }
 
     fn is_sig_conn(c: &CanvasD, cn: Conn, e: &Engine) -> bool {
@@ -1685,6 +1732,7 @@ impl Gui {
             (Keycode::Z, false) => self.undo(e),
             (Keycode::Z, true) | (Keycode::Y, false) => self.redo(e),
             (Keycode::H, false) => self.hist = !self.hist,
+            (Keycode::J, false) => self.routing = !self.routing,
             (Keycode::B, false) => {
                 self.hist_check();
                 self.start_prompt(PromptKind::Branch);
@@ -2002,14 +2050,15 @@ impl Gui {
             let ty = move |y: i32| (y - s.1) * z + TOP;
             let geos: Vec<Option<Geo>> = (0..c.boxes.len()).map(|i| self.geo(c, i, e)).collect();
             // cords
+            let paths = self.cord_paths(c, e);
             for (k, &cn) in c.conns.iter().enumerate() {
-                let (Some(Some(ga)), Some(Some(gb))) = (geos.get(cn.0), geos.get(cn.2)) else { continue };
-                let a = (ga.io_x(cn.1, ga.nout) + IOW / 2, ga.y + ga.h);
-                let b = (gb.io_x(cn.3, gb.nin) + IOW / 2, gb.y);
+                let Some(path) = paths.get(k) else { continue };
                 let sig = Self::is_sig_conn(c, cn, e);
                 let col = if self.sel_conn == Some(k) { SEL } else { FG };
                 let w = if sig { 2.0 } else { 1.0 } * z as f32;
-                self.fb.line(tx(a.0) as f32, ty(a.1) as f32, tx(b.0) as f32, ty(b.1) as f32, col, w);
+                for s in path.windows(2) {
+                    self.fb.line(tx(s[0].0) as f32, ty(s[0].1) as f32, tx(s[1].0) as f32, ty(s[1].1) as f32, col, w);
+                }
             }
             for i in 0..c.boxes.len() {
                 if let Some(g) = &geos[i] {
