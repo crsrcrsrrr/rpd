@@ -71,17 +71,14 @@ pub trait Obj {
     }
 }
 
-thread_local! {
-    /// When Some, post/error lines are also collected here (for the editor's console).
-    pub static CONSOLE: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
-}
+/// When Some, post/error lines are also collected here (for the editor's console).  Global,
+/// not per thread: the engine posts from its own thread while the editor reads.
+pub static CONSOLE: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
 
 fn console_push(s: String) {
-    CONSOLE.with(|c| {
-        if let Some(v) = c.borrow_mut().as_mut() {
-            v.push(s);
-        }
-    });
+    if let Some(v) = CONSOLE.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        v.push(s);
+    }
 }
 
 #[derive(PartialEq, PartialOrd, Clone, Copy)]

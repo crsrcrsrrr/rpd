@@ -590,13 +590,12 @@ impl<'a> Ev<'a> {
 }
 
 fn rand01() -> f64 {
-    use std::cell::Cell;
-    thread_local!(static S: Cell<u32> = Cell::new(1489853723));
-    S.with(|s| {
-        let v = s.get().wrapping_mul(1103515245).wrapping_add(12345);
-        s.set(v);
-        (v >> 1) as f64 / (1u64 << 31) as f64
-    })
+    use std::sync::atomic::{AtomicU32, Ordering};
+    // one sequence for the whole program (the engine runs on whichever thread holds its lock)
+    static S: AtomicU32 = AtomicU32::new(1489853723);
+    let v = S.load(Ordering::Relaxed).wrapping_mul(1103515245).wrapping_add(12345);
+    S.store(v, Ordering::Relaxed);
+    (v >> 1) as f64 / (1u64 << 31) as f64
 }
 
 fn erf(x: f64) -> f64 {

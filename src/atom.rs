@@ -77,17 +77,19 @@ pub struct Msg {
     pub args: Vec<Atom>,
 }
 
+// Cached selectors.  ManuallyDrop: a thread's exit must not touch the reference counts,
+// because clones of these live on in the engine, which another thread may be using then.
 thread_local! {
-    static S_FLOAT: Sym = sym("float");
-    static S_BANG: Sym = sym("bang");
-    static S_SYMBOL: Sym = sym("symbol");
-    static S_LIST: Sym = sym("list");
+    static S_FLOAT: std::mem::ManuallyDrop<Sym> = std::mem::ManuallyDrop::new(sym("float"));
+    static S_BANG: std::mem::ManuallyDrop<Sym> = std::mem::ManuallyDrop::new(sym("bang"));
+    static S_SYMBOL: std::mem::ManuallyDrop<Sym> = std::mem::ManuallyDrop::new(sym("symbol"));
+    static S_LIST: std::mem::ManuallyDrop<Sym> = std::mem::ManuallyDrop::new(sym("list"));
 }
 
-pub fn s_float() -> Sym { S_FLOAT.with(|s| s.clone()) }
-pub fn s_bang() -> Sym { S_BANG.with(|s| s.clone()) }
-pub fn s_symbol() -> Sym { S_SYMBOL.with(|s| s.clone()) }
-pub fn s_list() -> Sym { S_LIST.with(|s| s.clone()) }
+pub fn s_float() -> Sym { S_FLOAT.with(|s| Sym::clone(s)) }
+pub fn s_bang() -> Sym { S_BANG.with(|s| Sym::clone(s)) }
+pub fn s_symbol() -> Sym { S_SYMBOL.with(|s| Sym::clone(s)) }
+pub fn s_list() -> Sym { S_LIST.with(|s| Sym::clone(s)) }
 
 impl Msg {
     pub fn new(sel: Sym, args: Vec<Atom>) -> Msg {

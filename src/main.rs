@@ -396,38 +396,105 @@ fn render(o: &Opts, file: &PathBuf, secs: f64) -> Result<(), String> {
 fn run_nosound(o: &Opts, quit: Arc<AtomicBool>) {
     let sr = o.sr.unwrap_or(48000.0);
     let (mut e, mut gui) = setup_gui(o, sr, o.gui && !o.batch);
+    let quit = quit.clone();
     let rx = if o.stdin { Some(spawn_stdin()) } else { None };
     let mut midi = if o.batch { None } else { Midi::open(o) };
     let start = Instant::now();
     let limit = o.time.map(|t| t * 1000.0);
-    loop {
-        drain(&mut e, &rx);
+    let batch = o.batch;
+    // one scheduler step: Some(did work) or None to stop
+    let step = move |e: &mut Engine| -> Option<bool> {
+        drain(e, &rx);
         if e.w.quit || quit.load(Ordering::Relaxed) {
-            break;
+            return None;
         }
         if let Some(l) = limit {
             if e.w.time >= l {
-                break;
+                return None;
             }
         }
-        if o.batch {
+        if batch {
             e.tick();
             e.w.midi_out.clear();
-            continue;
+            return Some(true);
         }
         let due = start.elapsed().as_secs_f64() * 1000.0;
         if e.w.time <= due {
-            Midi::pump(&mut midi, &mut e);
+            Midi::pump(&mut midi, e);
             e.tick();
+            Some(true)
         } else {
-            if let Some(g) = &mut gui {
-                if !g.frame(&mut e) {
-                    break;
-                }
-            }
+            Some(false)
+        }
+    };
+    match gui.take() {
+        Some(g) => run_split(e, g, step),
+        None => run_alone(&mut e, step),
+    }
+}
+
+/// Run the scheduler on this thread until it stops.
+fn run_alone(e: &mut Engine, mut step: impl FnMut(&mut Engine) -> Option<bool>) {
+    while let Some(did) = step(e) {
+        if !did {
             std::thread::sleep(Duration::from_micros(500));
         }
     }
+}
+
+/// The engine behind the lock that the engine thread and the editor thread share.
+struct Locked(Engine);
+// SAFETY: the engine is not thread-safe (it uses Rc and RefCell, and the editor's documents
+// hold Rcs into it), so it is only ever touched by the thread holding the mutex: the engine
+// thread while it computes blocks, the editor thread while it handles input and draws.  No
+// Rc or RefCell is used by both threads at once, and the editor is dropped under the lock
+// after the engine thread has finished.
+unsafe impl Send for Locked {}
+
+/// Run the scheduler/DSP on its own thread and the editor on this one.  The engine thread
+/// takes the lock only while it computes blocks; the editor takes it to handle input and
+/// draw a frame, and shows the frame (texture upload, present) without it.
+fn run_split(e: Engine, mut g: gui::Gui, mut step: impl FnMut(&mut Engine) -> Option<bool> + Send) {
+    use std::sync::Mutex;
+    let shared = Mutex::new(Locked(e));
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|sc| {
+        let engine = std::thread::Builder::new()
+            .name("rpd engine".into())
+            .stack_size(256 << 20)
+            .spawn_scoped(sc, || {
+                while !stop.load(Ordering::Relaxed) {
+                    let r = {
+                        let mut l = shared.lock().unwrap_or_else(|p| p.into_inner());
+                        step(&mut l.0)
+                    };
+                    match r {
+                        None => break,
+                        Some(false) => std::thread::sleep(Duration::from_micros(500)),
+                        Some(true) => {}
+                    }
+                }
+                stop.store(true, Ordering::Relaxed);
+            })
+            .expect("engine thread");
+        while !stop.load(Ordering::Relaxed) {
+            let ok = {
+                let mut l = shared.lock().unwrap_or_else(|p| p.into_inner());
+                g.frame(&mut l.0)
+            };
+            g.present();
+            if !ok {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = engine.join();
+        // the editor's documents hold Rcs into the engine: drop them under the lock
+        let l = shared.lock().unwrap_or_else(|p| p.into_inner());
+        drop(g);
+        drop(l);
+    });
 }
 
 fn find_output(host: &cpal::Host, name: &Option<String>) -> Option<cpal::Device> {
@@ -503,15 +570,21 @@ fn run_audio(o: &Opts, quit: Arc<AtomicBool>) -> Result<(), String> {
     let (mut prod, mut cons) = rtrb::RingBuffer::<f32>::new(cap);
     let period = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let underruns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let (period_cb, under_cb) = (period.clone(), underruns.clone());
-    let (period_cb2, under_cb2) = (period.clone(), underruns.clone());
+    // JACK calls back as soon as the stream is built; only count underruns once we've filled
+    // the ring and started playing (before that the output is silence anyway)
+    let playing = Arc::new(AtomicBool::new(false));
+    let (period_cb, under_cb, play_cb) = (period.clone(), underruns.clone(), playing.clone());
+    let (period_cb2, under_cb2, play_cb2) = (period.clone(), underruns.clone(), playing.clone());
     let err_fn = |err| eprintln!("audio error: {}", err);
+    // load the patch (and editor) before the stream exists: JACK starts calling back as soon
+    // as the stream is built, and it would only find an empty ring while we load
+    let (mut e, mut gui) = setup_gui(o, sr, o.gui);
     let ostream = match fmt {
         cpal::SampleFormat::F32 => dev.build_output_stream(
             &config,
             move |out: &mut [f32], _| {
                 period_cb.store(out.len(), Ordering::Relaxed);
-                if cons.slots() < out.len() {
+                if cons.slots() < out.len() && play_cb.load(Ordering::Relaxed) {
                     under_cb.fetch_add(1, Ordering::Relaxed);
                 }
                 for s in out.iter_mut() {
@@ -525,7 +598,7 @@ fn run_audio(o: &Opts, quit: Arc<AtomicBool>) -> Result<(), String> {
             &config,
             move |out: &mut [i16], _| {
                 period_cb2.store(out.len(), Ordering::Relaxed);
-                if cons.slots() < out.len() {
+                if cons.slots() < out.len() && play_cb2.load(Ordering::Relaxed) {
                     under_cb2.fetch_add(1, Ordering::Relaxed);
                 }
                 for s in out.iter_mut() {
@@ -590,24 +663,23 @@ fn run_audio(o: &Opts, quit: Arc<AtomicBool>) -> Result<(), String> {
         }
     }
 
-    let (mut e, mut gui) = setup_gui(o, sr, o.gui);
     if o.verbose {
         eprintln!("audio: {} @ {} Hz, {} device channels, buffer {} ms", dev.name().unwrap_or_default(), sr, devch, o.audiobuf);
     }
     let rx = if o.stdin { Some(spawn_stdin()) } else { None };
     let mut midi = Midi::open(o);
-    ostream.play().map_err(|e| e.to_string())?;
     let limit = o.time.map(|t| t * 1000.0);
     let mut inbuf = vec![0.0f32; block * in_devch.max(1)];
     let target_base = ((o.audiobuf / 1000.0) * sr) as usize * devch;
-    loop {
-        drain(&mut e, &rx);
-        if e.w.quit || quit.load(Ordering::Relaxed) {
-            break;
+    let quit2 = quit.clone();
+    let step = move |e: &mut Engine| -> Option<bool> {
+        drain(e, &rx);
+        if e.w.quit || quit2.load(Ordering::Relaxed) {
+            return None;
         }
         if let Some(l) = limit {
             if e.w.time >= l {
-                break;
+                return None;
             }
         }
         let mut did = false;
@@ -631,7 +703,7 @@ fn run_audio(o: &Opts, quit: Arc<AtomicBool>) -> Result<(), String> {
                     let _ = ic.pop();
                 }
             }
-            Midi::pump(&mut midi, &mut e);
+            Midi::pump(&mut midi, e);
             e.tick();
             for i in 0..block {
                 for c in 0..devch {
@@ -644,14 +716,18 @@ fn run_audio(o: &Opts, quit: Arc<AtomicBool>) -> Result<(), String> {
                 break;
             }
         }
-        if let Some(g) = &mut gui {
-            if !g.frame(&mut e) {
-                break;
-            }
-        }
-        if !did {
-            std::thread::sleep(Duration::from_micros(500));
-        }
+        Some(did)
+    };
+    // fill the ring before the device starts pulling from it (no underruns at startup)
+    let mut step = step;
+    if step(&mut e).is_none() {
+        return Ok(());
+    }
+    ostream.play().map_err(|e| e.to_string())?;
+    playing.store(true, Ordering::Relaxed);
+    match gui.take() {
+        Some(g) => run_split(e, g, step),
+        None => run_alone(&mut e, step),
     }
     if o.verbose {
         eprintln!("audio: {} underruns", underruns.load(Ordering::Relaxed));

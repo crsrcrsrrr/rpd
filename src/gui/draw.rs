@@ -246,6 +246,15 @@ impl Font {
         }
     }
 
+    /// Rasterize printable ASCII at zoom `z` ahead of time (the first frames then don't stall
+    /// while holding the engine lock).
+    pub fn warm(&mut self, z: i32) {
+        let px = 12.0 * z as f32;
+        for ch in (33u8..127).map(|b| b as char).chain("•…~".chars()) {
+            self.glyph((ch, z), px);
+        }
+    }
+
     fn glyph(&mut self, key: (char, i32), px: f32) -> &(fontdue::Metrics, Vec<u8>) {
         if !self.cache.contains_key(&key) {
             let g = self.font.rasterize(key.0, px);

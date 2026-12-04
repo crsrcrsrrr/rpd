@@ -239,6 +239,8 @@ pub struct Gui {
     gauges: gauges::Gauges,
     /// route cords around boxes (Ctrl+J)
     routing: bool,
+    /// a frame was drawn and not shown yet
+    fresh: bool,
     /// the box the pointer rests on (for the hover card)
     hover: Option<hover::Hover>,
     /// (layout key, path of each cord) for the shown canvas
@@ -354,7 +356,7 @@ fn param_name(b: &BoxD, i: usize) -> Option<String> {
 
 impl Gui {
     pub fn new(e: &mut Engine, patches: &[PathBuf]) -> Result<Gui, String> {
-        CONSOLE.with(|c| *c.borrow_mut() = Some(vec![]));
+        *CONSOLE.lock().unwrap_or_else(|p| p.into_inner()) = Some(vec![]);
         let sdl = sdl2::init()?;
         let video = sdl.video()?;
         let window = video.window("rpd", 900, 650).resizable().position_centered().build().map_err(|e| e.to_string())?;
@@ -423,6 +425,7 @@ impl Gui {
             inner_draw: false,
             gauges: gauges::Gauges::default(),
             routing: true,
+            fresh: false,
             hover: None,
             routes: std::cell::RefCell::new((0, std::rc::Rc::new(vec![]))),
             script: std::env::var("RPD_GUI_SCRIPT").ok().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| Script {
@@ -433,6 +436,7 @@ impl Gui {
             }),
         };
         e.w.scope_on = g.scope;
+        g.font.warm(1);
         for p in patches {
             g.open(e, p);
         }
@@ -792,11 +796,9 @@ impl Gui {
             return false;
         }
         let mut fresh = vec![];
-        CONSOLE.with(|c| {
-            if let Some(v) = c.borrow_mut().as_mut() {
-                fresh.append(v);
-            }
-        });
+        if let Some(v) = CONSOLE.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+            fresh.append(v);
+        }
         if !fresh.is_empty() {
             let now = Instant::now();
             let skip = fresh.len().saturating_sub(TOAST_MAX);
@@ -2032,6 +2034,15 @@ impl Gui {
         if self.help {
             self.draw_help();
         }
+        self.fresh = true;
+    }
+
+    /// Show the last drawn frame: texture upload and present.  Needs no engine, so the
+    /// editor thread does it without holding the engine lock.
+    pub fn present(&mut self) {
+        if !std::mem::take(&mut self.fresh) {
+            return;
+        }
         let pitch = self.fb.w as usize * 4;
         let t1 = Instant::now();
         if self.tex.update(None, self.fb.bytes(), pitch).is_ok() {
@@ -2603,6 +2614,6 @@ impl Drop for Gui {
             let ms = |d: Duration| d.as_secs_f64() * 1000.0 / n.max(1) as f64;
             eprintln!("gui: {} frames, {:.2} ms per draw (canvas {:.2}, upload {:.2}, present {:.2})", n, ms(t), ms(self.prof_parts[0]), ms(self.prof_parts[1]), ms(self.prof_parts[2]));
         }
-        CONSOLE.with(|c| *c.borrow_mut() = None);
+        *CONSOLE.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 }
