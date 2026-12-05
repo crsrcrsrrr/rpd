@@ -1383,7 +1383,16 @@ impl Gui {
         if self.routes.borrow().0 == key {
             return self.routes.borrow().1.clone();
         }
-        let rects: Vec<Option<route::Rect>> = geos.iter().map(|g| g.as_ref().map(|g| (g.x, g.y, g.x + g.w, g.y + g.h))).collect();
+        // stray boxes (no cords: comments, a box about to be patched in) aren't obstacles
+        let mut wired = vec![false; geos.len()];
+        for cn in &c.conns {
+            for i in [cn.0, cn.2] {
+                if let Some(w) = wired.get_mut(i) {
+                    *w = true;
+                }
+            }
+        }
+        let rects: Vec<Option<route::Rect>> = geos.iter().zip(&wired).map(|(g, &w)| g.as_ref().filter(|_| w).map(|g| (g.x, g.y, g.x + g.w, g.y + g.h))).collect();
         let paths: Vec<Vec<(i32, i32)>> = c
             .conns
             .iter()

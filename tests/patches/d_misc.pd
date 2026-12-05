@@ -1,7 +1,7 @@
 #N canvas 0 50 450 300 12;
 #X obj 10 10 loadbang;
 #X obj 25 30 writesf~ 8;
-#X msg 10 50 open -bytes 4 /tmp/claude-1000/s/793858356540/scratchpad/t/rpd/d_misc.wav \, start \; pd dsp 1;
+#X msg 10 50 open -bytes 4 /tmp/rpd-test/rpd/d_misc.wav \, start \; pd dsp 1;
 #X connect 0 0 2 0;
 #X connect 2 0 1 0;
 #X obj 55 70 del 120;
