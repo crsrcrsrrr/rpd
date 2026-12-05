@@ -71,6 +71,7 @@ impl Obj for CloneIn {
                 "vis" | "resize" => {}
                 _ => cx.error("clone: no instance number in message"),
             },
+            Some(Atom::P(_)) => {}
             None => {}
         }
     }

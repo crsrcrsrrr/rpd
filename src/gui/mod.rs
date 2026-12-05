@@ -25,6 +25,7 @@ mod capture;
 mod barhint;
 mod pieceview;
 mod pieces;
+mod scalars;
 
 use crate::atom::*;
 use crate::engine::*;
@@ -964,7 +965,7 @@ impl Gui {
         if let Some(p) = path {
             let ec = d.root.ec;
             e.canvases[ec].dir = p.parent().map(|x| x.to_path_buf()).unwrap_or_default();
-            e.canvases[ec].name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            e.rename_canvas(ec, p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
             d.path = p;
             d.untitled = false;
         }
@@ -1905,6 +1906,8 @@ impl Gui {
         if flashing {
             self.anim_tick().hash(&mut h);
         }
+        // scalars changed ([set], [append], ...)
+        e.w.ds.gen.hash(&mut h);
         let c = self.cv();
         for b in &c.boxes {
             if let Some(v) = b.inst.main.and_then(|id| e.obj_ref(id)).and_then(|o| o.gui_value()) {
@@ -1912,6 +1915,7 @@ impl Gui {
                     match a {
                         Atom::F(f) => f.to_bits().hash(&mut h),
                         Atom::S(s) => s.hash(&mut h),
+                        Atom::P(_) => 0u8.hash(&mut h),
                     }
                 }
             }
@@ -4128,6 +4132,8 @@ impl Gui {
             let tx = move |x: i32| (x - s.0) * z + ox;
             let ty = move |y: i32| (y - s.1) * z + top;
             let geos: Vec<Option<Geo>> = (0..c.boxes.len()).map(|i| self.geo(c, i, e)).collect();
+            // data-structure scalars, under everything else
+            self.draw_scalars(e, c, &tx, &ty);
             // cords
             let paths = self.cord_paths(c, e);
             for (k, &cn) in c.conns.iter().enumerate() {

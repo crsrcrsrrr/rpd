@@ -44,6 +44,8 @@ pub struct Inst {
     pub array: Option<Array>,
     pub abstraction: bool,
     pub clone: bool,
+    /// a `#X scalar` record's scalar, living in the engine's data
+    pub scalar: Option<crate::ds::ScalarRef>,
 }
 
 pub struct BoxD {
@@ -575,6 +577,16 @@ pub fn start_root(e: &mut Engine, c: &mut CanvasD, path: &Path) {
 /// Create engine objects for every box and cord of `c` (whose `ec`, `env`, `paths` are set).
 pub fn instantiate(e: &mut Engine, c: &mut CanvasD, depth: usize) {
     let dir = e.canvases[c.ec].dir.clone();
+    for r in &c.lead {
+        let a = rec_atoms(r);
+        if a.len() >= 2 && a[0] == TAtom::S(sym("#N")) && a[1] == TAtom::S(sym("struct")) {
+            let mut errs = vec![];
+            e.w.ds.use_template(&expand(&a[2..], &c.env), &mut errs);
+            for m in errs {
+                e.w.error(&m);
+            }
+        }
+    }
     for r in &c.pre {
         let a = rec_atoms(r);
         if a.len() >= 2 && a[1] == TAtom::S(sym("declare")) {
@@ -800,7 +812,18 @@ fn inst_box(e: &mut Engine, ec: CanvasId, env: &[Atom], paths: &[PathBuf], b: &m
             inst.main = Some(id);
             inst.array = Some(arr);
         }
-        Kind::Text | Kind::Raw => {}
+        Kind::Raw => {
+            let a = rec_atoms(&b.text);
+            if a.len() > 2 && a[1] == TAtom::S(sym("scalar")) {
+                let atoms = expand(&a[2..], env);
+                let mut errs = vec![];
+                inst.scalar = e.w.ds.read_scalar(ec, &atoms, &mut 0, &mut errs);
+                for m in errs {
+                    e.w.error(&m);
+                }
+            }
+        }
+        Kind::Text => {}
     }
     inst.objs = (id0..e.next_id()).filter(|&i| e.obj_ref(i).is_some() && e.obj_canvas(i) == ec).collect();
     inst.canvases = (c0..e.canvases.len()).filter(|&k| e.canvases[k].parent == Some(ec) && e.canvases[k].alive).collect();
@@ -829,6 +852,7 @@ fn restore_state(e: &mut Engine, insts: &[CanvasId], extra: &[String]) {
 
 /// Ask every abstraction's [savestate] for its state and store it in the boxes' `#A` records.
 pub fn collect_state(e: &mut Engine, c: &mut CanvasD) {
+    sync_scalars(e, c);
     for b in &mut c.boxes {
         if b.kind == Kind::Sub {
             if let Some(sub) = &mut b.sub {
@@ -843,8 +867,40 @@ pub fn collect_state(e: &mut Engine, c: &mut CanvasD) {
             let t: Vec<TAtom> = rec.iter().map(|a| match a {
                 Atom::F(f) => TAtom::F(*f),
                 Atom::S(s) => TAtom::S(s.clone()),
+                Atom::P(_) => TAtom::S(sym("(pointer)")),
             }).collect();
             b.extra.push(file_atoms(&t));
+        }
+    }
+}
+
+/// Make a canvas's `#X scalar` records say what its scalars hold now (Pd saves live data):
+/// records of deleted scalars go, scalars made since ([append], `scalar` messages, reading a
+/// file) get records at the end.
+fn sync_scalars(e: &mut Engine, c: &mut CanvasD) {
+    let live: Vec<crate::ds::ScalarRef> = e.w.ds.glists.get(&c.ec).map(|g| g.borrow().items.clone()).unwrap_or_default();
+    let mut gone = vec![];
+    let mut seen = vec![];
+    for (i, b) in c.boxes.iter_mut().enumerate() {
+        if b.kind != Kind::Raw || !b.text.starts_with("#X scalar") {
+            continue;
+        }
+        match &b.inst.scalar {
+            Some(sc) if live.iter().any(|x| std::rc::Rc::ptr_eq(x, sc)) => {
+                b.text = format!("#X scalar {}", e.w.ds.scalar_text(&sc.borrow()));
+                seen.push(sc.clone());
+            }
+            _ => gone.push(i),
+        }
+    }
+    if !gone.is_empty() {
+        c.delete(e, &gone);
+    }
+    for sc in live {
+        if !seen.iter().any(|x| std::rc::Rc::ptr_eq(x, &sc)) {
+            let mut b = BoxD::new(Kind::Raw, 0, 0, &format!("#X scalar {}", e.w.ds.scalar_text(&sc.borrow())));
+            b.inst = Inst { ok: true, scalar: Some(sc), ..Default::default() };
+            c.boxes.push(b);
         }
     }
 }
@@ -863,6 +919,11 @@ fn snapshot_arrays(b: &mut BoxD) {
 
 fn uninst_box(e: &mut Engine, b: &mut BoxD) {
     snapshot_arrays(b);
+    if let Some(sc) = b.inst.scalar.take() {
+        // keep its current data in the record, and take it out of its canvas
+        b.text = format!("#X scalar {}", e.w.ds.scalar_text(&sc.borrow()));
+        e.w.ds.remove_scalar(&sc);
+    }
     if b.kind == Kind::Obj {
         // an abstraction's contents come from its file and go with its instance
         b.sub = None;
@@ -906,7 +967,7 @@ impl CanvasD {
             b.text = text.to_string();
             let name = sub_name(b);
             if let Some(c) = b.sub.as_ref().map(|s| s.ec) {
-                e.canvases[c].name = name;
+                e.rename_canvas(c, name);
             }
             return;
         }

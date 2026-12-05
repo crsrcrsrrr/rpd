@@ -115,7 +115,19 @@ fn load(e: &mut Engine, canvas: CanvasId, text: &str, args: Vec<Atom>, inherited
                     stack.push(fr);
                 }
             }
-            ("#N", _) => {} // struct etc.
+            ("#N", "struct") => {
+                // template declarations at the top of a file (Pd's template_usetemplate)
+                let args = match stack.last() {
+                    Some(fr) => expand(&rec[2..], &fr.args),
+                    None => expand(&rec[2..], &args),
+                };
+                let mut errs = vec![];
+                e.w.ds.use_template(&args, &mut errs);
+                for m in errs {
+                    e.w.error(&m);
+                }
+            }
+            ("#N", _) => {}
             ("#X", "restore") => {
                 if stack.len() < 2 {
                     continue;
@@ -134,7 +146,7 @@ fn load(e: &mut Engine, canvas: CanvasId, text: &str, args: Vec<Atom>, inherited
                 if let Some(TAtom::S(s)) = rec.get(4) {
                     if &**s == "pd" {
                         let name = rec.get(5).map(|a| a.to_text()).unwrap_or_default();
-                        e.canvases[fr.canvas].name = name;
+                        e.rename_canvas(fr.canvas, name);
                     }
                 }
             }
@@ -162,8 +174,19 @@ fn load(e: &mut Engine, canvas: CanvasId, text: &str, args: Vec<Atom>, inherited
                 let id = e.add(fr.canvas, kind.clone(), Box::new(obj));
                 fr.entries.push(Entry::Obj(id));
             }
-            ("#X", "text") | ("#X", "scalar") => {
+            ("#X", "text") => {
                 if let Some(fr) = stack.last_mut() {
+                    fr.entries.push(Entry::Nothing);
+                }
+            }
+            ("#X", "scalar") => {
+                if let Some(fr) = stack.last_mut() {
+                    let atoms = expand(&rec[2..], &fr.args);
+                    let mut errs = vec![];
+                    e.w.ds.read_scalar(fr.canvas, &atoms, &mut 0, &mut errs);
+                    for m in errs {
+                        e.w.error(&m);
+                    }
                     fr.entries.push(Entry::Nothing);
                 }
             }
@@ -180,7 +203,13 @@ fn load(e: &mut Engine, canvas: CanvasId, text: &str, args: Vec<Atom>, inherited
             ("#A", "saved") | ("#A", "set") => {
                 let fr = stack.last_mut().ok_or("no canvas")?;
                 let args = literal(&rec[2..]);
-                if let Some(Entry::Box { insts, phase, .. }) = fr.entries.last_mut() {
+                if let (Some(Entry::Obj(id)), "set") = (fr.entries.last(), &**kind) {
+                    // the newest [text define] / [scalar define] restores its saved contents
+                    let id = *id;
+                    if matches!(e.name(id), "text" | "scalar") {
+                        e.deliver(id, 0, Msg::new(sym("set"), args));
+                    }
+                } else if let Some(Entry::Box { insts, phase, .. }) = fr.entries.last_mut() {
                     if &**kind == "set" {
                         *phase = args.first().map(|a| a.getf()).unwrap_or(0.0) as usize;
                     } else if let Some(&c) = insts.get(*phase) {

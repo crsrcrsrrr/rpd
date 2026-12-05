@@ -37,6 +37,7 @@ pub fn fudi(m: &Msg) -> String {
         parts.push(match a {
             Atom::F(f) => fmt_g(*f),
             Atom::S(s) => escape(s),
+            Atom::P(_) => "(pointer)".to_string(),
         });
     }
     format!("{};\n", parts.join(" "))
@@ -65,6 +66,7 @@ fn wire(args: &[Atom], bin: bool) -> Vec<u8> {
         let parts: Vec<String> = args.iter().map(|a| match a {
             Atom::F(f) => fmt_g(*f),
             Atom::S(s) => escape(s),
+            Atom::P(_) => "(pointer)".to_string(),
         }).collect();
         format!("{};\n", parts.join(" ")).into_bytes()
     }
@@ -469,7 +471,7 @@ impl Obj for NetReceive {
                                     }
                                     match atoms.remove(0) {
                                         Atom::S(name) => cx.send(name, Msg::from_atoms(atoms)),
-                                        Atom::F(_) => {}
+                                        _ => {}
                                     }
                                 }
                             },

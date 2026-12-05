@@ -1,6 +1,7 @@
 //! rpd — a Pure Data engine in Rust.
 
 mod atom;
+mod ds;
 mod engine;
 mod gem;
 mod gui;

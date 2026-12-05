@@ -334,6 +334,7 @@ impl Obj for OscFormat {
                         data.push(Atom::F(match &args[j + 1 + k] {
                             Atom::F(f) => *f,
                             Atom::S(s) => s.bytes().next().unwrap_or(0) as f32,
+                            Atom::P(_) => 0.0,
                         }));
                     }
                     while data.len() % 4 != 0 {

@@ -238,6 +238,8 @@ fn c_atoms(args: &[Atom]) -> (Vec<RAtom>, Vec<CString>) {
         .iter()
         .map(|a| match a {
             Atom::F(f) => RAtom { kind: 0, f: *f, s: std::ptr::null() },
+            // pieces don't see data-structure pointers (no ABI for them): they get 0
+            Atom::P(_) => RAtom { kind: 0, f: 0.0, s: std::ptr::null() },
             Atom::S(_) => RAtom { kind: 1, f: 0.0, s: k.next().unwrap().as_ptr() },
         })
         .collect();

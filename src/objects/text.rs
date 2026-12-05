@@ -62,7 +62,7 @@ fn lines(t: &[Atom]) -> Vec<(usize, usize)> {
     v
 }
 
-fn resolve(dir: &Path, f: &str) -> PathBuf {
+pub fn resolve(dir: &Path, f: &str) -> PathBuf {
     let p = PathBuf::from(f);
     if p.is_absolute() {
         p
@@ -115,13 +115,13 @@ fn to_atoms(v: Vec<TAtom>) -> Vec<Atom> {
         .collect()
 }
 
-fn read_file(path: &Path, cr: bool) -> Result<Vec<Atom>, String> {
+pub fn read_file(path: &Path, cr: bool) -> Result<Vec<Atom>, String> {
     let s = std::fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
     let s = if cr { s.lines().map(|l| format!("{};", l)).collect::<Vec<_>>().join("\n") } else { s };
     Ok(to_atoms(parse_text(&s)))
 }
 
-fn write_file(path: &Path, t: &[Atom], cr: bool) -> Result<(), String> {
+pub fn write_file(path: &Path, t: &[Atom], cr: bool) -> Result<(), String> {
     let mut out = String::new();
     let mut first = true;
     for a in t {
@@ -665,7 +665,10 @@ fn text_sort(t: &Text, args: &[Atom], cx: &mut Cx) {
                     Less => return ford(-fwd),
                     Greater => return ford(fwd),
                 },
-                (Atom::S(_), _) => return ford(fwd),
+                (Atom::S(_), Atom::F(_)) => return ford(fwd),
+                (Atom::S(_), Atom::P(_)) => return ford(-fwd),
+                (Atom::P(_), Atom::P(_)) => {}
+                (Atom::P(_), _) => return ford(fwd),
             }
             j += 1;
         }
@@ -726,6 +729,7 @@ impl TextSearch {
                         }
                     });
                 }
+                Atom::P(_) => {}
             }
         }
         if keys.is_empty() {
@@ -928,6 +932,7 @@ impl TextSeq {
                             s.waitsym = None;
                             s.waitargc = n.max(0.0) as usize;
                         }
+                        Atom::P(_) => {}
                     }
                     a = &a[1..];
                 }
@@ -994,6 +999,7 @@ impl TextSeq {
         let lead_wait = match &vec[onset] {
             Atom::F(_) => self.waitargc > 0 && !self.eaten,
             Atom::S(s) => !is_delim(&vec[onset]) && Some(s) == self.waitsym.as_ref(),
+            Atom::P(_) => false,
         };
         if self.lastto.is_none() && lead_wait {
             if matches!(vec[onset], Atom::F(_)) {

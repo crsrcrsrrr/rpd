@@ -1130,6 +1130,7 @@ impl Expr {
                 }
             }
             Atom::S(s) => self.syms[i] = Some(s.clone()),
+            Atom::P(_) => {}
         }
     }
     fn ev<'a>(&'a self, w: &'a World, sig: &'a [f32], n: usize, i: usize, ycur: &'a [f32]) -> Ev<'a> {

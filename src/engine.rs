@@ -85,6 +85,11 @@ pub trait Obj {
     fn wants_dsp(&self) -> bool {
         false
     }
+    /// true: takes "pointer" messages itself; otherwise a pointer arrives as a one-atom list
+    /// (Pd's pd_defaultpointer).
+    fn pointer_method(&self) -> bool {
+        false
+    }
     /// false: lists are spread over the inlets by the engine (Pd's default obj_list).
     fn list_method(&self) -> bool {
         true
@@ -170,6 +175,8 @@ pub struct World {
     pub catches: HashMap<Sym, Array>,
     pub dellines: HashMap<Sym, Rc<RefCell<DelLine>>>,
     pub texts: HashMap<Sym, crate::objects::text::Text>,
+    /// data structures: templates, scalars per canvas, canvas bind names
+    pub ds: crate::ds::Ds,
     /// MIDI messages that arrived for this tick, and bytes to send
     pub midi_in: Vec<Vec<u8>>,
     pub midi_out: Vec<Vec<u8>>,
@@ -270,6 +277,7 @@ impl World {
             catches: HashMap::new(),
             dellines: HashMap::new(),
             texts: HashMap::new(),
+            ds: Default::default(),
             midi_in: vec![],
             midi_out: vec![],
             dsp_on: false,
@@ -761,7 +769,15 @@ impl Engine {
             self.canvases[p].children.push(id);
             self.canvases[p].items.push(Item::Canvas(id));
         }
+        self.w.ds.name_canvas(id, None, name);
         id
+    }
+
+    /// Rename a canvas (it is bound as "pd-<name>", like Pd's canvas_rename).
+    pub fn rename_canvas(&mut self, c: CanvasId, name: String) {
+        let old = std::mem::replace(&mut self.canvases[c].name, name);
+        let new = self.canvases[c].name.clone();
+        self.w.ds.name_canvas(c, Some(&old), &new);
     }
 
     pub fn next_id(&self) -> ObjId {
@@ -773,7 +789,7 @@ impl Engine {
         let name: Sym = match atoms.first() {
             Some(Atom::S(s)) => s.clone(),
             Some(Atom::F(_)) => sym("float"),
-            None => return Err("empty object".into()),
+            Some(Atom::P(_)) | None => return Err("empty object".into()),
         };
         let args: &[Atom] = if matches!(atoms.first(), Some(Atom::F(_))) { atoms } else { &atoms[1..] };
         let ctor = self.registry.get(&*name).copied();
@@ -942,6 +958,11 @@ impl Engine {
     /// Deliver a message to an inlet, then dispatch whatever it outputs (depth first).
     pub fn deliver(&mut self, id: ObjId, inlet: usize, m: Msg) {
         let m = m.normalize();
+        if m.is("pointer") && !self.objs[id].as_ref().is_some_and(|o| o.pointer_method()) {
+            let m = Msg::list(m.args);
+            self.call(id, |o, cx| o.msg(inlet, &m, cx));
+            return;
+        }
         if inlet < self.info[id].sig_in {
             if let Some(f) = m.as_float() {
                 self.info[id].scalars[inlet] = f;
@@ -981,6 +1002,9 @@ impl Engine {
         }
         self.w.err_src = prev;
         self.objs[id] = Some(obj);
+        if !self.w.ds.notes.is_empty() {
+            self.ds_notes();
+        }
         if !self.w.pending.is_empty() {
             self.process_pending();
         }
@@ -1088,10 +1112,15 @@ impl Engine {
                 self.w.error(&format!("value: no method for '{}'", m.sel));
             }
         }
+        // a canvas, bound as "pd-<name>"
+        let canvas = if name.starts_with("pd-") { self.w.ds.find_canvas(name) } else { None };
+        if let Some(c) = canvas {
+            self.canvas_message(c, &m);
+        }
         let ids = match self.w.receivers.get(name) {
             Some(v) => v.clone(),
             None => {
-                if val.is_none() {
+                if val.is_none() && canvas.is_none() {
                     self.w.error(&format!("{}: no such object ", name));
                 }
                 return;
@@ -1099,6 +1128,38 @@ impl Engine {
         };
         for id in ids {
             self.call(id, |o, cx| o.receive(&m, cx));
+        }
+    }
+
+    /// A message to a canvas (`; pd-foo clear`): the data-structure methods of Pd's canvas.
+    fn canvas_message(&mut self, c: CanvasId, m: &Msg) {
+        self.canvas_method(c, m);
+        self.ds_notes();
+    }
+
+    fn canvas_method(&mut self, c: CanvasId, m: &Msg) {
+        match &*m.sel {
+            "clear" => self.w.ds.clear(c),
+            "scalar" => {
+                let mut errs = vec![];
+                self.w.ds.read_scalar(c, &m.args, &mut 0, &mut errs);
+                for e in errs {
+                    self.w.error(&e);
+                }
+            }
+            "read" | "write" | "mergefile" => {
+                let dir = self.canvases[c].dir.clone();
+                crate::ds::canvas_file(&mut self.w, &dir, c, m)
+            }
+            "obj" | "msg" | "floatatom" | "symbolatom" | "text" | "connect" | "disconnect" | "array" | "graph" | "bng" | "toggle" | "tgl" | "hsl"
+            | "vsl" | "nbx" | "hradio" | "vradio" | "cnv" | "vu" => {
+                self.w.error(&format!("canvas {}: dynamic patching isn't supported by rpd yet", m.sel))
+            }
+            "dsp" | "vis" | "menu-open" | "editmode" | "dirty" | "loadbang" | "coords" | "donecanvasdialog" | "map" | "pop" | "restore" | "editing" | "mouse" | "mouseup" | "key" | "motion" | "find" | "findagain"
+            | "selectall" | "copy" | "paste" | "cut" | "duplicate" | "undo" | "redo" | "tidy" | "goprect" | "setbounds" | "rename" | "declare"
+            | "menuarray" | "saveto"
+            | "savetofile" | "menusave" | "menusaveas" | "menuclose" | "close" | "width" | "font" | "zoom" => {}
+            _ => self.w.error(&format!("canvas: no method for '{}'", m.sel)),
         }
     }
 
@@ -1208,6 +1269,7 @@ impl Engine {
                 (k, name)
             }
             Atom::S(s) => (0, s.to_string()),
+            Atom::P(_) => (0, String::new()),
         };
         if keynum == '\r' as i64 || name == "Return" {
             keynum = '\n' as i64;
@@ -1263,6 +1325,25 @@ impl Engine {
         for id in objs {
             self.call(id, |o, cx| o.loadbang(cx));
         }
+        // Pd 0.57: each scalar tells its [struct] "new <pointer> 1" at loadbang
+        if let Some(gl) = self.w.ds.glists.get(&canvas).cloned() {
+            let items = gl.borrow().items.clone();
+            for sc in items {
+                let t = sc.borrow().tmpl.clone();
+                self.w.ds.notify(&t, Msg::new(sym("new"), vec![Atom::P(crate::ds::Gptr::to(&gl, &sc)), Atom::F(1.0)]));
+                self.ds_notes();
+            }
+        }
+    }
+
+    /// Send queued data-structure notifications out of their [struct] objects.
+    fn ds_notes(&mut self) {
+        for (t, m) in std::mem::take(&mut self.w.ds.notes) {
+            let Some(&(sid, _)) = self.w.ds.templates.get(&t).and_then(|t| t.structs.first()) else { continue };
+            self.depth += 1;
+            self.flush(sid, vec![Out::Outlet(0, m)]);
+            self.depth -= 1;
+        }
     }
 
     /// Delete every object in a canvas tree.
@@ -1290,6 +1371,7 @@ impl Engine {
         self.tickers.retain(|t| !objs.contains(t));
         self.w.cord_last.retain(|(id, _), _| !objs.contains(id));
         self.canvases[canvas].alive = false;
+        self.w.ds.canvas_gone(canvas);
         self.w.dsp_dirty = true;
     }
 

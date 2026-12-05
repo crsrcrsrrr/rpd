@@ -7,6 +7,7 @@ pub mod term;
 pub mod clone;
 pub mod control;
 pub mod delay;
+pub mod ds;
 pub mod expr;
 pub mod extra;
 pub mod file;
@@ -43,6 +44,7 @@ pub fn register_all(r: &mut HashMap<&'static str, Ctor>) {
     extra::register(r);
     file::register(r);
     text::register(r);
+    ds::register(r);
     afile::register(r);
     term::register(r);
     crate::gem::objs::register(r);

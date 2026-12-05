@@ -14,6 +14,8 @@ pub fn sym(s: &str) -> Sym {
 pub enum Atom {
     F(f32),
     S(Sym),
+    /// a pointer to data-structure data (Pd's A_POINTER)
+    P(crate::ds::Gptr),
 }
 
 impl Atom {
@@ -40,6 +42,7 @@ impl fmt::Display for Atom {
         match self {
             Atom::F(x) => write!(f, "{}", fmt_g(*x)),
             Atom::S(s) => write!(f, "{}", s),
+            Atom::P(_) => write!(f, "(pointer)"),
         }
     }
 }
@@ -101,6 +104,9 @@ impl Msg {
     pub fn float(f: f32) -> Msg {
         Msg { sel: s_float(), args: vec![Atom::F(f)] }
     }
+    pub fn pointer(p: crate::ds::Gptr) -> Msg {
+        Msg { sel: sym("pointer"), args: vec![Atom::P(p)] }
+    }
     pub fn symbol(s: Sym) -> Msg {
         Msg { sel: s_symbol(), args: vec![Atom::S(s)] }
     }
@@ -120,6 +126,13 @@ impl Msg {
             Atom::F(f) => {
                 if atoms.len() == 1 {
                     Msg::float(*f)
+                } else {
+                    Msg::list(atoms)
+                }
+            }
+            Atom::P(_) => {
+                if atoms.len() == 1 {
+                    Msg::new(sym("pointer"), atoms)
                 } else {
                     Msg::list(atoms)
                 }
@@ -166,6 +179,7 @@ impl Msg {
                     return match &self.args[0] {
                         Atom::F(f) => Msg::float(*f),
                         Atom::S(s) => Msg::symbol(s.clone()),
+                        Atom::P(_) => Msg::new(sym("pointer"), self.args),
                     }
                 }
                 _ => {}
@@ -514,6 +528,7 @@ pub fn to_template(a: &[Atom]) -> Vec<TAtom> {
                 "," => TAtom::Comma,
                 _ => classify_token(s.to_string(), true, false),
             },
+            Atom::P(_) => TAtom::S(sym("(pointer)")),
         })
         .collect()
 }

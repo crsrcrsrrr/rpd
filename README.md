@@ -45,9 +45,9 @@ and Pillow).
 
 | | count |
 |---|---|
-| Object names registered | **361**, including aliases |
+| Object names registered | **381**, including aliases |
 | rpd's own objects | `afile~` (sound file player drawn as a waveform), `term` (a terminal in the patch) |
-| Pd vanilla names | 229 (92 of them signal `~` objects) |
+| Pd vanilla names | 249 (92 of them signal `~` objects) |
 | Gem names | 131 (39 Gem objects plus 92 `GEMgl*` OpenGL wrappers) |
 | Built into the loader | `pd` subpatches, `clone`, abstractions; the `list`, `text`, `array` and `file` families are chosen by their first word |
 
@@ -58,6 +58,7 @@ Covered families:
 - **Signal:** oscillators, `line~`/`vline~`, filters (`lop~`, `hip~`, `bp~`, `vcf~`, `biquad~`, `slop~`, raw poles and zeros), `bob~`, delays (`delwrite~`, `delread~`, `delread4~`/`vd~`), tables (`tabread4~`, `tabosc4~`, `tabplay~`, `tabwrite~`, `tabsend~`/`tabreceive~`), `fft~`/`ifft~`/`rfft~`/`rifft~`, `env~`, `threshold~`, `samphold~`, `noise~`, `lrshift~`
 - **Files and system:** `soundfiler`, `readsf~`/`writesf~`, `file` (which, glob, mkdir, delete, copy, move, split, join, splitext, splitname, isfile, isdirectory, stat, normalize, isabsolute, handle...), `openpanel`/`savepanel`, `netsend`/`netreceive`
 - **MIDI:** `notein`/`noteout`, `ctlin`/`ctlout`, `pgmin`/`pgmout`, `bendin`/`bendout`, `touchin`/`touchout`, `polytouchin`/`polytouchout`, `midiin`/`midiout`, `sysexin`, `midirealtimein`
+- **Data structures:** `struct`, `pointer`/`vpointer`, `get`, `set`, `element`, `getsize`, `setsize`, `append`, `scalar define`, scalars saved in patches and data files (`read`/`write` to a canvas), drawn in the editor by `plot`, `drawpolygon`, `filledpolygon`, `drawcurve`, `filledcurve`, `drawnumber`, `drawsymbol`, `drawtext`
 - **GUI objects:** `bng`, `tgl`, `nbx`, `hsl`/`vsl`, `hradio`/`vradio`, `vu`, `cnv`, `knob`, number and symbol boxes, comments, arrays drawn in the patch
 
 ### Gem (OpenGL)
@@ -111,7 +112,7 @@ Covered families:
 | | |
 |---|---|
 | Method | each test patch runs in real Pd 0.57 and in rpd; the printed output and the rendered audio are compared |
-| Test patches | 24: `c_*` control (arrays, expr, gui, math, pack/unpack, route/select, savestate, subpatches and abstractions, text sequence, time, trigger, misc) and `d_*` DSP (bob~, clone, delay, expr~, filters, lines, multichannel, oscillators, tables, misc) |
+| Test patches | 27: `c_*` control (arrays, data structures, expr, gui, math, pack/unpack, `; pd` messages, route/select, savestate, subpatches and abstractions, text sequence, time, trigger, misc) and `d_*` DSP (block~/switch~, bob~, clone, delay, expr~, filters, lines, multichannel, oscillators, tables, misc) |
 | Result | all 24 pass; the audio is bit-exact or within 1e-7 |
 | Unit tests | `cargo test` |
 

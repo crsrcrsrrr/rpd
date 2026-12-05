@@ -92,7 +92,7 @@ impl Obj for ListTrim {
         let l = m.to_list();
         match l.first() {
             Some(Atom::S(s)) => cx.out(0, Msg::new(s.clone(), l[1..].to_vec())),
-            Some(Atom::F(_)) => cx.outlist(0, l),
+            Some(Atom::F(_)) | Some(Atom::P(_)) => cx.outlist(0, l),
             None => cx.outb(0),
         }
     }

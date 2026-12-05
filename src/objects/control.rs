@@ -186,6 +186,7 @@ impl Trigger {
                     "p" | "pointer" => TrigKind::P,
                     _ => TrigKind::ConstS(s.clone()),
                 },
+                Atom::P(_) => TrigKind::A,
             })
             .collect();
         ok(Trigger { kinds })
@@ -217,6 +218,7 @@ impl Obj for Trigger {
                 TrigKind::S => Msg::symbol(match argv.first() {
                     Some(Atom::S(s)) => s.clone(),
                     Some(Atom::F(_)) => sym("float"),
+                    Some(Atom::P(_)) => sym(""),
                     None => sym("symbol"),
                 }),
                 TrigKind::L => Msg::list(argv.to_vec()),
@@ -315,7 +317,7 @@ impl Select {
         // all keys take the type of the first one
         let keys = match keys[0] {
             Atom::F(_) => keys.iter().map(|k| Atom::F(k.getf())).collect(),
-            Atom::S(_) => keys.iter().map(|k| match k { Atom::S(s) => Atom::S(s.clone()), Atom::F(_) => Atom::S(sym("")) }).collect(),
+            _ => keys.iter().map(|k| match k { Atom::S(s) => Atom::S(s.clone()), _ => Atom::S(sym("")) }).collect(),
         };
         ok(Select { keys })
     }
@@ -434,6 +436,7 @@ impl Obj for Unpack {
             match &l[i] {
                 Atom::F(f) => cx.outf(i, *f),
                 Atom::S(s) => cx.outsym(i, s.clone()),
+                Atom::P(p) => cx.out(i, Msg::pointer(p.clone())),
             }
         }
     }
@@ -559,6 +562,9 @@ impl Print {
     }
 }
 impl Obj for Print {
+    fn pointer_method(&self) -> bool {
+        true
+    }
     fn ninlets(&self) -> usize {
         1
     }
@@ -576,6 +582,7 @@ impl Obj for Print {
                 }
             }
             "symbol" => format!("symbol {}", print_sym(&m.arg_s(0).unwrap_or_else(|| sym("")))),
+            "pointer" if matches!(m.args.as_slice(), [Atom::P(_)]) => "(pointer)".to_string(),
             _ => m.to_string(),
         };
         if self.prefix.is_empty() {

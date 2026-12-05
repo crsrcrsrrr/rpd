@@ -27,6 +27,7 @@ fn glnum(a: &Atom) -> f64 {
     match a {
         Atom::F(x) => *x as f64,
         Atom::S(s) => gl_const(s).map(|v| v as f64).unwrap_or(0.0),
+        Atom::P(_) => 0.0,
     }
 }
 

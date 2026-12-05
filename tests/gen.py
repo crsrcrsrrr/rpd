@@ -775,6 +775,119 @@ def c_pdmsg():
     return p
 
 
+@test
+def c_ds():
+    # data structures: [struct], scalars in a file, [pointer] traversal and its methods,
+    # [get] [set] [element] [getsize] [setsize] [append], [scalar define], data files
+    p = P()
+    tpl = P()
+    tst = tpl.obj("struct dt float x float y symbol name array arr el text txt")
+    tpl.obj("drawnumber x 0 0 0")
+    tpl.c(tst, 0, tpl.obj("print note"))
+    p.subpatch("tpl", tpl)
+    tel = P()
+    tel.obj("struct el float y float w")
+    tel.obj("plot arr 0 1 0 0 10")
+    p.subpatch("tel", tel)
+    data = P()
+    data._add(r"#X scalar dt 10 20 foo \; 1 2 \; 3 4 \; 5 6 \; \; a b c \;;")
+    data._add(r"#X scalar dt 30 40 bar \; 7 8 \; \; hello \;;")
+    data._add(r"#X scalar el 99 98 \;;")
+    data._add(r"#X scalar dt 50 60 baz \; \; \;;")
+    p.subpatch("data", data)
+    # main pointer: outlets dt, el, other, bang
+    ptr = p.obj("pointer dt el")
+    p.c(p.obj("r ptr"), 0, ptr)
+    g = p.obj("get dt x y name")
+    p.c(ptr, 0, g)
+    for o in range(3):
+        p.c(g, o, p.obj(f"print get{o}"))
+    ge = p.obj("get el y")
+    p.c(ptr, 1, ge)
+    p.c(ge, 0, p.obj("print el_y"))
+    p.c(ptr, 2, p.obj("print other"))
+    p.c(ptr, 3, p.obj("print ptr_end"))
+    # anything out of the bang outlet (pointer get lists) also prints there
+    # set
+    st = p.obj("set dt x y")
+    p.c(p.obj("r setx"), 0, st)
+    p.c(p.obj("r sety"), 0, st, 1)
+    p.c(ptr, 0, st, 2)
+    ss = p.obj("set -symbol dt name")
+    p.c(p.obj("r setname"), 0, ss)
+    p.c(ptr, 0, ss, 1)
+    # element / getsize / setsize
+    el = p.obj("element dt arr")
+    p.c(p.obj("r elem"), 0, el)
+    p.c(ptr, 0, el, 1)
+    p.c(el, 0, p.obj("get el y w"))
+    gew = p.n - 1
+    p.c(gew, 0, p.obj("print elem_y"))
+    p.c(gew, 1, p.obj("print elem_w"))
+    gs = p.obj("getsize dt arr")
+    p.c(p.obj("r getsize"), 0, p.obj("t b"))
+    tb = p.n - 1
+    p.c(tb, 0, ptr)
+    p.c(ptr, 0, gs)
+    p.c(gs, 0, p.obj("print size"))
+    sz = p.obj("setsize dt arr")
+    p.c(p.obj("r setsize"), 0, sz)
+    p.c(ptr, 0, sz, 1)
+    # append
+    ap = p.obj("append dt x y")
+    p.c(p.obj("r apx"), 0, ap)
+    p.c(p.obj("r apy"), 0, ap, 1)
+    p.c(p.obj("r apptr"), 0, ap, 2)
+    p.c(ap, 0, p.obj("print appended"))
+    # a second pointer for equal / send
+    p2 = p.obj("pointer")
+    p.c(p.obj("r p2"), 0, p2)
+    p.c(p2, 0, p.obj("s apptr"))
+    p.c(p2, 1, p.obj("print p2_end"))
+    # [print] of pointers and lists with pointers
+    p.c(ptr, 0, p.obj("print P"))
+    # scalar define
+    sd = p.obj("scalar define dt")
+    p.c(p.obj("r sd"), 0, sd)
+    p.c(sd, 0, p.obj("get dt x y name"))
+    sg = p.n - 1
+    for o in range(3):
+        p.c(sg, o, p.obj(f"print sd{o}"))
+    # vpointer: shared, bangs when empty
+    vp = p.obj("vpointer vv")
+    p.c(p.obj("r vp"), 0, vp)
+    p.c(vp, 0, p.obj("print vp_out"))
+    p.c(vp, 1, p.obj("print vp_end"))
+    vq = p.obj("vpointer vv")
+    p.c(p.obj("r vq"), 0, vq)
+    p.c(vq, 1, p.obj("print vq_end"))
+    st2 = p.obj("struct dt float x float y symbol name array arr el text txt")
+    p.c(p.obj("r st"), 0, st2)
+    lb = p.obj("loadbang")
+    m = p.msg(r"\; ptr traverse pd-data \; ptr next \; ptr next \; ptr next \; ptr next \; ptr next "
+              r"\; ptr traverse pd-data \; ptr next 2 \; ptr next 1 dt \; ptr bang \; ptr rewind "
+              r"\; ptr next \; ptr get x y name \; ptr get arr 1 y \; ptr get arr 9 w \; ptr get txt "
+              r"\; ptr get bogus \; ptr get arr 1 "
+              r"\; sety 77 \; setx 66 \; ptr bang \; setname symbol zap \; ptr bang "
+              r"\; ptr set x 1 y 2 \; ptr set name qq \; ptr set txt one two \; ptr get x y name txt "
+              r"\; ptr set arr 0 y 55 \; elem 0 \; elem 1 \; elem 2 \; elem 9 \; elem -3 "
+              r"\; getsize bang \; setsize 5 \; getsize bang \; elem 4 \; setsize 0 \; getsize bang \; setsize 2 "
+              r"\; p2 traverse pd-data \; p2 bang \; apx 3 \; apy 4 \; apx 5 \; p2 next \; apx 8 "
+              r"\; ptr traverse pd-data \; ptr next \; ptr next \; ptr next \; ptr next \; ptr next \; ptr next \; ptr next "
+              r"\; ptr traverse pd-data \; ptr next \; ptr delete \; ptr traverse pd-data \; ptr next \; ptr delete \; ptr traverse pd-data \; ptr next "
+              r"\; ptr traverse pd-data \; ptr next \; p2 traverse pd-data \; p2 next \; ptr equal \; p2 next \; ptr nearest 30 40 "
+              r"\; pd-data write t_ds.txt \; pd-data clear \; ptr next \; ptr traverse pd-data \; ptr next "
+              r"\; pd-data read t_ds.txt \; ptr traverse pd-data \; ptr next \; ptr next \; ptr next \; ptr next \; ptr get arr 0 y txt "
+              r"\; pd-data scalar dt 1 2 hi \; ptr traverse pd-data \; ptr next 9 "
+              r"\; sd bang \; sd set dt 4 5 six \; sd bang "
+              r"\; vp bang \; vq bang \; vp traverse pd-data \; vp next \; vq bang \; vq get x "
+              r"\; st add pd-data x 11 name eleven bogus 1 \; ptr traverse pd-data \; ptr next 99 "
+              r"\; ptr traverse pd-nowhere \; ptr bogus \; pd-data bogus")
+    p.c(lb, 0, m)
+    p.finish(100)
+    return p
+
+
 # ---------------------------------------------------------------- DSP
 
 

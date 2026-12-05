@@ -225,6 +225,7 @@ fn out_all(v: &[Atom], cx: &mut Cx) {
         match &v[i] {
             Atom::F(f) => cx.outf(i, *f),
             Atom::S(s) => cx.outsym(i, s.clone()),
+            Atom::P(p) => cx.out(i, Msg::pointer(p.clone())),
         }
     }
 }
