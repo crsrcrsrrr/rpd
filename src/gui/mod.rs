@@ -16,6 +16,7 @@ pub mod scope;
 mod ctlmon;
 mod afile;
 mod popup;
+mod patching;
 mod helpview;
 
 use crate::atom::*;
@@ -314,6 +315,10 @@ pub struct Gui {
     msg_flash: HashMap<ObjId, Instant>,
     atom_type: Option<(usize, String)>,
     autopatch: Option<usize>,
+    /// a box typed from a cord's Insert object: wired into this cord once typed
+    insert_into: Option<Conn>,
+    /// while a lone box is dragged across a cord it can go into: that cord
+    insert_hover: Option<usize>,
     clipboard: String,
     /// text copied from inside a box being edited
     text_clip: String,
@@ -636,6 +641,8 @@ impl Gui {
             msg_flash: HashMap::new(),
             atom_type: None,
             autopatch: None,
+            insert_into: None,
+            insert_hover: None,
             clipboard: String::new(),
             text_clip: String::new(),
             t0: Instant::now(),
@@ -1706,6 +1713,7 @@ impl Gui {
                 let _ = self.canvas.window_mut().set_size(at(0).max(100) as u32, at(1).max(100) as u32);
             }
             "rclick" => self.right_click(e, (at(0), at(1))),
+            "shift" => self.shift = rest.trim() == "on",
             "wait" => {
                 if let Some(sc) = &mut self.script {
                     sc.wait = at(0).max(0) as u32;
@@ -1846,6 +1854,7 @@ impl Gui {
                 let (dx, dy) = (p.0 - last.0, p.1 - last.1);
                 if dx != 0 || dy != 0 {
                     self.move_sel(dx, dy);
+                    self.insert_hover = if self.edit && self.sel.len() == 1 { self.insert_target(e, self.sel[0]) } else { None };
                     self.drag = Drag::Move { last: p };
                 } else {
                     self.drag = Drag::Move { last };
@@ -1922,6 +1931,15 @@ impl Gui {
         self.finish_edit(e);
         let p = self.to_patch(m);
         self.sel_conn = None;
+        if self.edit && self.hit_box(self.cv(), p, e).is_none() {
+            if let Some(k) = self.hit_conn(self.cv(), p, e) {
+                // a cord: Insert object / Delete
+                self.sel.clear();
+                self.sel_conn = Some(k);
+                self.popup_cord(k, m);
+                return;
+            }
+        }
         match self.hit_box(self.cv(), p, e) {
             // a box: Properties / Open / Help, as in Pd
             Some(i) => {
@@ -1942,6 +1960,11 @@ impl Gui {
             return;
         }
         self.clicks = clicks;
+        // a cord kept on the pointer (Shift): this click lets it go here
+        if matches!(self.drag, Drag::Connect { .. }) {
+            self.up(e, m);
+            return;
+        }
         if self.in_other_pane(m) && self.popup.is_none() && !(self.split_right == false && self.other_view.is_empty()) {
             self.swap_pane(e);
         }
@@ -2253,9 +2276,17 @@ impl Gui {
                     (g.nin > 0 && dst != src).then(|| (dst, (0..g.nin).min_by_key(|&k| (g.io_x(k, g.nin) + IOW / 2 - p.0).abs()).unwrap()))
                 });
                 if let Some((dst, k)) = target {
-                    let c = cvm(&mut self.docs, self.cur);
-                    if c.connect(e, (src, outlet, dst, k)) {
-                        self.docs[self.cur].dirty = true;
+                    if self.connect_many(e, src, outlet, dst, k) {
+                        // Shift: the cord stays on the pointer; the next click lets it go
+                        self.drag = Drag::Connect { src, outlet, to: p };
+                    }
+                }
+            }
+            Drag::Move { .. } => {
+                if let Some(k) = self.insert_hover.take() {
+                    let cn = self.cv().conns.get(k).copied();
+                    if let (Some(cn), &[b]) = (cn, self.sel.as_slice()) {
+                        self.insert_on_cord(e, b, cn);
                     }
                 }
             }
@@ -2493,12 +2524,17 @@ impl Gui {
             c.delete(e, &[i]);
             self.sel.clear();
             self.autopatch = None;
+            self.insert_into = None;
             self.touched(e);
             return;
         }
         let was_sub = kind == Kind::Sub;
         if c.boxes[i].text != text || !c.boxes[i].inst.ok {
             c.retext(e, i, &text);
+            if let Some(cn) = self.insert_into.take() {
+                self.insert_on_cord(e, i, cn);
+            }
+            let c = cvm(&mut self.docs, self.cur);
             if let Some(src) = self.autopatch.take() {
                 let c = cvm(&mut self.docs, self.cur);
                 if src < c.boxes.len() && !c.boxes[src].inst.outs.is_empty() && !c.boxes[i].inst.ins.is_empty() {
@@ -2514,6 +2550,7 @@ impl Gui {
             }
         }
         self.autopatch = None;
+        self.insert_into = None;
     }
 
     fn text_input(&mut self, _e: &mut Engine, s: &str) {
@@ -3352,7 +3389,7 @@ impl Gui {
             for (k, &cn) in c.conns.iter().enumerate() {
                 let Some(path) = paths.get(k) else { continue };
                 let sig = Self::is_sig_conn(c, cn, e);
-                let col = if self.sel_conn == Some(k) { SEL } else { FG };
+                let col = if self.sel_conn == Some(k) || self.insert_hover == Some(k) { SEL } else { FG };
                 let w = if sig { 2.0 } else { 1.0 } * z as f32;
                 // a control cord that just carried a message glows, fading out
                 if !sig {

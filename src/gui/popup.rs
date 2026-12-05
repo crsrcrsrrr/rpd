@@ -12,13 +12,17 @@ pub(super) enum Act {
     Props,
     Open,
     Help,
+    /// on a cord
+    Insert,
+    DeleteCord,
 }
 
 pub(super) struct Popup {
     x: i32,
     y: i32,
-    /// the box it's for
+    /// the box it's for (or the cord, when `cord`)
     idx: usize,
+    cord: bool,
     items: Vec<(&'static str, Act)>,
 }
 
@@ -38,7 +42,16 @@ impl Gui {
         let h = items.len() as i32 * ROW + 4;
         let x = m.0.min(self.fb.w - W - 2);
         let y = m.1.min(self.fb.h - h - 2);
-        self.popup = Some(Popup { x, y, idx: i, items });
+        self.popup = Some(Popup { x, y, idx: i, cord: false, items });
+    }
+
+    /// The menu for cord `k`: Insert object, Delete.
+    pub(super) fn popup_cord(&mut self, k: usize, m: (i32, i32)) {
+        let items = vec![("Insert object", Act::Insert), ("Delete", Act::DeleteCord)];
+        let h = items.len() as i32 * ROW + 4;
+        let x = m.0.min(self.fb.w - W - 2);
+        let y = m.1.min(self.fb.h - h - 2);
+        self.popup = Some(Popup { x, y, idx: k, cord: true, items });
     }
 
     fn popup_hit(&self, m: (i32, i32)) -> Option<Act> {
@@ -55,6 +68,20 @@ impl Gui {
         let Some(p) = self.popup.take() else { return };
         let Some(act) = act else { return };
         let i = p.idx;
+        if p.cord {
+            match act {
+                Act::Insert => self.insert_new_on_cord(e, i),
+                Act::DeleteCord => {
+                    if i < self.cv().conns.len() {
+                        cvm(&mut self.docs, self.cur).disconnect(e, i);
+                        self.docs[self.cur].dirty = true;
+                    }
+                    self.sel_conn = None;
+                }
+                _ => {}
+            }
+            return;
+        }
         let Some(b) = self.cv().boxes.get(i) else { return };
         match act {
             Act::Props => {
@@ -86,6 +113,7 @@ impl Gui {
                 };
                 self.open_help(e, &name);
             }
+            Act::Insert | Act::DeleteCord => {}
         }
     }
 
