@@ -22,7 +22,7 @@ and Pillow).
 | | |
 |---|---|
 | Version | 0.1.0-beta.1 |
-| Language | Rust, about 36,000 lines, no C code of its own |
+| Language | Rust, about 37,000 lines, no C code of its own |
 | Patch format | Pure Data `.pd` (Pd 0.57), read and written |
 | Platforms | Linux x86_64, Windows 10/11 x64, macOS 11+ (Apple Silicon and Intel) |
 | License | GPL-3.0 |
@@ -45,7 +45,8 @@ and Pillow).
 
 | | count |
 |---|---|
-| Object names registered | **360**, including aliases |
+| Object names registered | **361**, including aliases |
+| rpd's own objects | `afile~` (sound file player drawn as a waveform), `term` (a terminal in the patch) |
 | Pd vanilla names | 229 (92 of them signal `~` objects) |
 | Gem names | 131 (39 Gem objects plus 92 `GEMgl*` OpenGL wrappers) |
 | Built into the loader | `pd` subpatches, `clone`, abstractions; the `list`, `text`, `array` and `file` families are chosen by their first word |
@@ -97,8 +98,10 @@ Covered families:
 |---|---|
 | Rendering | SDL2, drawn in software, with a HiDPI option |
 | Editing | place, connect, move, copy, paste and duplicate; grid snap; routed and 45° cords; zoom; drop a `.pd` file on the window to open it |
+| Patching | ghost snap to inlets; Pd 0.51-style multi-connect (Shift keeps the cord, fan in / fan out with a selection, parallel); insert a box into a cord by dropping it there or from the cord's right-click menu, matching signal / control |
 | History | undo/redo with named branches, and a history panel |
-| Panels | file browser (opens patches, auditions sounds, converts to WAV), object list, inspector, scopes, control monitor, minimap, CPU and memory gauges (Linux) |
+| Panels | file browser with search (opens patches, auditions sounds, converts to WAV), object list, examples (rpd's and Pd's), inspector, scopes, control monitor, minimap, CPU and memory gauges (Linux); split view with a draggable divider |
+| Terminal | `[term cols rows]`: a shell in the patch (PTY + VT100 colours), resizable, can fill the split pane; messages in are typed, printed lines come out |
 | Help | F1: the keys in three columns, plus an About page with all credits; object help opens Pd's own help patches |
 | Font | Liberation Mono on Pd's 7×16 grid |
 

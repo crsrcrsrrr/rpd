@@ -48,6 +48,14 @@ SHOTS = {
     "files_drop": ("demo.pd", [], ["key ctrl+shift+F", "wait 2", "click 80 126", "wait 2", "click 60 32",
                                    "drag 200 149 700 420", "wait 10"], None),
     "examples": ("demo.pd", [], [click("examples"), "wait 3"], (0, 22, 620, 640)),
+    "insert": ("patching.pd", [], ["key ctrl+e", "press 310 180", "move 200 180", "move 58 180", "wait 1"], (0, 22, 300, 322)),
+    "cord_menu": ("patching.pd", [], ["key ctrl+e", "rclick 453 172", "wait 1"], (380, 22, 640, 322)),
+    "fan_in": ("patching.pd", [], ["key ctrl+e", "press 630 60", "move 860 90", "release 860 90", "press 651 89", "move 700 200",
+                                   "move 723 273", "release 723 273", "wait 1"], (620, 22, 880, 322)),
+    "term": ("term.pd", [], ["wait 10", "click 100 200", "wait 10", "type ls", "key Return", "wait 10", "click 60 60", "wait 20"],
+             (0, 22, 470, 360)),
+    "term_split": ("term.pd", [], ["wait 5", "rclick 100 200", "wait 1", "click 110 233", "wait 20", "type echo hello from rpd",
+                                   "key Return", "wait 20"], None),
     "obj_search": ("demo.pd", [], ["key ctrl+shift+O", "wait 2", "click 100 77", "type osc", "wait 3"], (0, 0, 420, 260)),
     "afile_range": ("demo.pd", [], ["drag 470 150 610 150", "wait 2"], (400, 50, 700, 230)),
     "split": ("demo.pd", [], [click("split"), "wait 3", "click 190 261", "wait 5"], None),
@@ -69,7 +77,7 @@ def run(rpd, work, name):
     script = os.path.join(work, name + ".txt")
     with open(script, "w") as f:
         f.write("\n".join(["size %d %d" % (W, H), "wait 3"] + lines + ["snap " + ppm, "quit"]) + "\n")
-    env = dict(os.environ, SDL_VIDEODRIVER="offscreen", RPD_GUI_SCRIPT=script, XDG_CONFIG_HOME=os.path.join(work, "cfg-" + name))
+    env = dict(os.environ, SHELL="/bin/sh", PS1="$ ", SDL_VIDEODRIVER="offscreen", RPD_GUI_SCRIPT=script, XDG_CONFIG_HOME=os.path.join(work, "cfg-" + name))
     subprocess.run([rpd, "-nosound", "-nostdin"] + args + [os.path.join(work, patch)], env=env, cwd=work,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
     im = Image.open(ppm)

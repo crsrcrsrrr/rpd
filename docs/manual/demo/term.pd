@@ -1,0 +1,6 @@
+#N canvas 0 50 1000 700 12;
+#X msg 40 30 echo from-message 42;
+#X obj 40 70 term 56 9;
+#X obj 40 300 print T;
+#X connect 0 0 1 0;
+#X connect 1 0 2 0;

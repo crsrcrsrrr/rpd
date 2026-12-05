@@ -331,10 +331,26 @@ def build():
             "Inlets that would refuse the cord are skipped (a signal outlet can't go into a control inlet), and so are "
             "cords that already exist. Ghost snap can be turned off in the settings (`Ctrl+,`, DISPLAY)."),
           fig("ghost_snap", "Dragging from [mtof]: the held cord follows the pointer; the grey ghost suggests the inlet of [pd voice].", 0.45),
+          H2("Several cords at once"),
+          P("As in Pd 0.51 and later: hold `Shift` when you let go of a cord and it is made, but stays on the pointer, so "
+            "you can connect the same outlet to more inlets; click on an inlet to make each one, or on empty space to "
+            "stop. With several boxes selected, a cord from one of them to a box outside the selection comes from every "
+            "selected box (fan in), and a cord from outside into one of them goes into all of them (fan out). With "
+            "exactly two boxes selected, a `Shift`-cord from one to the other connects outlets to inlets in parallel."),
+          fig("fan_in", "Three [osc~] selected, one cord dragged to [dac~]: all three are connected.", 0.4),
+          H2("Inserting a box into a cord"),
+          P("Drag a box that has no cords onto a cord: the cord lights up, and when you let go the box goes in "
+            "between, source to box to destination. Or right-click a cord and choose <b>Insert object</b>: a new "
+            "object box appears on the cord, and once you type it, it is wired in. Either way the box is connected by "
+            "its first inlet and outlet of the cord's type: a signal cord uses signal inlets and outlets, a control "
+            "cord control ones. A box with no matching inlet or outlet isn't inserted. The cord menu also has "
+            "<b>Delete</b>."),
+          fig(stack([os.path.join(SHOTS, "insert.png"), os.path.join(SHOTS, "cord_menu.png")], "insert2"),
+              "Dropping [*~ 0.5] on the cord from [osc~] (left); the cord's right-click menu (right).", 0.75),
           H2("Routed cords"),
           P("With ROUTE on (`Ctrl+J`), a cord whose straight line would cross a box is routed around boxes, with "
-            "45-degree corners. Cords with a clear line stay straight, as in Pd. Only the drawing changes; the patch "
-            "file is the same."),
+            "45-degree corners. Cords with a clear line stay straight, as in Pd. Boxes with no cords at all (comments, "
+            "a box you are about to insert) aren't avoided. Only the drawing changes; the patch file is the same."),
           fig(stack([os.path.join(SHOTS, "route_on.png"), os.path.join(SHOTS, "route_off.png")], "route"),
               "ROUTE on (left) and off (right): the [afile~] cords go around the other boxes."),
           KeepTogether([H2("Cord flashes"),
@@ -440,9 +456,21 @@ def build():
     # ------------------------------------------------------------- 10 split, settings
     s += [H1("10  Split view and settings"),
           H2("SPLIT"),
-          P("SPLIT puts the patch and a subpatch side by side: open a subpatch and it shows in the right half while "
-            "the parent stays on the left."),
+          P("SPLIT puts the patch and a subpatch side by side: open a subpatch and it shows in the right pane while "
+            "the parent stays on the left. Drag the line between the panes to resize them; the position is "
+            "remembered. A [term] can be shown in the right pane too (see below)."),
           fig("split", "The demo patch with [pd voice] open on the right."),
+          H2("[term]: a terminal in the patch"),
+          P("[term <i>cols</i> <i>rows</i>] is rpd's own object: a real shell (your $SHELL; cmd.exe on Windows) "
+            "running in the box, in the patch's folder, with colours and full-screen programs. In run mode, click it "
+            "to type into it (every key goes to the shell, `Ctrl+C` included; `Ctrl+Shift+V` pastes); click outside "
+            "to stop. The wheel scrolls back. In edit mode, drag the box's bottom-right corner to resize it; the size "
+            "is kept in the box's text. Messages sent into the object are typed as lines, and every line the shell "
+            "prints comes out of its outlet as a list, so a patch can run commands and read their output. "
+            "Right-click, <b>Open</b> shows the terminal in the split view's right pane, at that pane's size; the "
+            "pane's x puts it back in the box."),
+          fig("term", "A [term]: ls typed in it, then a line sent from the message box; each line also goes to [print T].", 0.7),
+          fig("term_split", "The same terminal opened in the split pane."),
           H2("Settings"),
           P("`Ctrl+,` (or I/O) opens the settings. <b>DISPLAY</b>: high DPI drawing, and the three editor helpers, "
             "each on by default: ghost snap, hover previews and cord flashes, and whether the EXAMPLES tab shows. <b>AUDIO</b>: the audio API, devices, "
@@ -510,7 +538,7 @@ def build():
 
     # ------------------------------------------------------------- 14 architecture
     s += [H1("14  Program architecture"),
-          P("rpd is one Rust program of about 36,000 lines. It contains no Pd C code: the engine reimplements Pd's "
+          P("rpd is one Rust program of about 37,000 lines. It contains no Pd C code: the engine reimplements Pd's "
             "model (objects, messages, logical time, the DSP chain) from Pd's documented behaviour and sources, and "
             "the test suite runs each test patch in real Pd 0.57 and in rpd to compare the printed output and the "
             "rendered audio. Around the engine sit the editor, the Gem renderer and the audio and MIDI I/O, each on "
@@ -522,7 +550,8 @@ def build():
                  ["engine", "the Engine: objects, scheduler, clocks, DSP", "the mutex (one block at a time); lock-free rings to the audio callback; a Sink to the Gem renderer"],
                  ["audio callback", "nothing but its ring ends", "rtrb rings; never locks or allocates; counts underruns"],
                  ["Gem render", "the OpenGL context", "frames from the engine; window settings and input via the editor"],
-                 ["helpers", "one job each", "mpsc channels polled by the engine each block"]], [0.17, 0.36, 0.47]),
+                 ["helpers", "one job each", "mpsc channels polled by the engine each block"],
+                 ["term readers", "one per [term]: reads its shell's output", "a channel the editor drains each frame; keys go straight to the PTY"]], [0.17, 0.36, 0.47]),
           Spacer(1, 3 * mm),
           P("Without the editor (`-nogui`) the engine runs on the main thread. Batch and render runs (`-batch`, "
             "`-render`) have no devices and no helper threads for file reads, so they compute as fast as possible "
@@ -583,13 +612,13 @@ def build():
             "processes, each read on its own thread a few frames ahead."),
           H2("Source map"),
           table([["Source", "Lines", "What it holds"],
-                 ["src/main.rs", "1,161", "command line, startup, devices, the engine and editor threads"],
-                 ["src/engine.rs", "1,470", "object table, dispatch, scheduler, DSP chain, multichannel"],
+                 ["src/main.rs", "1,176", "command line, startup, devices, the engine and editor threads"],
+                 ["src/engine.rs", "1,472", "object table, dispatch, scheduler, DSP chain, multichannel"],
                  ["src/atom.rs", "562", "atoms, messages, Pd's text format (.pd files, FUDI)"],
                  ["src/patch.rs", "335", "loading .pd files, flattening subpatches and abstractions"],
-                 ["src/objects/", "10,407", "the objects: control, math, lists, text, signal, filters, delays, tables, expr, files, network, MIDI, GUI, clone, afile~"],
-                 ["src/gui/", "10,713", "the editor: drawing, documents, history, panels, routing, help"],
-                 ["src/gem/", "10,073", "Gem objects, the GL renderer, media via ffmpeg"],
+                 ["src/objects/", "10,465", "the objects: control, math, lists, text, signal, filters, delays, tables, expr, files, network, MIDI, GUI, clone, afile~, term"],
+                 ["src/gui/", "11,884", "the editor: drawing, documents, history, panels, routing, patching, terminals, help"],
+                 ["src/gem/", "10,101", "Gem objects, the GL renderer, media via ffmpeg"],
                  ["src/io.rs, jackio.rs", "553", "audio and MIDI settings, scanning, rpd's JACK client"],
                  ["src/sound.rs", "370", "decoding sound files for the browser, conversion to WAV"],
                  ["src/paths.rs", "60", "per-platform folders (XDG, ~/Library, %APPDATA%)"],
