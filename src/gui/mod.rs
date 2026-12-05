@@ -3395,21 +3395,16 @@ impl Gui {
                     if let Some(Some(g)) = geos.get(*src) {
                         let a = (g.io_x(*outlet, g.nout) + IOW / 2, g.y + g.h);
                         let snapped = self.cord_snap.and_then(|(d, k)| geos.get(d).and_then(|o| o.as_ref()).map(|gd| (gd, k)));
-                        match snapped {
-                            Some((gd, k)) => {
-                                // ghost snap: the cord bends to the inlet it will join, which
-                                // glows; a faint line still follows the pointer
-                                let ix = gd.io_x(k, gd.nin);
-                                let b = (ix + IOW / 2, gd.y);
-                                self.fb.line(tx(b.0) as f32, ty(b.1) as f32, tx(to.0) as f32, ty(to.1) as f32, rgb(70, 70, 70), 1.0);
-                                self.fb.line(tx(a.0) as f32, ty(a.1) as f32, tx(b.0) as f32, ty(b.1) as f32, SEL, 2.0 * z as f32);
-                                for (pad, col) in [(4, rgb(60, 60, 60)), (2, SEL)] {
-                                    self.fb.rect(tx(ix) - pad, ty(gd.y) - pad, IOW * z + 2 * pad, (IOH + 1) * z + 2 * pad, col, 1);
-                                }
-                                self.fb.fill(tx(ix), ty(gd.y), IOW * z, (IOH + 1) * z, SEL);
-                            }
-                            None => self.fb.line(tx(a.0) as f32, ty(a.1) as f32, tx(to.0) as f32, ty(to.1) as f32, FG, z as f32),
+                        // ghost snap: a dim grey cord suggests the inlet the cord would join
+                        // (outlined in the same grey); the held cord stays under the pointer
+                        if let Some((gd, k)) = snapped {
+                            const GHOST: Color = rgb(85, 85, 85);
+                            let ix = gd.io_x(k, gd.nin);
+                            let b = (ix + IOW / 2, gd.y);
+                            self.fb.line(tx(a.0) as f32, ty(a.1) as f32, tx(b.0) as f32, ty(b.1) as f32, GHOST, z as f32);
+                            self.fb.rect(tx(ix) - 2, ty(gd.y) - 2, IOW * z + 4, (IOH + 1) * z + 4, GHOST, 1);
                         }
+                        self.fb.line(tx(a.0) as f32, ty(a.1) as f32, tx(to.0) as f32, ty(to.1) as f32, FG, z as f32);
                     }
                 }
                 _ => {}
