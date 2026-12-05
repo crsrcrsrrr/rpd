@@ -2662,6 +2662,10 @@ impl Gui {
         }
         if let Some(t) = &mut self.te {
             t.insert(s);
+            // typing into a box put at the mouse: it stops following and stays where it is
+            if self.follow.take().is_some() {
+                self.snap_anchor = None;
+            }
             return;
         }
         if let Some((_, t)) = &mut self.atom_type {
