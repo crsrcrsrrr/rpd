@@ -23,7 +23,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 SHOTS = os.path.join(HERE, "build", "shots")
 CROPS = os.path.join(HERE, "build", "crops")
 OUT = os.path.join(HERE, "build", "rpd-manual.pdf")
-VERSION = "0.1.0-beta.3"
+VERSION = "0.1.0-beta.4"
 
 # fonts: DejaVu Sans for text, Liberation Mono (rpd's own font) for keys and code
 FONT_DIRS = ["/usr/share/fonts/TTF", "/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/TTF/liberation",
