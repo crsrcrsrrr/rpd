@@ -9,7 +9,6 @@ const PERIOD: Duration = Duration::from_millis(500);
 const CLK_TCK: f64 = 100.0;
 const PAGE: u64 = 4096;
 /// room the gauges take in the top bar
-pub const GAUGES_W: i32 = 26 * CW + 20 + 10 + VU_W + 6 + 4 * CW;
 /// the output VU's bar width
 const VU_W: i32 = 90;
 /// output channel counts the VU's label steps through on a click
@@ -80,33 +79,50 @@ pub fn fmt_mem(b: u64) -> String {
     }
 }
 
+/// A whole percentage, two digits ("07%"); "!!!" from 100% up.
 fn pct(p: f64) -> String {
-    if p < 10.0 {
-        format!("{:.1}%", p)
-    } else {
-        format!("{:.0}%", p.min(999.0))
-    }
+    let p = p.max(0.0).round();
+    if p >= 100.0 { "!!!".into() } else { format!("{:02.0}%", p) }
 }
 
 impl Gui {
-    /// At x: "CPU 12%  MEM 1.4%  48000 Hz", then the output VU, a bar per channel
+    /// At x: "CPU 12% MEM 1%  48000 Hz", then the output VU, a bar per channel
     /// (in columns of up to 16 rows when there are many), and its channel count.
-    pub(super) fn draw_gauges(&mut self, x: i32, e: &Engine) {
-        let sr = e.w.sr;
-        let ty = (BAR_H - LH) / 2;
+    fn gauge_texts(&self, e: &Engine) -> (String, String, String, String) {
         let mem = match self.gauges.total {
             0 => fmt_mem(self.gauges.mem),
             t => pct(self.gauges.mem as f64 * 100.0 / t as f64),
         };
+        (pct(self.gauges.cpu as f64), mem, format!("{} Hz", e.w.sr.round() as u64), format!("{}ch", e.w.nout))
+    }
+
+    /// The gauges' width as drawn now (they sit flush against the buttons on the right).
+    pub(super) fn gauges_w(&self, e: &Engine) -> i32 {
+        let (cpu, mem, rate, ch) = self.gauge_texts(e);
+        let n = |s: &String| s.chars().count() as i32;
+        (4 + n(&cpu) + 1 + 4 + n(&mem) + 1 + n(&rate) + 1) * CW + super::DSP_W + 8 + VU_W + 6 + n(&ch) * CW
+    }
+
+    pub(super) fn draw_gauges(&mut self, x: i32, e: &Engine) {
+        let ty = (BAR_H - LH) / 2;
+        let (cpu, mem, rate, _) = self.gauge_texts(e);
         let mut cx = x;
-        for (label, v) in [("CPU", pct(self.gauges.cpu as f64)), ("MEM", mem)] {
+        // "CPU 4% MEM 1% 48000 Hz", a space apart; where each ends is kept for the hints
+        let mut ends = [0; 3];
+        for (k, (label, v)) in [("CPU", cpu), ("MEM", mem)].into_iter().enumerate() {
             self.font.text(&mut self.fb, cx, ty, label, DIM, 1);
-            self.font.text(&mut self.fb, cx + 4 * CW, ty, &v, FG, 1);
-            cx += (4 + 5) * CW + 10;
+            // full (100% or more) in red
+            self.font.text(&mut self.fb, cx + 4 * CW, ty, &v, if v == "!!!" { BROKEN } else { FG }, 1);
+            cx += (4 + v.chars().count() as i32 + 1) * CW;
+            ends[k] = cx;
         }
-        let rate = format!("{} Hz", sr.round() as u64);
         self.font.text(&mut self.fb, cx, ty, &rate, FG, 1);
-        cx += 8 * CW + 10;
+        cx += (rate.len() as i32 + 1) * CW;
+        ends[2] = cx;
+        self.gauge_ends = ends;
+        // DSP on / off, left of the meter
+        self.draw_dsp(cx, e);
+        cx += super::DSP_W + 8;
         let (top, h) = (4, BAR_H - 9);
         self.fb.fill(cx, top, VU_W, h, rgb(10, 10, 10));
         let peaks = &e.w.out_peak;
@@ -129,9 +145,9 @@ impl Gui {
         self.fb.rect(cx - 1, top - 1, VU_W + 2, h + 2, BAR_LINE, 1);
         let label = format!("{}ch", e.w.nout);
         let lx = cx + VU_W + 6;
-        let hot = self.mouse.1 < self.top() && self.mouse.0 >= cx && self.mouse.0 < lx + label.len() as i32 * CW;
+        let hot = self.mouse.1 < self.bar_h() && self.mouse.0 >= cx && self.mouse.0 < lx + label.len() as i32 * CW;
         self.font.text(&mut self.fb, lx, ty, &label, if hot { FG } else { DIM }, 1);
-        self.vu_x = Some((cx, lx + 4 * CW));
+        self.vu_x = Some((cx, lx + label.len() as i32 * CW));
     }
 
     /// The VU was clicked: the next output channel count (2, 4, 8, 16, 32), applied now and
@@ -149,4 +165,13 @@ impl Gui {
             Err(x) => self.toasts.push((x, Instant::now(), None)),
         }
     }
+}
+
+#[test]
+fn pct_two_digits() {
+    assert_eq!(pct(0.2), "00%");
+    assert_eq!(pct(6.4), "06%");
+    assert_eq!(pct(42.0), "42%");
+    assert_eq!(pct(99.6), "!!!");
+    assert_eq!(pct(250.0), "!!!");
 }

@@ -21,6 +21,8 @@ mod term;
 mod textdock;
 mod clock;
 mod helpview;
+mod capture;
+mod barhint;
 
 use crate::atom::*;
 use crate::engine::*;
@@ -52,6 +54,49 @@ fn snap(v: i32) -> i32 {
 
 /// height of the top bar when shown
 const BAR_H: i32 = 22;
+/// a row of open-patch chips under the top bar, when they don't fit in it
+const TAB_H: i32 = 20;
+const TREE_GAP: i32 = 6;
+/// a tree level shrunk to a thick line
+const THIN_H: i32 = 4;
+/// levels of subpatches shown in the patch tree
+const TREE_DEPTH: usize = 6;
+
+/// An open patch or one of its subpatches, in the chip rows under the top bar.
+struct TreeNode {
+    label: String,
+    doc: usize,
+    view: Vec<usize>,
+    kids: Vec<TreeNode>,
+}
+
+impl TreeNode {
+    fn w(&self) -> i32 {
+        (self.label.chars().count() as i32 + if self.view.is_empty() { 4 } else { 2 }) * CW
+    }
+    fn subtree_w(&self) -> i32 {
+        let k: i32 = self.kids.iter().map(|k| k.subtree_w() + TREE_GAP).sum::<i32>() - TREE_GAP;
+        self.w().max(k)
+    }
+    fn count(&self) -> usize {
+        1 + self.kids.iter().map(|k| k.count()).sum::<usize>()
+    }
+    fn depth(&self) -> usize {
+        1 + self.kids.iter().map(|k| k.depth()).max().unwrap_or(0)
+    }
+}
+
+struct ChipHit {
+    x0: i32,
+    x1: i32,
+    y0: i32,
+    h: i32,
+    close: Option<i32>,
+    doc: usize,
+    view: Vec<usize>,
+}
+/// the DSP button, beside the output meter
+const DSP_W: i32 = 3 * CW + 10;
 const CON_LINES: i32 = 7;
 const IOW: i32 = 7;
 const IOH: i32 = 3;
@@ -141,7 +186,6 @@ enum LeftBtn {
 
 #[derive(Clone, Copy)]
 enum BarBtn {
-    Dsp,
     Split,
     Map,
     Scope,
@@ -406,10 +450,25 @@ pub struct Gui {
     sig: u64,
     /// clickable parts of the top bar's path: (x0, x1, target view)
     crumbs: Vec<(i32, i32, Vec<usize>)>,
+    /// the patch tree's chips, where they were drawn
+    doc_chips: Vec<ChipHit>,
+    tree_scroll: i32,
+    /// rows of patch chips under the top bar (0: they fit in the bar)
+    tab_rows: i32,
+    /// the tree rows' height in pixels (thin rows count less)
+    tree_h: i32,
     /// the x after the patch name in the top bar (closes the patch): its x range
     close_x: Option<(i32, i32)>,
     /// the top bar's VU and channel label: x range (click: next channel count)
     vu_x: Option<(i32, i32)>,
+    dsp_x: Option<(i32, i32)>,
+    gauges_x: Option<i32>,
+    /// where CPU, MEM and the sample rate end in the top bar
+    gauge_ends: [i32; 3],
+    /// a screenshot to take after the next frame; a recording in progress
+    shot: Option<PathBuf>,
+    rec: Option<capture::Recording>,
+    rec_done: capture::RecDone,
     /// the inlet a dragged cord snaps to: (box, inlet)
     cord_snap: Option<(usize, usize)>,
     /// the right-click menu, when up
@@ -426,6 +485,8 @@ pub struct Gui {
     previews_on: bool,
     /// control cords glow when they carry a message; gui.conf "flashes on|off"
     flashes_on: bool,
+    /// hover hints for the top bar; gui.conf "hints on|off"
+    hints_on: bool,
     /// the EXAMPLES tab in the top bar; gui.conf "examples on|off"
     examples_on: bool,
     /// while drawing an IEM box: its background as changed at run time
@@ -748,8 +809,18 @@ impl Gui {
             dirty: true,
             sig: 0,
             crumbs: vec![],
+            doc_chips: vec![],
+            tree_scroll: 0,
+            tab_rows: 0,
+            tree_h: 0,
             close_x: None,
             vu_x: None,
+            dsp_x: None,
+            gauges_x: None,
+            gauge_ends: [0; 3],
+            shot: None,
+            rec: None,
+            rec_done: Default::default(),
             cord_snap: None,
             popup: None,
             ctl: ctlmon::CtlMon::new(),
@@ -758,6 +829,7 @@ impl Gui {
             snap_on: Self::conf_get("snap").as_deref() != Some("off"),
             previews_on: Self::conf_get("previews").as_deref() != Some("off"),
             flashes_on: Self::conf_get("flashes").as_deref() != Some("off"),
+            hints_on: Self::conf_get("hints").as_deref() != Some("off"),
             examples_on: Self::conf_get("examples").as_deref() != Some("off"),
             iem_bg: None,
             hist: false,
@@ -1006,6 +1078,11 @@ impl Gui {
 
     /// Where the canvas starts: below the top bar, or at the top when it is hidden.
     fn top(&self) -> i32 {
+        self.bar_h() + if self.bar { self.tree_h } else { 0 }
+    }
+
+    /// The top bar's own height (without the open-patches row below it).
+    fn bar_h(&self) -> i32 {
         if self.bar { BAR_H } else { 0 }
     }
 
@@ -1630,12 +1707,12 @@ impl Gui {
         for ev in evs {
             self.event(e, ev);
             if self.quit {
-                return false;
+                return self.exit(e);
             }
         }
         self.split_fixup();
         if e.w.quit {
-            return false;
+            return self.exit(e);
         }
         let mut fresh = vec![];
         if let Some(v) = CONSOLE.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
@@ -1665,7 +1742,7 @@ impl Gui {
             self.run_script(e);
             self.hist_pend = true;
             if self.quit {
-                return false;
+                return self.exit(e);
             }
         }
         if std::mem::take(&mut self.hist_pend) {
@@ -1676,13 +1753,15 @@ impl Gui {
         }
         if self.last_draw.elapsed() >= self.frame_dt {
             let sig = self.signature(e);
-            if !self.dirty && sig == self.sig {
+            if !self.dirty && sig == self.sig && self.shot.is_none() {
+                self.capture_frame(e);
                 return true;
             }
             self.dirty = false;
             self.sig = sig;
             self.last_draw = Instant::now();
             self.draw(e);
+            self.capture_frame(e);
             if let Some((t, n)) = &mut self.prof {
                 *t += self.last_draw.elapsed();
                 *n += 1;
@@ -1704,6 +1783,9 @@ impl Gui {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         e.w.dsp_on.hash(&mut h);
         (self.bar, self.grid, self.routing, self.term_px.to_bits()).hash(&mut h);
+        if let Some(r) = &self.rec {
+            (r.elapsed_ms() / 200).hash(&mut h);
+        }
         if self.mouse.1 < self.top() {
             self.mouse.hash(&mut h);
         }
@@ -1968,6 +2050,9 @@ impl Gui {
                     self.up(e, (x, y));
                 }
                 self.hist_pend = true;
+            }
+            Event::MouseWheel { x, y, .. } if self.tab_rows > 0 && self.mouse.1 >= self.bar_h() && self.mouse.1 < self.top() => {
+                self.tree_scroll += (x - y) * 40;
             }
             Event::MouseWheel { y, .. } if self.in_io(self.mouse) => self.io.wheel(-y),
             Event::MouseWheel { y, .. } if self.in_tdock(self.mouse) => self.tdock_wheel(-y),
@@ -2683,6 +2768,28 @@ impl Gui {
     }
 
     fn bar_click(&mut self, e: &mut Engine, m: (i32, i32)) {
+        if let Some(c) = self.doc_chips.iter().find(|c| m.0 >= c.x0 && m.0 < c.x1 && m.1 >= c.y0 && m.1 < c.y0 + c.h) {
+            let (i, view, close) = (c.doc, c.view.clone(), c.close.is_some_and(|cx| m.0 >= cx));
+            if i != self.cur {
+                self.switch(i);
+            }
+            if close {
+                self.close_doc(e);
+            } else if self.docs[i].view != view {
+                self.docs[i].view = view;
+                self.reset_view_state();
+            }
+            return;
+        }
+        if m.1 >= self.bar_h() {
+            return;
+        }
+        if let Some((a, b)) = self.dsp_x {
+            if m.0 >= a && m.0 < b {
+                e.set_dsp(!e.w.dsp_on);
+                return;
+            }
+        }
         if let Some((a, b)) = self.vu_x {
             if m.0 >= a && m.0 < b {
                 self.vu_click(e);
@@ -2706,7 +2813,14 @@ impl Gui {
             self.cal_toggle();
             return;
         }
-        let (btns, _, dx) = self.bar_layout(e);
+        let (btns, zx, dx) = self.bar_layout(e);
+        if m.0 >= zx && m.0 < zx + format!("{}x F1-help", self.z).len() as i32 * CW {
+            self.help = true;
+            return;
+        }
+        if self.capture_click(e, m, dx) {
+            return;
+        }
         if Self::on_diamond(m, dx) {
             if self.docs[self.cur].untitled {
                 self.start_prompt(PromptKind::SaveAs);
@@ -2717,7 +2831,6 @@ impl Gui {
         }
         if let Some(&(.., what)) = btns.iter().find(|b| m.0 >= b.0 && m.0 < b.0 + b.1) {
             match what {
-                BarBtn::Dsp => e.set_dsp(!e.w.dsp_on),
                 BarBtn::Split => self.toggle_split(),
                 BarBtn::Map => self.minimap = !self.minimap,
                 BarBtn::Route => self.routing = !self.routing,
@@ -3587,6 +3700,7 @@ impl Gui {
         }
         self.fb.no_clip();
         self.fb.clear(BG);
+        self.update_tab_rows(e);
         let ch = self.con_h();
         self.fb.set_clip(self.left(), self.top(), self.pane_right() - self.left(), self.fb.h - self.top() - ch);
         if self.grid && self.edit {
@@ -3848,6 +3962,11 @@ impl Gui {
     }
 
     /// Cord flashes on / off (saved in gui.conf).
+    pub(super) fn toggle_hints(&mut self) {
+        self.hints_on = !self.hints_on;
+        Self::conf_set("hints", if self.hints_on { "on" } else { "off" });
+    }
+
     pub(super) fn toggle_flashes(&mut self) {
         self.flashes_on = !self.flashes_on;
         self.flashes.clear();
@@ -4453,12 +4572,13 @@ impl Gui {
     fn draw_bar(&mut self, e: &Engine) {
         if !self.bar {
             self.draw_bar_toggle();
+            self.draw_bar_hint(e);
             return;
         }
         let w = self.fb.w;
-        self.fb.fill(0, 0, w, self.top(), BAR);
-        self.fb.fill(0, self.top() - 1, w, 1, BAR_LINE);
-        let ty = (self.top() - LH) / 2;
+        self.fb.fill(0, 0, w, self.bar_h(), BAR);
+        self.fb.fill(0, self.bar_h() - 1, w, 1, BAR_LINE);
+        let ty = (self.bar_h() - LH) / 2;
         if let Some((kind, text)) = &self.prompt {
             let label = match kind {
                 PromptKind::SaveAs => "save as: ",
@@ -4472,7 +4592,7 @@ impl Gui {
         }
         let (mode, mc) = if self.edit { ("EDIT", SEL) } else { ("RUN ", DIM) };
         self.draw_bar_toggle();
-        self.fb.fill(16, 3, 40, self.top() - 6, mc);
+        self.fb.fill(16, 3, 40, self.bar_h() - 6, mc);
         self.font.text(&mut self.fb, 22, ty, mode, BADGE_TEXT, 1);
         // FILES / OBJ / EXAMPLES: the sidebar's tabs; INSP: the inspector (it opens top left too)
         for (x, bw, label, what) in self.left_tabs() {
@@ -4481,65 +4601,232 @@ impl Gui {
                 LeftBtn::Insp => self.insp,
             };
             if on {
-                self.fb.fill(x, 3, bw, self.top() - 6, SEL);
+                self.fb.fill(x, 3, bw, self.bar_h() - 6, SEL);
             } else {
-                self.fb.rect(x, 3, bw, self.top() - 6, BAR_LINE, 1);
+                self.fb.rect(x, 3, bw, self.bar_h() - 6, BAR_LINE, 1);
             }
             self.font.text(&mut self.fb, x + (bw - label.len() as i32 * CW) / 2, ty, label, if on { BADGE_TEXT } else { DIM }, 1);
         }
         // right to left: save diamond, zoom, DSP, toggles, gauges; the patch path gets the rest
         let (btns, zx, dx) = self.bar_layout(e);
-        let left_end = btns.first().map(|b| b.0).unwrap_or(zx) - BAR_GAP;
-        let gx = left_end - gauges::GAUGES_W;
-        let crumbs_x = self.left_tabs().last().map(|t| t.0 + t.1 + 7).unwrap_or(199);
-        if gx - 65 >= crumbs_x - 19 {
-            self.draw_crumbs(gx - 8, ty);
-            self.draw_gauges(gx, e);
-        } else {
-            self.vu_x = None;
-            self.draw_crumbs(left_end, ty);
+        let (limit, gx) = self.crumbs_limit(e);
+        self.draw_crumbs(limit, ty);
+        self.gauges_x = gx;
+        match gx {
+            Some(gx) => self.draw_gauges(gx, e),
+            None => {
+                // no room for the gauges: DSP alone where they would end
+                self.vu_x = None;
+                self.draw_dsp(limit.max(self.crumbs_x() - 8) + 8, e);
+            }
         }
+        self.draw_doc_row();
         for &(x, bw, label, on, _) in &btns {
             let fill = if label == "DSP" { ON } else { SEL };
             if on {
-                self.fb.fill(x, 3, bw, self.top() - 6, fill);
+                self.fb.fill(x, 3, bw, self.bar_h() - 6, fill);
             } else {
-                self.fb.rect(x, 3, bw, self.top() - 6, BAR_LINE, 1);
+                self.fb.rect(x, 3, bw, self.bar_h() - 6, BAR_LINE, 1);
             }
             let tx = x + (bw - label.len() as i32 * CW) / 2;
             self.font.text(&mut self.fb, tx, ty, label, if on { BADGE_TEXT } else { DIM }, 1);
         }
-        let zoom = format!("{}x F1", self.z);
+        let zoom = format!("{}x F1-help", self.z);
         self.font.text(&mut self.fb, zx, ty, &zoom, DIM, 1);
         self.draw_save_mark(dx, self.docs[self.cur].dirty);
-        let ix = dx - BAR_GAP - self.info_w();
-        self.info_x = Some((ix, dx - BAR_GAP));
+        let cx = Self::cap_xs(dx).0;
+        let ix = cx - BAR_GAP - self.info_w();
+        self.info_x = Some((ix, cx - BAR_GAP));
         self.draw_info(ix, ty);
-        if self.mouse.1 < self.top() && self.on_battery(self.mouse) && self.prompt.is_none() {
-            if let Some(hint) = self.battery_hint() {
-                let w = hint.chars().count() as i32 * CW + 16;
-                let x = (self.fb.w - w - 4).max(4);
-                let y = self.top() + 4;
-                self.fb.fill_alpha(x, y, w, LH + 8, rgb(20, 20, 20), 0.95);
-                self.fb.rect(x, y, w, LH + 8, BAR_LINE, 1);
-                self.font.text(&mut self.fb, x + 8, y + 4, &hint, FG, 1);
+        if self.shot.is_none() {
+            self.draw_capture(dx);
+        }
+        self.draw_bar_hint(e);
+    }
+
+    /// Where the patch path in the top bar has to stop, and the gauges' x if they fit.
+    fn crumbs_limit(&self, e: &Engine) -> (i32, Option<i32>) {
+        let (btns, zx, _) = self.bar_layout(e);
+        let left_end = btns.first().map(|b| b.0).unwrap_or(zx) - BAR_GAP;
+        // flush against the buttons, a gap's width from them
+        let gx = left_end - self.gauges_w(e);
+        if gx - 65 >= self.crumbs_x() - 19 {
+            (gx - 8, Some(gx))
+        } else {
+            (left_end - DSP_W - 8, None)
+        }
+    }
+
+    /// The DSP on / off button at x.
+    fn draw_dsp(&mut self, x: i32, e: &Engine) {
+        let (on, ty) = (e.w.dsp_on, (self.bar_h() - LH) / 2);
+        if on {
+            self.fb.fill(x, 3, DSP_W, self.bar_h() - 6, ON);
+        } else {
+            self.fb.rect(x, 3, DSP_W, self.bar_h() - 6, BAR_LINE, 1);
+        }
+        self.font.text(&mut self.fb, x + 5, ty, "DSP", if on { BADGE_TEXT } else { DIM }, 1);
+        self.dsp_x = Some((x, x + DSP_W));
+    }
+
+    fn crumbs_x(&self) -> i32 {
+        self.left_tabs().last().map(|t| t.0 + t.1 + 7).unwrap_or(199)
+    }
+
+    /// The open patches and their subpatches as a tree, for the chip rows under the bar.
+    /// Only the shown canvas and the ones above it are opened out: a chip's subpatches
+    /// appear once you go into it.
+    fn patch_tree(&self) -> Vec<TreeNode> {
+        fn kids(c: &CanvasD, doc: usize, view: &[usize], depth: usize, path: &[usize], out: &mut Vec<TreeNode>) {
+            for (i, b) in c.boxes.iter().enumerate() {
+                let Some(sub) = b.sub.as_deref() else { continue };
+                if !((b.kind == Kind::Sub && b.text.starts_with("pd")) || b.inst.abstraction) {
+                    continue;
+                }
+                let mut v = view.to_vec();
+                v.push(i);
+                let mut n = TreeNode { label: sub_label(b), doc, view: v.clone(), kids: vec![] };
+                if depth + 1 < TREE_DEPTH && path.starts_with(&v) {
+                    kids(sub, doc, &v, depth + 1, path, &mut n.kids);
+                }
+                out.push(n);
             }
         }
-        if self.mouse.1 < self.top() && Self::on_diamond(self.mouse, dx) && self.prompt.is_none() {
-            let d = &self.docs[self.cur];
-            let hint = if d.untitled {
-                "not saved yet  ·  click or Ctrl+S to save as…".to_string()
-            } else if d.dirty {
-                "unsaved changes  ·  click or Ctrl+S to save".to_string()
-            } else {
-                format!("saved: {}  ·  Ctrl+Shift+S save as", d.path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default())
-            };
-            let w = hint.chars().count() as i32 * CW + 16;
-            let x = (self.fb.w - w - 4).max(4);
-            let y = self.top() + 4;
-            self.fb.fill_alpha(x, y, w, LH + 8, rgb(20, 20, 20), 0.95);
-            self.fb.rect(x, y, w, LH + 8, BAR_LINE, 1);
-            self.font.text(&mut self.fb, x + 8, y + 4, &hint, FG, 1);
+        (0..self.docs.len())
+            .map(|i| {
+                let mut n = TreeNode { label: self.doc_name(i), doc: i, view: vec![], kids: vec![] };
+                if i == self.cur {
+                    kids(&self.docs[i].root, i, &[], 0, &self.docs[i].view, &mut n.kids);
+                }
+                n
+            })
+            .collect()
+    }
+
+    /// The chip rows show when there is more than one place to go: several patches, or
+    /// subpatches.  One row per tree level.
+    fn update_tab_rows(&mut self, _e: &Engine) {
+        let rows = if !self.bar || self.prompt.is_some() {
+            0
+        } else {
+            let tree = self.patch_tree();
+            let n: usize = tree.iter().map(|t| t.count()).sum();
+            if n < 2 { 0 } else { tree.iter().map(|t| t.depth()).max().unwrap_or(1) as i32 }
+        };
+        self.tab_rows = rows;
+        self.tree_h = self.tree_levels().last().map(|r| r.0 + r.1 + 6).unwrap_or(0);
+    }
+
+    /// Each tree level's y (from the top of the rows) and chip height.  Deep in, the levels
+    /// above the shown canvas's parent shrink to thick lines.
+    fn tree_levels(&self) -> Vec<(i32, i32)> {
+        let deep = self.docs[self.cur].view.len();
+        let mut y = 3;
+        (0..self.tab_rows as usize)
+            .map(|l| {
+                let h = if l + 1 < deep { THIN_H } else { TAB_H - 6 };
+                let r = (y, h);
+                y += h + if h == THIN_H { 5 } else { 6 };
+                r
+            })
+            .collect()
+    }
+
+    /// One chip at (x, y), `h` high: the name, an x for a patch (closes it); a thick line
+    /// when its level is shrunk.
+    fn draw_chip(&mut self, n: &TreeNode, x: i32, y: i32, h: i32) {
+        let root = n.view.is_empty();
+        let w = n.w();
+        let d = &self.docs[n.doc];
+        let shown = n.doc == self.cur && d.view == n.view;
+        let on_path = n.doc == self.cur && d.view.starts_with(&n.view);
+        let pad = if h == THIN_H { 2 } else { 0 };
+        let hot = self.mouse.1 >= y - pad && self.mouse.1 < y + h + pad && self.mouse.0 >= x && self.mouse.0 < x + w;
+        if h == THIN_H {
+            let col = if hot { FG } else if on_path { DIM } else { rgb(60, 60, 60) };
+            self.fb.fill(x, y, w, h, col);
+            // a little taller to click than to see
+            self.doc_chips.push(ChipHit { x0: x, x1: x + w, y0: y - 2, h: h + 4, close: None, doc: n.doc, view: n.view.clone() });
+            return;
+        }
+        if shown {
+            self.fb.fill(x, y, w, h, rgb(70, 70, 70));
+        } else if hot {
+            self.fb.fill(x, y, w, h, rgb(35, 35, 35));
+        }
+        self.fb.rect(x, y, w, h, if on_path { DIM } else { BAR_LINE }, 1);
+        // Pd's iolet stubs: an inlet on top for a subpatch, an outlet below when it has kids
+        if !root {
+            self.fb.fill(x, y, 7, 2, DIM);
+        }
+        if !n.kids.is_empty() {
+            self.fb.fill(x, y + h - 2, 7, 2, DIM);
+        }
+        let ty = y + (h - LH) / 2;
+        let col = if shown || on_path { FG } else if root && d.dirty { SEL } else { DIM };
+        self.font.text(&mut self.fb, x + CW, ty, &n.label, col, 1);
+        let mut close = None;
+        if root {
+            let cx = x + w - 2 * CW;
+            let xhot = hot && self.mouse.0 >= cx - 3;
+            self.font.text(&mut self.fb, cx, ty, "x", if xhot { SEL } else { DIM }, 1);
+            close = Some(cx - 3);
+        }
+        self.doc_chips.push(ChipHit { x0: x, x1: x + w, y0: y, h, close, doc: n.doc, view: n.view.clone() });
+    }
+
+    /// A chip's subtree at x on `level`: the chip, its children beside each other on the
+    /// level below, joined by cords from its outlet to their inlets.  Returns the width.
+    fn draw_tree(&mut self, n: &TreeNode, x: i32, level: usize, rows: &[(i32, i32)]) -> i32 {
+        let mut cx = x;
+        let mut inlets = vec![];
+        if level + 1 < rows.len() {
+            for k in &n.kids {
+                inlets.push(cx);
+                cx += self.draw_tree(k, cx, level + 1, rows) + TREE_GAP;
+            }
+        }
+        // cords with right-angle turns: down from the outlet, across, down into the inlet
+        let (y, h) = rows[level];
+        if let (Some(&last), Some(&(iy, _))) = (inlets.last(), rows.get(level + 1)) {
+            let ox = x + 3;
+            let oy = y + h;
+            let mid = (oy + iy) / 2;
+            self.fb.fill(ox, oy, 1, mid - oy + 1, DIM);
+            self.fb.fill(ox, mid, last + 3 - ox + 1, 1, DIM);
+            for ix in inlets {
+                self.fb.fill(ix + 3, mid, 1, iy - mid, DIM);
+            }
+        }
+        self.draw_chip(n, x, y, h);
+        n.subtree_w()
+    }
+
+    /// The chip rows under the top bar: every open patch and its subpatches as a tree.
+    fn draw_doc_row(&mut self) {
+        if self.tab_rows == 0 {
+            return;
+        }
+        let w = self.fb.w;
+        let y0 = self.bar_h();
+        let h = self.tree_h;
+        self.fb.fill(0, y0, w, h, BAR);
+        self.fb.fill(0, y0 + h - 1, w, 1, BAR_LINE);
+        let tree = self.patch_tree();
+        let rows: Vec<(i32, i32)> = self.tree_levels().into_iter().map(|(y, rh)| (y0 + y, rh)).collect();
+        let total: i32 = tree.iter().map(|t| t.subtree_w() + 3 * TREE_GAP).sum::<i32>() + 6;
+        self.tree_scroll = self.tree_scroll.clamp(0, (total - w).max(0));
+        self.fb.set_clip(0, y0, w, h - 1);
+        let mut x = 6 - self.tree_scroll;
+        for t in &tree {
+            x += self.draw_tree(t, x, 0, &rows) + 3 * TREE_GAP;
+        }
+        self.fb.no_clip();
+        if total > w {
+            // a thin bar shows where the rows are scrolled to (wheel to scroll)
+            let bw = (w * w / total).max(20);
+            let bx = (w - bw) * self.tree_scroll / (total - w).max(1);
+            self.fb.fill(bx, y0 + h - 2, bw, 1, DIM);
         }
     }
 
@@ -4551,17 +4838,16 @@ impl Gui {
     /// The save indicator: a 1:2 diamond, hollow when saved, filled when there are unsaved changes.
     /// The top bar's right side, laid out right to left: the toggle / DSP buttons (x, width,
     /// label, on, what), the zoom text's x and the save diamond's x.
-    fn bar_layout(&self, e: &Engine) -> (Vec<(i32, i32, &'static str, bool, BarBtn)>, i32, i32) {
+    fn bar_layout(&self, _e: &Engine) -> (Vec<(i32, i32, &'static str, bool, BarBtn)>, i32, i32) {
         let w = self.fb.w;
         // the diamond: as far from the window edge as from the zoom text
         let dx = w - BAR_GAP - SAVE_W;
-        let zoom = format!("{}x F1", self.z);
+        let zoom = format!("{}x F1-help", self.z);
         // battery, date and time between the zoom text and the diamond
-        let zx = dx - BAR_GAP - self.info_w() - BAR_GAP - zoom.len() as i32 * CW;
+        let zx = Self::cap_xs(dx).0 - BAR_GAP - self.info_w() - BAR_GAP - zoom.len() as i32 * CW;
         let mut x = zx - BAR_GAP;
         let mut v = vec![];
         let items = [
-            ("DSP", e.w.dsp_on, BarBtn::Dsp),
             ("SPLIT", self.split, BarBtn::Split),
             ("MAP", self.minimap, BarBtn::Map),
             ("SCOPE", self.scope, BarBtn::Scope),
@@ -4571,16 +4857,15 @@ impl Gui {
             ("GRID", self.grid, BarBtn::Grid),
             ("ROUTE", self.routing, BarBtn::Route),
         ];
-        for (k, (label, on, what)) in items.into_iter().enumerate() {
+        for (label, on, what) in items {
             let bw = label.len() as i32 * CW + 10;
             // a narrow window: drop what doesn't fit right of RUN / FILES / OBJ / INSP
-            if x - bw < 200 {
+            if x - bw < self.crumbs_x() + DSP_W + 8 {
                 break;
             }
             x -= bw;
             v.push((x, bw, label, on, what));
-            // DSP stands apart from the view toggles
-            x -= if k == 0 { BAR_GAP } else { 3 };
+            x -= 3;
         }
         v.reverse();
         (v, zx, dx)
@@ -4588,7 +4873,7 @@ impl Gui {
 
     fn draw_save_mark(&mut self, x: i32, dirty: bool) {
         let cx = x as f32 + SAVE_W as f32 / 2.0;
-        let cy = (self.top() - 1) as f32 / 2.0;
+        let cy = (self.bar_h() - 1) as f32 / 2.0;
         if dirty {
             self.fb.diamond(cx, cy, 4.0, 8.0, SEL, true);
         } else {
@@ -4598,19 +4883,25 @@ impl Gui {
 
     /// The path of the shown canvas (click a part to go out to it), then the subpatches of
     /// this canvas as chips (click one to go in).  Stops before `limit`.
-    fn draw_crumbs(&mut self, limit: i32, ty: i32) {
+    /// The shown canvas's path: the patch, then each subpatch down to the shown one.
+    fn path_parts(&self) -> Vec<(String, Vec<usize>)> {
         let d = &self.docs[self.cur];
-        let mut parts: Vec<(String, Vec<usize>)> = vec![];
-        let mut label = self.doc_name(self.cur);
-        if self.docs.len() > 1 {
-            label = format!("[{}/{}] {}", self.cur + 1, self.docs.len(), label);
-        }
-        parts.push((label, vec![]));
+        let mut parts = vec![(self.doc_name(self.cur), vec![])];
         let mut c = &d.root;
         for (k, &i) in d.view.iter().enumerate() {
             let b = &c.boxes[i];
             parts.push((sub_label(b), d.view[..=k].to_vec()));
             c = b.sub.as_deref().unwrap();
+        }
+        parts
+    }
+
+    fn draw_crumbs(&mut self, limit: i32, ty: i32) {
+        let parts = self.path_parts();
+        let d = &self.docs[self.cur];
+        let mut c = &d.root;
+        for &i in &d.view {
+            c = c.boxes[i].sub.as_deref().unwrap();
         }
         let kids: Vec<(String, Vec<usize>)> = c
             .boxes
@@ -4624,8 +4915,9 @@ impl Gui {
             })
             .collect();
         self.crumbs.clear();
+        self.doc_chips.clear();
         self.close_x = None;
-        let mut x = self.left_tabs().last().map(|t| t.0 + t.1 + 7).unwrap_or(199);
+        let mut x = self.crumbs_x();
         let last = parts.len() - 1;
         for (k, (name, view)) in parts.into_iter().enumerate() {
             if k > 0 {
@@ -4642,11 +4934,12 @@ impl Gui {
             }
             self.crumbs.push((x, x + wd, view));
             x += wd + CW;
-            if k == 0 {
+            // the tree under the bar has its own x for each patch
+            if k == 0 && self.tab_rows == 0 {
                 // x: close this patch
-                let hot = self.mouse.1 < self.top() && self.mouse.0 >= x - 3 && self.mouse.0 < x + CW + 3;
+                let hot = self.mouse.1 < self.bar_h() && self.mouse.0 >= x - 3 && self.mouse.0 < x + CW + 3;
                 if hot {
-                    self.fb.fill(x - 3, 4, CW + 6, self.top() - 8, rgb(60, 60, 60));
+                    self.fb.fill(x - 3, 4, CW + 6, self.bar_h() - 8, rgb(60, 60, 60));
                 }
                 self.font.text(&mut self.fb, x, ty, "x", if hot { SEL } else { DIM }, 1);
                 self.close_x = Some((x - 3, x + CW + 3));
@@ -4654,6 +4947,10 @@ impl Gui {
             }
         }
         x += CW;
+        if self.tab_rows > 0 {
+            // the tree under the bar has them
+            return;
+        }
         for (name, view) in kids {
             let wd = (name.chars().count() as i32 + 2) * CW;
             if x + wd > limit {
@@ -4662,7 +4959,7 @@ impl Gui {
                 }
                 return;
             }
-            self.fb.rect(x, 4, wd, self.top() - 8, BAR_LINE, 1);
+            self.fb.rect(x, 4, wd, self.bar_h() - 8, BAR_LINE, 1);
             self.font.text(&mut self.fb, x + CW, ty, &name, DIM, 1);
             self.crumbs.push((x, x + wd, view));
             x += wd + 4;

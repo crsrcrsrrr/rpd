@@ -353,7 +353,7 @@ impl Gui {
         if let Some(b) = self.battery {
             let low = b.discharging && b.pct <= LOW;
             let col = if low { BROKEN } else { DIM };
-            let (bx, by, bh) = (x, (self.top() - 10) / 2, 10);
+            let (bx, by, bh) = (x, (self.bar_h() - 10) / 2, 10);
             self.fb.rect(bx, by, BAT_W - 3, bh, col, 1);
             self.fb.fill(bx + BAT_W - 3, by + 3, 2, bh - 6, col);
             let inner = ((BAT_W - 7) as f32 * b.pct / 100.0).round() as i32;
@@ -673,13 +673,13 @@ impl Gui {
     pub(super) fn on_info(&self, m: (i32, i32)) -> bool {
         let Some((a, b)) = self.info_x else { return false };
         let a = a + if self.battery.is_some() { BAT_W + 4 + 4 * CW + BAR_GAP } else { 0 };
-        m.1 < self.top() && m.0 >= a && m.0 < b
+        m.1 < self.bar_h() && m.0 >= a && m.0 < b
     }
 
     /// Is window point `m` on the battery?
     pub(super) fn on_battery(&self, m: (i32, i32)) -> bool {
         let Some((a, _)) = self.info_x else { return false };
-        self.battery.is_some() && m.1 < self.top() && m.0 >= a && m.0 < a + BAT_W + 4 + 4 * CW
+        self.battery.is_some() && m.1 < self.bar_h() && m.0 >= a && m.0 < a + BAT_W + 4 + 4 * CW
     }
 }
 

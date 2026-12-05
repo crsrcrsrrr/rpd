@@ -216,6 +216,8 @@ pub struct World {
     pub scope_on: bool,
     /// per output channel: peak level with a ~300 ms fall, for the editor's VU
     pub out_peak: Vec<f32>,
+    /// the editor is recording: output, 2 channels interleaved, taken by the editor
+    pub rec: Option<Vec<f32>>,
     /// while an abstraction's parent is being saved: state lists sent to [savestate]
     pub savestate_buf: Option<Vec<Vec<Atom>>>,
     /// (object, outlet) of each message sent along cords since the editor last looked, so
@@ -298,6 +300,7 @@ impl World {
             scope_pos: 0,
             scope_on: false,
             out_peak: vec![],
+            rec: None,
             savestate_buf: None,
             cord_log: None,
             ctl_log: None,
@@ -1365,6 +1368,16 @@ impl Engine {
             let blk = self.w.dac.get(c * n..(c + 1) * n).map(|b| b.iter().fold(0f32, |m, x| m.max(x.abs()))).unwrap_or(0.0);
             let p = &mut self.w.out_peak[c];
             *p = blk.max(*p * fall);
+        }
+        if let Some(r) = &mut self.w.rec {
+            // the first two outputs (a mono patch on both); dropped if the editor stalls
+            if nout > 0 && r.len() < 10 * 48000 * 2 {
+                let b = nout.min(2) - 1;
+                for i in 0..n {
+                    r.push(self.w.dac.get(i).copied().unwrap_or(0.0));
+                    r.push(self.w.dac.get(b * n + i).copied().unwrap_or(0.0));
+                }
+            }
         }
     }
 

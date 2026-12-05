@@ -47,6 +47,9 @@ const COLUMNS: [&[Section]; 3] = [
                 ("Ctrl+Q", "quit"),
                 ("top-bar path", "click a parent or a chip"),
                 ("diamond", "filled = unsaved, click saves"),
+                ("patch tree", "under the bar: patches + subpatches, click to go; wheel scrolls"),
+                ("[ ] corners", "screenshot (PNG in ~/Pictures)"),
+                ("[o] corners", "record window + sound (MP4 in ~/Videos, ffmpeg)"),
             ],
         ),
         (
