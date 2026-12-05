@@ -365,6 +365,8 @@ pub struct Gui {
     snap_on: bool,
     /// resting the pointer on a box or cord shows a preview; gui.conf "previews on|off"
     previews_on: bool,
+    /// control cords glow when they carry a message; gui.conf "flashes on|off"
+    flashes_on: bool,
     /// while drawing an IEM box: its background as changed at run time
     iem_bg: Option<Color>,
     /// history panel shown
@@ -658,6 +660,7 @@ impl Gui {
             hidpi,
             snap_on: Self::conf_get("snap").as_deref() != Some("off"),
             previews_on: Self::conf_get("previews").as_deref() != Some("off"),
+            flashes_on: Self::conf_get("flashes").as_deref() != Some("off"),
             iem_bg: None,
             hist: false,
             hist_tags: vec![],
@@ -1425,7 +1428,9 @@ impl Gui {
             if !log.is_empty() {
                 let now = Instant::now();
                 for k in log.drain(..) {
-                    self.flashes.insert(k, now);
+                    if self.flashes_on {
+                        self.flashes.insert(k, now);
+                    }
                 }
             }
         }
@@ -3264,6 +3269,13 @@ impl Gui {
         self.snap_on = !self.snap_on;
         self.cord_snap = None;
         Self::conf_set("snap", if self.snap_on { "on" } else { "off" });
+    }
+
+    /// Cord flashes on / off (saved in gui.conf).
+    pub(super) fn toggle_flashes(&mut self) {
+        self.flashes_on = !self.flashes_on;
+        self.flashes.clear();
+        Self::conf_set("flashes", if self.flashes_on { "on" } else { "off" });
     }
 
     /// Hover previews on / off (saved in gui.conf).
