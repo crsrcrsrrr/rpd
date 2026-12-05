@@ -1,0 +1,596 @@
+//! [term] in the editor: a shell on a pseudo-terminal (portable-pty: openpty on Linux and
+//! macOS, ConPTY on Windows), its output kept by a VT100/xterm screen model (vt100) and
+//! drawn in the box, under a header line with the box's text.
+//!
+//! - Run mode: click the terminal to type into it (keys go to the shell, Ctrl+C included);
+//!   click outside to stop.  The wheel scrolls back.  A shell that has exited restarts on
+//!   the next click.
+//! - Edit mode: drag the box's bottom-right corner to resize it; the size is kept in the
+//!   box's text, [term <cols> <rows>].
+//! - Right-click, Open: the terminal fills the split view's right pane (and gets that
+//!   pane's size) until the pane's x is clicked.
+//! - Each line the shell prints goes out of the object's outlet; messages sent into the
+//!   object are typed as lines (objects/term.rs).
+
+use super::*;
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use std::io::{Read, Write};
+use std::num::NonZeroU16;
+use std::sync::mpsc::{channel, Receiver};
+
+pub(super) const DEF_COLS: u16 = 64;
+pub(super) const DEF_ROWS: u16 = 14;
+const SCROLLBACK: usize = 2000;
+/// the resize handle at the box's bottom-right corner (patch units)
+pub(super) const GRIP: i32 = 8;
+
+pub(super) struct TermView {
+    parser: vt100::Parser,
+    writer: Box<dyn Write + Send>,
+    master: Box<dyn MasterPty + Send>,
+    child: Box<dyn Child + Send + Sync>,
+    rx: Receiver<Vec<u8>>,
+    /// rows, cols the pty has now
+    size: (u16, u16),
+    /// output since the last newline, escape sequences removed (for the outlet)
+    line: Vec<u8>,
+    esc: Esc,
+    /// a carriage return just came: unless a newline follows, the line starts over
+    cr: bool,
+    pub(super) exited: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Esc {
+    None,
+    Esc,
+    Csi,
+    Osc,
+    OscEsc,
+}
+
+fn nz(v: u16) -> NonZeroU16 {
+    NonZeroU16::new(v.max(1)).unwrap()
+}
+
+/// The shell to run: $SHELL (or /bin/sh); on Windows %COMSPEC% (or cmd.exe).
+fn shell() -> CommandBuilder {
+    #[cfg(windows)]
+    let sh = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into());
+    #[cfg(not(windows))]
+    let sh = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
+    CommandBuilder::new(sh)
+}
+
+/// The box's size in characters, from its text: [term <cols> <rows>].
+pub(super) fn dims(b: &BoxD) -> (u16, u16) {
+    let mut w = b.text.split_whitespace().skip(1).map(|t| t.parse::<f32>().ok());
+    let cols = w.next().flatten().map(|v| v as u16).filter(|&v| v >= 8).unwrap_or(DEF_COLS).min(400);
+    let rows = w.next().flatten().map(|v| v as u16).filter(|&v| v >= 2).unwrap_or(DEF_ROWS).min(200);
+    (cols, rows)
+}
+
+/// The box's size in patch units: a header line, then the terminal.
+pub(super) fn size(b: &BoxD) -> (i32, i32) {
+    let (c, r) = dims(b);
+    (c as i32 * CW + 6, (r as i32 + 1) * LH + 6)
+}
+
+pub(super) fn is_term(b: &BoxD) -> bool {
+    b.kind == Kind::Obj && b.class() == "term"
+}
+
+impl TermView {
+    pub(super) fn spawn(rows: u16, cols: u16, cwd: Option<&std::path::Path>) -> Result<TermView, String> {
+        let pty = native_pty_system();
+        let pair = pty.openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).map_err(|e| e.to_string())?;
+        let mut cmd = shell();
+        if let Some(d) = cwd.filter(|d| d.is_dir()) {
+            cmd.cwd(d);
+        }
+        cmd.env("TERM", "xterm-256color");
+        let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
+        let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+        let (tx, rx) = channel();
+        std::thread::Builder::new()
+            .name("rpd term".into())
+            .spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if tx.send(buf[..n].to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(TermView { parser: vt100::Parser::new(nz(rows), nz(cols), SCROLLBACK), writer, master: pair.master, child, rx, size: (rows, cols), line: vec![], esc: Esc::None, cr: false, exited: false })
+    }
+
+    /// Take in the shell's output.  Returns whether anything changed, and the lines
+    /// completed since (escape sequences removed).
+    pub(super) fn poll(&mut self) -> (bool, Vec<String>) {
+        let mut changed = false;
+        let mut lines = vec![];
+        while let Ok(bytes) = self.rx.try_recv() {
+            changed = true;
+            self.parser.process(&bytes);
+            for &b in &bytes {
+                if self.cr && self.esc == Esc::None && b != b'\n' && b != b'\r' {
+                    self.line.clear();
+                }
+                if self.esc == Esc::None {
+                    self.cr = b == b'\r';
+                }
+                self.esc = match (self.esc, b) {
+                    (Esc::None, 0x1b) => Esc::Esc,
+                    (Esc::None, b'\n') => {
+                        lines.push(String::from_utf8_lossy(&self.line).trim_end().to_string());
+                        self.line.clear();
+                        Esc::None
+                    }
+                    (Esc::None, b'\r') => Esc::None,
+                    (Esc::None, 0x08) => {
+                        self.line.pop();
+                        Esc::None
+                    }
+                    (Esc::None, b) => {
+                        if (b >= 0x20 || b == b'\t') && self.line.len() < 4096 {
+                            self.line.push(b);
+                        }
+                        Esc::None
+                    }
+                    (Esc::Esc, b'[') => Esc::Csi,
+                    (Esc::Esc, b']') => Esc::Osc,
+                    (Esc::Esc, _) => Esc::None,
+                    (Esc::Csi, 0x40..=0x7e) => Esc::None,
+                    (Esc::Csi, _) => Esc::Csi,
+                    (Esc::Osc, 0x07) => Esc::None,
+                    (Esc::Osc, 0x1b) => Esc::OscEsc,
+                    (Esc::Osc, _) => Esc::Osc,
+                    (Esc::OscEsc, _) => Esc::None,
+                };
+            }
+        }
+        if !self.exited && matches!(self.child.try_wait(), Ok(Some(_))) {
+            self.exited = true;
+            changed = true;
+        }
+        (changed, lines.into_iter().filter(|l| !l.is_empty()).collect())
+    }
+
+    pub(super) fn write(&mut self, b: &[u8]) {
+        if self.parser.screen().scrollback() > 0 {
+            self.parser.screen_mut().set_scrollback(0);
+        }
+        let _ = self.writer.write_all(b);
+        let _ = self.writer.flush();
+    }
+
+    pub(super) fn resize(&mut self, rows: u16, cols: u16) {
+        let (rows, cols) = (rows.max(2), cols.max(8));
+        if self.size == (rows, cols) {
+            return;
+        }
+        self.size = (rows, cols);
+        let _ = self.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+        self.parser.screen_mut().set_size(nz(rows), nz(cols));
+    }
+
+    pub(super) fn scroll(&mut self, dy: i32) {
+        let s = self.parser.screen().scrollback() as i64 - dy as i64 * 3;
+        self.parser.screen_mut().set_scrollback(s.max(0) as usize);
+    }
+
+    fn app_cursor(&self) -> bool {
+        self.parser.screen().application_cursor()
+    }
+}
+
+impl Drop for TermView {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+/// xterm's 16 colours.
+const PALETTE: [Color; 16] = [
+    rgb(0, 0, 0),
+    rgb(205, 49, 49),
+    rgb(13, 188, 121),
+    rgb(229, 229, 16),
+    rgb(36, 114, 200),
+    rgb(188, 63, 188),
+    rgb(17, 168, 205),
+    rgb(229, 229, 229),
+    rgb(102, 102, 102),
+    rgb(241, 76, 76),
+    rgb(35, 209, 139),
+    rgb(245, 245, 67),
+    rgb(59, 142, 234),
+    rgb(214, 112, 214),
+    rgb(41, 184, 219),
+    rgb(255, 255, 255),
+];
+const TBG: Color = rgb(10, 10, 10);
+const TFG: Color = rgb(215, 215, 215);
+
+fn color(c: vt100::Color, fg: bool, bold: bool) -> Option<Color> {
+    match c {
+        vt100::Color::Default => None,
+        vt100::Color::Idx(i) => Some(match i {
+            0..=7 if fg && bold => PALETTE[i as usize + 8],
+            0..=15 => PALETTE[i as usize],
+            16..=231 => {
+                let i = i - 16;
+                let v = |n: u8| if n == 0 { 0 } else { 55 + n * 40 };
+                rgb(v(i / 36), v((i / 6) % 6), v(i % 6))
+            }
+            _ => {
+                let g = 8 + (i - 232) * 10;
+                rgb(g, g, g)
+            }
+        }),
+        vt100::Color::Rgb(r, g, b) => Some(rgb(r, g, b)),
+    }
+}
+
+/// What a key sends to the shell (None: not for the terminal).
+fn key_bytes(k: Keycode, ctrl: bool, shift: bool, app_cursor: bool) -> Option<Vec<u8>> {
+    let csi = |s: &str| Some(format!("\x1b{}{}", if app_cursor { "O" } else { "[" }, s).into_bytes());
+    let tilde = |n: u8| Some(format!("\x1b[{}~", n).into_bytes());
+    Some(match k {
+        Keycode::Return | Keycode::KpEnter => b"\r".to_vec(),
+        Keycode::Backspace => vec![0x7f],
+        Keycode::Tab if shift => b"\x1b[Z".to_vec(),
+        Keycode::Tab => b"\t".to_vec(),
+        Keycode::Escape => vec![0x1b],
+        Keycode::Up => return csi("A"),
+        Keycode::Down => return csi("B"),
+        Keycode::Right => return csi("C"),
+        Keycode::Left => return csi("D"),
+        Keycode::Home => return csi("H"),
+        Keycode::End => return csi("F"),
+        Keycode::Insert => return tilde(2),
+        Keycode::Delete => return tilde(3),
+        Keycode::PageUp => return tilde(5),
+        Keycode::PageDown => return tilde(6),
+        _ if ctrl => {
+            let n = k.into_i32();
+            match n {
+                0x61..=0x7a => vec![(n - 0x60) as u8],
+                0x5b => vec![0x1b],
+                0x5c => vec![0x1c],
+                0x5d => vec![0x1d],
+                0x20 | 0x32 => vec![0],
+                _ => return None,
+            }
+        }
+        _ => return None,
+    })
+}
+
+impl Gui {
+    /// The engine object of box `i` of the shown canvas, if it is a [term].
+    pub(super) fn term_id(&self, i: usize) -> Option<ObjId> {
+        let b = self.cv().boxes.get(i)?;
+        is_term(b).then_some(b.inst.main).flatten()
+    }
+
+    /// The terminal for [term] object `id`, started if need be (at `rows` x `cols`).
+    fn term_view(&mut self, id: ObjId, rows: u16, cols: u16) -> Option<&mut TermView> {
+        if !self.terms.contains_key(&id) {
+            let cwd = self.docs[self.cur].path.parent().map(|p| p.to_path_buf());
+            match TermView::spawn(rows, cols, cwd.as_deref()) {
+                Ok(t) => {
+                    self.terms.insert(id, t);
+                }
+                Err(err) => {
+                    self.toasts.push((format!("term: {}", err), Instant::now()));
+                    return None;
+                }
+            }
+        }
+        self.terms.get_mut(&id)
+    }
+
+    /// Each frame: shells' output in, lines out of the objects, lines sent into the
+    /// objects typed; terminals whose object is gone closed.  True if one changed.
+    pub(super) fn term_poll(&mut self, e: &mut Engine) -> bool {
+        for (id, text) in std::mem::take(&mut e.w.term_in) {
+            if let Some(t) = self.terms.get_mut(&id) {
+                let mut b = text.into_bytes();
+                b.push(b'\r');
+                t.write(&b);
+            }
+        }
+        if self.terms.is_empty() {
+            return false;
+        }
+        self.terms.retain(|&id, _| e.obj_ref(id).is_some() && e.name(id) == "term");
+        if self.term_focus.is_some_and(|id| !self.terms.contains_key(&id)) {
+            self.term_focus = None;
+        }
+        if self.split_term.is_some_and(|id| e.obj_ref(id).is_none() || e.name(id) != "term") {
+            self.split_term = None;
+        }
+        let mut changed = false;
+        let ids: Vec<ObjId> = self.terms.keys().copied().collect();
+        for id in ids {
+            let (c, lines) = self.terms.get_mut(&id).unwrap().poll();
+            changed |= c;
+            for l in lines {
+                e.deliver(id, 0, Msg::anything("__termline", crate::objects::term::line_atoms(&l)));
+            }
+        }
+        changed
+    }
+
+    /// Keys while a terminal has the focus.  False: not taken (no terminal focused).
+    pub(super) fn term_key(&mut self, k: Keycode, ctrl: bool, shift: bool) -> bool {
+        let Some(id) = self.term_focus else { return false };
+        let Some(t) = self.terms.get_mut(&id) else {
+            self.term_focus = None;
+            return false;
+        };
+        // Ctrl+Shift+V pastes; other Ctrl+Shift keys stay the editor's
+        if ctrl && shift {
+            if k == Keycode::V {
+                if let Ok(s) = self.video.clipboard().clipboard_text() {
+                    t.write(s.as_bytes());
+                }
+                return true;
+            }
+            return false;
+        }
+        if let Some(b) = key_bytes(k, ctrl, shift, t.app_cursor()) {
+            t.write(&b);
+        }
+        true
+    }
+
+    /// Typed text while a terminal has the focus.
+    pub(super) fn term_text(&mut self, s: &str) -> bool {
+        let Some(id) = self.term_focus else { return false };
+        match self.terms.get_mut(&id) {
+            Some(t) => {
+                t.write(s.as_bytes());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A run-mode click on [term] box `i`: focus it (restarting an exited shell).
+    pub(super) fn term_click(&mut self, i: usize) {
+        let Some(id) = self.term_id(i) else { return };
+        let (cols, rows) = dims(&self.cv().boxes[i]);
+        if self.terms.get(&id).is_some_and(|t| t.exited) {
+            self.terms.remove(&id);
+        }
+        if self.term_view(id, rows, cols).is_some() {
+            self.term_focus = Some(id);
+        }
+    }
+
+    pub(super) fn term_wheel(&mut self, id: ObjId, dy: i32) {
+        if let Some(t) = self.terms.get_mut(&id) {
+            t.scroll(dy);
+        }
+    }
+
+    /// The [term] box under patch point `p` and whether `p` is on its resize grip.
+    pub(super) fn term_at(&self, e: &Engine, p: (i32, i32)) -> Option<(usize, bool)> {
+        let c = self.cv();
+        let i = self.hit_box(c, p, e)?;
+        if !is_term(&c.boxes[i]) {
+            return None;
+        }
+        let g = self.geo(c, i, e)?;
+        let grip = p.0 >= g.x + g.w - GRIP && p.1 >= g.y + g.h - GRIP;
+        Some((i, grip))
+    }
+
+    /// Resizing [term] box `i` to reach patch point `p`: its text becomes
+    /// [term <cols> <rows>] (the object itself stays, so the shell keeps running).
+    pub(super) fn term_resize_to(&mut self, e: &Engine, i: usize, p: (i32, i32)) {
+        let Some(g) = self.geo(self.cv(), i, e) else { return };
+        let cols = (((p.0 - g.x - 6) / CW).max(8) as u16).min(400);
+        let rows = ((((p.1 - g.y - 6) / LH) - 1).max(2) as u16).min(200);
+        let c = cvm(&mut self.docs, self.cur);
+        let b = &mut c.boxes[i];
+        let mut words: Vec<String> = b.text.split_whitespace().map(|s| s.to_string()).collect();
+        words.truncate(1);
+        words.push(cols.to_string());
+        words.push(rows.to_string());
+        let t = words.join(" ");
+        if b.text != t {
+            b.text = t;
+            self.docs[self.cur].dirty = true;
+        }
+    }
+
+    /// Draw a terminal's screen into (x, y, w, h) on screen, `z` pixels per patch unit.
+    fn draw_screen(&mut self, id: ObjId, x: i32, y: i32, w: i32, h: i32, z: i32, rows: u16, cols: u16) {
+        let focused = self.term_focus == Some(id);
+        self.fb.fill(x, y, w, h, TBG);
+        let Some(t) = self.terms.get_mut(&id) else {
+            let msg = "click to start a shell";
+            self.font.text(&mut self.fb, x + 4 * z, y + 2 * z, msg, DIM, z);
+            return;
+        };
+        t.resize(rows, cols);
+        let s = t.parser.screen();
+        let (cw, lh) = (CW * z, LH * z);
+        let (x0, y0) = (x + 3 * z, y + 2 * z);
+        let mut run = String::new();
+        for r in 0..rows {
+            let ry = y0 + r as i32 * lh;
+            if ry + lh > y + h {
+                break;
+            }
+            let mut c = 0u16;
+            while c < cols {
+                let Some(cell) = s.cell(r, c) else { break };
+                let inv = cell.inverse();
+                let mut fg = color(cell.fgcolor(), true, cell.bold()).unwrap_or(TFG);
+                let mut bg = color(cell.bgcolor(), false, false);
+                if inv {
+                    let f = fg;
+                    fg = bg.unwrap_or(TBG);
+                    bg = Some(f);
+                }
+                if cell.dim() {
+                    fg = mix(fg, TBG, 0.4);
+                }
+                // a run of cells drawn alike
+                run.clear();
+                let start = c;
+                while c < cols {
+                    let Some(cl) = s.cell(r, c) else { break };
+                    let same = cl.inverse() == inv && cl.fgcolor() == cell.fgcolor() && cl.bgcolor() == cell.bgcolor() && cl.bold() == cell.bold() && cl.dim() == cell.dim();
+                    if !same {
+                        break;
+                    }
+                    if !cl.is_wide_continuation() {
+                        let ch = cl.contents();
+                        run.push_str(if ch.is_empty() { " " } else { ch });
+                    }
+                    c += 1;
+                }
+                let rx = x0 + start as i32 * cw;
+                if let Some(bg) = bg {
+                    self.fb.fill(rx, ry, (c - start) as i32 * cw, lh, bg);
+                }
+                if !run.trim().is_empty() {
+                    self.font.text(&mut self.fb, rx, ry, &run, fg, z);
+                }
+            }
+        }
+        let (cr, cc) = s.cursor_position();
+        let scrolled = s.scrollback() > 0;
+        if !s.hide_cursor() && !scrolled && !t.exited {
+            let (cx, cy) = (x0 + cc as i32 * cw, y0 + cr as i32 * lh);
+            if focused {
+                self.fb.fill_alpha(cx, cy, cw, lh, SEL, 0.7);
+            } else {
+                self.fb.rect(cx, cy, cw, lh, DIM, 1);
+            }
+        }
+        let exited = t.exited;
+        if scrolled {
+            let tag = format!("scrolled {}", s.scrollback());
+            let tw = tag.len() as i32 * cw;
+            self.fb.fill(x + w - tw - 6 * z, y + 2 * z, tw + 4 * z, lh, rgb(40, 40, 40));
+            self.font.text(&mut self.fb, x + w - tw - 4 * z, y + 2 * z, &tag, FG, z);
+        }
+        if exited {
+            let tag = "[exited: click to restart]";
+            self.font.text(&mut self.fb, x0, y + h - lh - 2 * z, tag, DIM, z);
+        }
+    }
+
+    /// Draw [term] box `b` at (x, y, w, h) on screen.
+    pub(super) fn draw_term_box(&mut self, b: &BoxD, x: i32, y: i32, w: i32, h: i32, col: Color) {
+        let z = self.z;
+        let lh = LH * z;
+        let id = b.inst.main;
+        let focused = id.is_some() && self.term_focus == id;
+        self.fb.fill(x, y, w, lh + 2 * z, rgb(22, 22, 22));
+        self.font.text(&mut self.fb, x + 3 * z, y + z, &b.text, col, z);
+        let (cols, rows) = dims(b);
+        match id {
+            Some(id) if self.split_term == Some(id) && self.split => {
+                self.fb.fill(x, y + lh + 2 * z, w, h - lh - 2 * z, TBG);
+                self.font.text(&mut self.fb, x + 4 * z, y + lh + 4 * z, "(shown in the split pane)", DIM, z);
+            }
+            Some(id) => self.draw_screen(id, x, y + lh + 2 * z, w, h - lh - 2 * z, z, rows, cols),
+            None => {}
+        }
+        self.fb.rect(x, y, w, h, if focused { SEL } else { col }, z);
+        if self.edit {
+            // the resize grip
+            let g = GRIP * z;
+            for k in (2..g).step_by(3) {
+                self.fb.line((x + w - k) as f32, (y + h - 1) as f32, (x + w - 1) as f32, (y + h - k) as f32, DIM, 1.0);
+            }
+        }
+    }
+
+    /// The split view's right pane showing a terminal.
+    pub(super) fn draw_term_pane(&mut self, id: ObjId, x0: i32, x1: i32) {
+        let (top, h) = (self.top(), self.fb.h - self.top() - self.con_h());
+        let lh = LH;
+        self.fb.fill(x0, top, x1 - x0, lh + 4, rgb(22, 22, 22));
+        self.font.text(&mut self.fb, x0 + 6, top + 2, "term", SEL, 1);
+        self.font.text(&mut self.fb, x1 - 2 * CW - 6, top + 2, "x", FG, 1);
+        let (sy, sh) = (top + lh + 4, h - lh - 4);
+        let cols = (((x1 - x0 - 6) / CW).max(8) as u16).min(400);
+        let rows = (((sh - 4) / LH).max(2) as u16).min(200);
+        if self.term_view(id, rows, cols).is_none() {
+            return;
+        }
+        self.draw_screen(id, x0, sy, x1 - x0, sh, 1, rows, cols);
+        if self.term_focus == Some(id) {
+            self.fb.rect(x0, sy, x1 - x0, sh, SEL, 1);
+        }
+    }
+
+    /// A click in the right pane while it shows a terminal: its x closes the pane's
+    /// terminal, anywhere else focuses it.
+    pub(super) fn term_pane_click(&mut self, id: ObjId, m: (i32, i32), x1: i32) {
+        if m.1 < self.top() + LH + 4 && m.0 >= x1 - 3 * CW - 6 {
+            self.split_term = None;
+            self.term_focus = None;
+            return;
+        }
+        if self.terms.get(&id).is_some_and(|t| t.exited) {
+            self.terms.remove(&id);
+        }
+        self.term_focus = Some(id);
+    }
+
+    /// The terminal under window point `m`: a [term] box, or the split pane showing one.
+    pub(super) fn term_under(&self, e: &Engine, m: (i32, i32)) -> Option<ObjId> {
+        if let (true, false, Some(id)) = (self.split, self.split_right, self.split_term) {
+            if self.in_other_pane(m) {
+                return Some(id);
+            }
+        }
+        if !self.in_canvas(m) {
+            return None;
+        }
+        let (i, _) = self.term_at(e, self.to_patch(m))?;
+        self.term_id(i)
+    }
+
+    /// Right-click Open on a [term]: show it in the split view's right pane.
+    pub(super) fn term_open_in_split(&mut self, i: usize) {
+        let Some(id) = self.term_id(i) else { return };
+        if !self.split {
+            self.toggle_split();
+        }
+        if self.split_right {
+            // work in the left pane: the main patch
+            let d = &mut self.docs[self.cur];
+            std::mem::swap(&mut d.view, &mut self.other_view);
+            self.split_right = false;
+        }
+        self.split_term = Some(id);
+        self.term_focus = Some(id);
+    }
+}
+
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    let ch = |s: u32| -> (f32, f32, f32) { (((s >> 16) & 255) as f32, ((s >> 8) & 255) as f32, (s & 255) as f32) };
+    let (ar, ag, ab) = ch(a);
+    let (br, bg, bb) = ch(b);
+    let m = |x: f32, y: f32| (x + (y - x) * t) as u8;
+    rgb(m(ar, br), m(ag, bg), m(ab, bb))
+}

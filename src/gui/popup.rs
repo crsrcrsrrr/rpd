@@ -31,7 +31,7 @@ impl Gui {
         let b = &self.cv().boxes[i];
         let openable = match b.kind {
             Kind::Sub => true,
-            Kind::Obj => (b.inst.abstraction && b.sub.is_some()) || afile::of(e, b).is_some(),
+            Kind::Obj => (b.inst.abstraction && b.sub.is_some()) || afile::of(e, b).is_some() || super::term::is_term(b),
             _ => false,
         };
         let mut items = vec![("Properties", Act::Props)];
@@ -90,7 +90,9 @@ impl Gui {
                 self.insp = true;
             }
             Act::Open => {
-                if let Some(a) = afile::of(e, b) {
+                if super::term::is_term(b) {
+                    self.term_open_in_split(i);
+                } else if let Some(a) = afile::of(e, b) {
                     let path = a.path.clone();
                     if let Some(dir) = path.parent() {
                         self.files.show_file(dir, &path);

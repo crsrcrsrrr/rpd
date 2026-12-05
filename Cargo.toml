@@ -12,6 +12,8 @@ midir = "0.10"
 sdl2 = { version = "0.37", features = ["unsafe_textures"] }
 fontdue = "0.9"
 symphonia = { version = "0.6.1", default-features = false, features = ["all", "opt-simd"] }
+portable-pty = "0.9"
+vt100 = "0.18"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { version = "0.15", features = ["jack"] }

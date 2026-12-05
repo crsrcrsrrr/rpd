@@ -197,6 +197,8 @@ pub struct World {
     pub cord_log: Option<Vec<(ObjId, usize)>>,
     /// the editor's control monitor: (time ms, "MIDI"/"OSC", text), newest last; None when off
     pub ctl_log: Option<std::collections::VecDeque<(f64, &'static str, String)>>,
+    /// lines sent into [term] objects, for the editor to type into their shells
+    pub term_in: Vec<(ObjId, String)>,
     /// the last message out of each outlet with cords, with its time and how many went
     /// (kept while the editor runs, for hovering a cord)
     pub cord_last: HashMap<(ObjId, usize), (Msg, f64, u64)>,
@@ -263,6 +265,7 @@ impl World {
             savestate_buf: None,
             cord_log: None,
             ctl_log: None,
+            term_in: vec![],
             cord_last: HashMap::new(),
             tap: None,
             gem: Default::default(),

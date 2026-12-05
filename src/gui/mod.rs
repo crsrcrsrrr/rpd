@@ -17,6 +17,7 @@ mod ctlmon;
 mod afile;
 mod popup;
 mod patching;
+mod term;
 mod helpview;
 
 use crate::atom::*;
@@ -172,6 +173,10 @@ enum Drag {
     /// on an [afile~]'s waveform (run mode): a click plays from there; a drag sets the play
     /// range (`grab`: 0 a new range from `x0`, 1 / 2 moving its start / end marker)
     ARange { idx: usize, x0: i32, moved: bool, grab: u8 },
+    /// the split view's divider
+    SplitBar,
+    /// a [term] box's resize grip
+    TermResize { idx: usize },
 }
 
 struct TextEdit {
@@ -315,6 +320,12 @@ pub struct Gui {
     msg_flash: HashMap<ObjId, Instant>,
     atom_type: Option<(usize, String)>,
     autopatch: Option<usize>,
+    /// [term] shells, by object; the one keys go to; the one shown in the split pane
+    terms: HashMap<ObjId, term::TermView>,
+    term_focus: Option<ObjId>,
+    split_term: Option<ObjId>,
+    /// where the split panes meet, as a fraction of the patch area; gui.conf "splitfrac"
+    split_frac: f32,
     /// a box typed from a cord's Insert object: wired into this cord once typed
     insert_into: Option<Conn>,
     /// while a lone box is dragged across a cord it can go into: that cord
@@ -642,6 +653,10 @@ impl Gui {
             atom_type: None,
             autopatch: None,
             insert_into: None,
+            terms: HashMap::new(),
+            term_focus: None,
+            split_term: None,
+            split_frac: Self::conf_get("splitfrac").and_then(|v| v.parse().ok()).filter(|f: &f32| (0.1..=0.9).contains(f)).unwrap_or(0.5),
             insert_hover: None,
             clipboard: String::new(),
             text_clip: String::new(),
@@ -961,7 +976,13 @@ impl Gui {
     /// Split view: where the panes meet.
     fn mid(&self) -> i32 {
         let b = self.base_left();
-        b + (self.area_right() - b) / 2
+        let w = self.area_right() - b;
+        b + ((w as f32 * self.split_frac) as i32).clamp(80.min(w / 2), (w - 80).max(w / 2))
+    }
+
+    /// On the split view's divider (a few pixels either side)?
+    fn on_split_bar(&self, m: (i32, i32)) -> bool {
+        self.split && (m.0 - self.mid()).abs() <= 3 && m.1 >= self.top() && m.1 < self.fb.h - self.con_h()
     }
 
     /// Width of the docked Gem pane at the right (0 when there's none).
@@ -1179,6 +1200,12 @@ impl Gui {
         let (x0, x1) = if self.split_right { (self.base_left(), self.mid()) } else { (self.mid(), self.area_right()) };
         let (top, h) = (self.top(), self.fb.h - self.top() - self.con_h());
         self.fb.set_clip(x0, top, x1 - x0, h);
+        if let (false, Some(id)) = (self.split_right, self.split_term) {
+            self.fb.no_clip();
+            self.draw_term_pane(id, x0, x1);
+            self.fb.fill(self.mid(), top, 1, h, BAR_LINE);
+            return;
+        }
         if !self.split_right && self.other_view.is_empty() {
             let t = "open a subpatch to show it here";
             let tw = t.chars().count() as i32 * CW;
@@ -1237,6 +1264,7 @@ impl Gui {
             }
             Kind::Array | Kind::Raw => return None,
             Kind::Obj if self.te.as_ref().map(|t| t.idx != i).unwrap_or(true) && afile::of(e, b).is_some() => afile::size(afile::of(e, b).unwrap()),
+            Kind::Obj if self.te.as_ref().map(|t| t.idx != i).unwrap_or(true) && term::is_term(b) && b.inst.ok => term::size(b),
             Kind::Float | Kind::Symbol | Kind::List => (atom_width(b) * CW + 4, LH + 3),
             Kind::Sub if !b.text.starts_with("pd") => {
                 let co = b.sub.as_ref().and_then(|s| s.coords());
@@ -1466,6 +1494,9 @@ impl Gui {
         }
         if self.files.open || e.w.preview.is_some() {
             self.browser_poll(e);
+        }
+        if self.term_poll(e) {
+            self.dirty = true;
         }
         if !evs.is_empty() || self.io.poll() {
             self.dirty = true;
@@ -1793,6 +1824,10 @@ impl Gui {
             Event::MouseWheel { y, .. } if self.in_io(self.mouse) => self.io.wheel(-y),
             Event::MouseWheel { y, .. } if self.in_history(self.mouse) => self.history_wheel(-y),
             Event::MouseWheel { y, .. } if self.in_browser(self.mouse) => self.browser_wheel(-y),
+            Event::MouseWheel { y, .. } if self.term_under(e, self.mouse).is_some() => {
+                let id = self.term_under(e, self.mouse).unwrap();
+                self.term_wheel(id, -y);
+            }
             Event::MouseWheel { x, y, .. } => {
                 let km = Mod::from_bits_truncate(self.mod_state());
                 let (dx, dy) = if km.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD) { (-y, 0) } else { (x, -y) };
@@ -1870,6 +1905,16 @@ impl Gui {
                 }
             }
             Drag::Rubber { a, .. } => self.drag = Drag::Rubber { a, b: p },
+            Drag::SplitBar => {
+                let b = self.base_left();
+                let w = (self.area_right() - b).max(1);
+                self.split_frac = ((m.0 - b) as f32 / w as f32).clamp(0.1, 0.9);
+                self.drag = Drag::SplitBar;
+            }
+            Drag::TermResize { idx } => {
+                self.term_resize_to(e, idx, p);
+                self.drag = Drag::TermResize { idx };
+            }
             Drag::ARange { idx, x0, moved, grab } => {
                 let moved = moved || (p.0 - x0).abs() > 3;
                 if moved {
@@ -1973,6 +2018,33 @@ impl Gui {
         if matches!(self.drag, Drag::Connect { .. }) {
             self.up(e, m);
             return;
+        }
+        // a click anywhere takes the keys from a terminal (a click on one gives them back)
+        self.term_focus = None;
+        if self.popup.is_none() && self.on_split_bar(m) {
+            self.drag = Drag::SplitBar;
+            return;
+        }
+        if let (true, false, Some(id)) = (self.split, self.split_right, self.split_term) {
+            if self.popup.is_none() && self.in_other_pane(m) {
+                let x1 = self.area_right();
+                self.term_pane_click(id, m, x1);
+                return;
+            }
+        }
+        if self.popup.is_none() && self.in_canvas(m) && self.te.is_none() {
+            let p = self.to_patch(m);
+            if let Some((i, grip)) = self.term_at(e, p) {
+                if !self.edit {
+                    self.term_click(i);
+                    return;
+                }
+                if grip {
+                    self.sel = vec![i];
+                    self.drag = Drag::TermResize { idx: i };
+                    return;
+                }
+            }
         }
         if self.in_other_pane(m) && self.popup.is_none() && !(self.split_right == false && self.other_view.is_empty()) {
             self.swap_pane(e);
@@ -2291,6 +2363,7 @@ impl Gui {
                     }
                 }
             }
+            Drag::SplitBar => Self::conf_set("splitfrac", &format!("{:.3}", self.split_frac)),
             Drag::Move { .. } => {
                 if let Some(k) = self.insert_hover.take() {
                     let cn = self.cv().conns.get(k).copied();
@@ -2573,6 +2646,9 @@ impl Gui {
         if self.search_text(s) {
             return;
         }
+        if self.term_text(s) {
+            return;
+        }
         if let Some((_, t)) = &mut self.insp_edit {
             t.push_str(s);
             return;
@@ -2607,6 +2683,9 @@ impl Gui {
         let ctrl = km.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD | Mod::LGUIMOD | Mod::RGUIMOD);
         let shift = km.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD);
         self.shift = shift;
+        if self.term_key(k, ctrl, shift) {
+            return;
+        }
         if !ctrl && self.io_key(k) {
             return;
         }
@@ -3513,6 +3592,9 @@ impl Gui {
         let val = b.inst.main.and_then(|id| e.obj_ref(id)).and_then(|o| o.gui_value());
         let mut iolets = true;
         match b.kind {
+            Kind::Obj if editing.is_none() && term::is_term(b) && b.inst.ok => {
+                self.draw_term_box(b, x, y, w, h, col);
+            }
             Kind::Obj if editing.is_none() && afile::of(e, b).is_some() => {
                 self.draw_afile(e, afile::of(e, b).unwrap(), x, y, w, h, col);
             }

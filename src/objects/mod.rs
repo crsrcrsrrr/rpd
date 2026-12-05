@@ -3,6 +3,7 @@ use crate::engine::*;
 use std::collections::HashMap;
 
 pub mod afile;
+pub mod term;
 pub mod clone;
 pub mod control;
 pub mod delay;
@@ -39,6 +40,7 @@ pub fn register_all(r: &mut HashMap<&'static str, Ctor>) {
     file::register(r);
     text::register(r);
     afile::register(r);
+    term::register(r);
     crate::gem::objs::register(r);
 }
 
