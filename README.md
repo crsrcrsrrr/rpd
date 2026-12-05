@@ -6,7 +6,7 @@ and comes with its own SDL patch editor and a Gem-style OpenGL renderer.
 
 Ported by s.tonus, written with Claude Code (Anthropic).
 
-> **Status: beta (v0.1.0-beta.2).** Linux is the main platform. The Windows build is
+> **Status: beta (v0.1.0-beta.3).** Linux is the main platform. The Windows build is
 > cross-compiled and the macOS build comes from GitHub Actions; both have had less testing.
 
 **Manual:** [docs/rpd-manual.pdf](docs/rpd-manual.pdf), an illustrated guide to everything rpd adds
@@ -21,7 +21,7 @@ and Pillow).
 
 | | |
 |---|---|
-| Version | 0.1.0-beta.2 |
+| Version | 0.1.0-beta.3 |
 | Language | Rust, about 37,000 lines, no C code of its own |
 | Patch format | Pure Data `.pd` (Pd 0.57), read and written |
 | Platforms | Linux x86_64, Windows 10/11 x64, macOS 11+ (Apple Silicon and Intel) |
@@ -103,7 +103,7 @@ Covered families:
 | Panels | file browser with search (opens patches, auditions sounds, converts to WAV), object list, examples (rpd's and Pd's), inspector, scopes, control monitor, minimap, CPU and memory gauges (Linux); split view with a draggable divider |
 | Terminal | `[term cols rows]`: a shell in the patch (PTY + VT100 colours), resizable, can fill the split pane; messages in are typed, printed lines come out |
 | Help | F1: the keys in three columns, plus an About page with all credits; object help opens Pd's own help patches |
-| Font | Liberation Mono on Pd's 7×16 grid |
+| Font | Liberation Mono on Pd's 7×16 grid, DejaVu Sans Mono for characters it lacks (both shipped with the packages) |
 
 ### Verification
 
@@ -133,7 +133,7 @@ Covered families:
 
 | | |
 |---|---|
-| Linux runtime | SDL2, ALSA (libasound), JACK (optional, loaded when used), Liberation Mono font, ffmpeg (optional, for Gem images and video), OpenGL 2.1 for Gem |
+| Linux runtime | SDL2, ALSA (libasound), JACK (optional, loaded when used), Liberation Mono font (or the DejaVu Sans Mono shipped in the tarball), ffmpeg (optional, for Gem images and video), OpenGL 2.1 for Gem |
 | Windows runtime | 64-bit Windows 10/11; `SDL2.dll` and the font are included; an ASIO driver for ASIO; ffmpeg on the PATH for Gem images and video |
 | macOS runtime | macOS 11 or later; SDL2 and the font are inside `rpd.app`; ffmpeg (`brew install ffmpeg`) for Gem images and video |
 | Building | Rust (stable), SDL2 and JACK development files; for Windows, see `winbuild/README.md`; for macOS, `macbuild/build-app.sh` on a Mac (or the GitHub Actions workflow) |
@@ -151,14 +151,14 @@ Covered families:
 
 ## Install
 
-**Windows:** download `rpd-0.1.0-beta.2-windows-x64-setup.exe` from Releases. It adds
+**Windows:** download `rpd-0.1.0-beta.3-windows-x64-setup.exe` from Releases. It adds
 Start-menu entries ("rpd", "rpd (ASIO)"), an optional desktop shortcut, an optional
 `.pd` file association, and an uninstaller. A portable zip is also provided.
 
-**macOS:** download `rpd-0.1.0-beta.2-macos-arm64.dmg` (Apple Silicon) or `-macos-x86_64.dmg`
+**macOS:** download `rpd-0.1.0-beta.3-macos-arm64.dmg` (Apple Silicon) or `-macos-x86_64.dmg`
 (Intel) and drag rpd.app to Applications. The first time, right-click it and choose Open.
 
-**Linux:** unpack `rpd-0.1.0-beta.2-linux-x86_64.tar.gz` and run `./rpd`, or build it:
+**Linux:** unpack `rpd-0.1.0-beta.3-linux-x86_64.tar.gz` and run `./rpd`, or build it:
 
     cargo install --path . --locked
     rpd patch.pd

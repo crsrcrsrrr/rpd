@@ -117,7 +117,7 @@ const ABOUT: &[(&str, &[&str])] = &[
             "(GPL-2.0-or-later), ported to Rust for rpd",
         ],
     ),
-    ("Font", &["Liberation Mono  Red Hat  (SIL OFL 1.1)"]),
+    ("Font", &["Liberation Mono  Red Hat  (SIL OFL 1.1)", "DejaVu Sans Mono  Bitstream, DejaVu  (Bitstream Vera license)"]),
     (
         "Libraries",
         &[

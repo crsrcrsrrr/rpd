@@ -23,7 +23,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 SHOTS = os.path.join(HERE, "build", "shots")
 CROPS = os.path.join(HERE, "build", "crops")
 OUT = os.path.join(HERE, "build", "rpd-manual.pdf")
-VERSION = "0.1.0-beta.2"
+VERSION = "0.1.0-beta.3"
 
 # fonts: DejaVu Sans for text, Liberation Mono (rpd's own font) for keys and code
 FONT_DIRS = ["/usr/share/fonts/TTF", "/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/TTF/liberation",
@@ -635,7 +635,8 @@ def build():
             "<b>expr</b> by Shahrokh Yadegari. <b>bob~</b> as in Pd."),
           P("<b>Gem</b> by Mark Danks, Günter Geiger, IOhannes m zmölnig, James Tittle II, Chris Clepper and others "
             "(GPL-2.0+): the design rpd's Gem objects follow."),
-          P("<b>Liberation Mono</b> (Red Hat, SIL Open Font License): the editor's font. <b>SDL2</b> (zlib license). "
+          P("<b>Liberation Mono</b> (Red Hat, SIL Open Font License): the editor's font; <b>DejaVu Sans Mono</b> "
+            "(Bitstream Vera license, DejaVu changes public domain) for the characters it lacks. <b>SDL2</b> (zlib license). "
             "Rust crates: sdl2, fontdue, cpal, jack, midir, symphonia, hound, rtrb, ctrlc; portable-pty (Wez Furlong) and "
             "vt100 (Jesse Luehrs), both MIT, for [term]. The Windows build includes "
             "Steinberg's <b>ASIO SDK</b>, used under GPLv3; ASIO is a trademark of Steinberg Media Technologies GmbH. "

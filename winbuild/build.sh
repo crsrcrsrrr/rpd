@@ -13,6 +13,7 @@ rm -rf "$W/stage" && mkdir -p "$S" "$W/dist"
 cp "$W/target/x86_64-pc-windows-gnu/release/rpd.exe" "$S/"
 cp "$W/dl/sdl/SDL2-2.32.10/x86_64-w64-mingw32/bin/SDL2.dll" "$S/"
 cp /usr/share/fonts/TTF/liberation/LiberationMono-Regular.ttf "$S/"
+cp "$W/../macbuild/fonts/DejaVuSansMono.ttf" "$S/"
 mkdir -p "$S/examples" && cp "$W/../examples/"*.pd "$S/examples/"
 sed 's/$/\r/' "$W/README-windows.txt" > "$S/README-windows.txt"
 sed 's/$/\r/' /usr/share/licenses/GPL-3 > "$S/COPYING.txt"
@@ -45,6 +46,11 @@ sed 's/$/\r/' /usr/share/licenses/GPL-3 > "$S/COPYING.txt"
   echo "SIL Open Font License 1.1:"
   echo
   cat /usr/share/licenses/OFL-1.1
+  echo
+  echo "------------------------------------------------------------------"
+  echo "DejaVu Sans Mono (DejaVuSansMono.ttf), for characters Liberation Mono lacks:"
+  echo
+  cat "$W/../macbuild/fonts/DejaVu-LICENSE.txt"
 } | sed 's/$/\r/' > "$S/LICENSES.txt"
 KB=$(du -sk "$S" | cut -f1)
 OUT="$W/dist/rpd-$VER-windows-x64-setup.exe"

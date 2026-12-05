@@ -21,6 +21,7 @@ sed "s/@VERSION@/$VER/g" "$M/Info.plist" > "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 FONT=${RPD_FONT:-$M/fonts/LiberationMono-Regular.ttf}
 cp "$FONT" "$APP/Contents/Resources/"
+cp "$M/fonts/DejaVuSansMono.ttf" "$M/fonts/DejaVu-LICENSE.txt" "$APP/Contents/Resources/"
 cp LICENSE "$APP/Contents/Resources/LICENSE.txt"
 cp "$M/README-macos.txt" "$APP/Contents/Resources/"
 mkdir -p "$APP/Contents/Resources/examples" && cp examples/*.pd "$APP/Contents/Resources/examples/"

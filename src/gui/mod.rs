@@ -323,6 +323,8 @@ pub struct Gui {
     /// [term] shells, by object; the one keys go to; the one shown in the split pane
     terms: HashMap<ObjId, term::TermView>,
     term_focus: Option<ObjId>,
+    /// the focus came from the pointer resting on the terminal (it leaves with it)
+    term_hovered: bool,
     split_term: Option<ObjId>,
     /// where the split panes meet, as a fraction of the patch area; gui.conf "splitfrac"
     split_frac: f32,
@@ -655,6 +657,7 @@ impl Gui {
             insert_into: None,
             terms: HashMap::new(),
             term_focus: None,
+            term_hovered: false,
             split_term: None,
             split_frac: Self::conf_get("splitfrac").and_then(|v| v.parse().ok()).filter(|f: &f32| (0.1..=0.9).contains(f)).unwrap_or(0.5),
             insert_hover: None,
@@ -1870,6 +1873,9 @@ impl Gui {
             return;
         }
         self.mouse = m;
+        if matches!(self.drag, Drag::None) && (!self.terms.is_empty() || self.term_focus.is_some() || self.split_term.is_some() || self.cv().boxes.iter().any(term::is_term)) {
+            self.term_hover(e, m);
+        }
         let p = self.to_patch(m);
         if let Some((doc, view, last)) = self.follow.clone() {
             if doc != self.cur || view != self.docs[self.cur].view || self.sel.is_empty() {
@@ -2021,6 +2027,7 @@ impl Gui {
         }
         // a click anywhere takes the keys from a terminal (a click on one gives them back)
         self.term_focus = None;
+        self.term_hovered = false;
         if self.popup.is_none() && self.on_split_bar(m) {
             self.drag = Drag::SplitBar;
             return;
@@ -2201,7 +2208,8 @@ impl Gui {
         let g = self.geo(self.cv(), i, e)?;
         let maxc = self.cv().boxes[i].width.unwrap_or(60).max(1) as usize;
         let lines = wrap(&t.text, maxc);
-        let li = (((p.1 - g.y - 1) / LH).max(0) as usize).min(lines.len().saturating_sub(1));
+        let top = g.y as f32 + g.h as f32 / 2.0 - lines.len().max(1) as f32 * LH as f32 / 2.0;
+        let li = ((((p.1 as f32 - top) / LH as f32).floor().max(0.0)) as usize).min(lines.len().saturating_sub(1));
         let col = ((p.0 - g.x - 2 + CW / 2) / CW).max(0) as usize;
         let (s, e) = lines.get(li).copied().unwrap_or((0, 0));
         Some((s + col).min(e))
@@ -3657,24 +3665,28 @@ impl Gui {
                 }
                 let maxc = b.width.unwrap_or(60).max(1) as usize;
                 let lines = wrap(&text, maxc);
+                // each line's capitals centred in its share of the box's height
+                let (nl, lhz) = (lines.len().max(1) as f32, (LH * z) as f32);
+                let line_cy = |li: usize| y as f32 + h as f32 / 2.0 + (li as f32 - (nl - 1.0) / 2.0) * lhz;
+                let line_top = |li: usize| (line_cy(li) - lhz / 2.0).round() as i32;
                 if let Some((a, bb)) = editing.and_then(|t| t.sel()) {
                     for (li, &(s, t)) in lines.iter().enumerate() {
                         let (from, to) = (a.max(s), bb.min(t));
                         if from < to || (from == to && a <= s && bb > t && t == s) {
                             let x0 = x + (2 + (from - s) as i32 * CW) * z;
                             let wpx = ((to - from) as i32 * CW).max(CW / 2) * z;
-                            self.fb.fill(x0, y + (1 + li as i32 * LH) * z, wpx, LH * z, rgb(70, 70, 70));
+                            self.fb.fill(x0, line_top(li), wpx, LH * z, rgb(70, 70, 70));
                         }
                     }
                 }
                 for (li, &(s, t)) in lines.iter().enumerate() {
                     let line: String = text[s..t].iter().collect();
-                    self.font.text(&mut self.fb, x + 2 * z, y + (1 + li as i32 * LH) * z, &line, col, z);
+                    self.font.text_mid(&mut self.fb, x + 2 * z, line_cy(li), &line, col, z);
                 }
                 if let Some(t) = editing {
                     let li = lines.iter().rposition(|&(s, _)| s <= t.cur).unwrap_or(0);
                     let col_i = (t.cur - lines[li].0) as i32;
-                    self.fb.fill(x + (2 + col_i * CW) * z, y + (2 + li as i32 * LH) * z, z, (LH - 2) * z, SEL);
+                    self.fb.fill(x + (2 + col_i * CW) * z, line_top(li) + z, z, (LH - 2) * z, SEL);
                 }
                 if b.kind == Kind::Text {
                     iolets = false;

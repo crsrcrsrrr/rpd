@@ -268,10 +268,49 @@ const FONT_PATHS: &[&str] = &[
     "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
 ];
 
-/// Liberation Mono on a fixed character grid (Pd's font metrics: 7x16 at zoom 1).
+const DEJAVU_PATHS: &[&str] = &[
+    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+    "/usr/local/share/fonts/dejavu/DejaVuSansMono.ttf",
+];
+
+/// Liberation Mono on a fixed character grid (Pd's font metrics: 7x16 at zoom 1), with
+/// DejaVu Sans Mono for the characters it lacks (arrows, box drawing, symbols: shell
+/// prompts in [term]).  Both ship with rpd's Windows / macOS / Linux packages.
 pub struct Font {
     font: fontdue::Font,
+    fallback: Option<fontdue::Font>,
     cache: HashMap<(char, i32), (fontdue::Metrics, Vec<u8>)>,
+}
+
+/// A font file next to the program (Windows, Linux tarball), in the app's Resources
+/// (macOS) or in the source tree's macbuild/fonts.
+fn shipped(name: &str) -> Vec<String> {
+    let mut v = vec![];
+    if let Some(d) = crate::paths::exe_dir() {
+        for f in [name.to_string(), format!("fonts/{}", name), format!("../Resources/{}", name)] {
+            v.push(d.join(f).to_string_lossy().into_owned());
+        }
+    }
+    v.push(format!("{}/macbuild/fonts/{}", env!("CARGO_MANIFEST_DIR"), name));
+    v
+}
+
+fn load_dejavu() -> Option<fontdue::Font> {
+    let mut cands = shipped("DejaVuSansMono.ttf");
+    cands.extend(DEJAVU_PATHS.iter().map(|p| p.to_string()));
+    #[cfg(windows)]
+    {
+        let win = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+        cands.push(format!("{}\\Fonts\\DejaVuSansMono.ttf", win));
+    }
+    #[cfg(target_os = "macos")]
+    cands.push("/Library/Fonts/DejaVuSansMono.ttf".into());
+    let path = cands.into_iter().find(|p| std::path::Path::new(p).is_file())?;
+    let data = std::fs::read(path).ok()?;
+    fontdue::Font::from_bytes(data, fontdue::FontSettings::default()).ok()
 }
 
 pub const CW: i32 = 7;
@@ -280,12 +319,7 @@ pub const LH: i32 = 16;
 impl Font {
     pub fn load() -> Result<Font, String> {
         // next to the program first (the Windows build ships the font there), then the system
-        let mut cands: Vec<String> = vec![];
-        if let Some(d) = crate::paths::exe_dir() {
-            for f in ["LiberationMono-Regular.ttf", "fonts/LiberationMono-Regular.ttf", "../Resources/LiberationMono-Regular.ttf"] {
-                cands.push(d.join(f).to_string_lossy().into_owned());
-            }
-        }
+        let mut cands: Vec<String> = shipped("LiberationMono-Regular.ttf");
         cands.extend(FONT_PATHS.iter().map(|p| p.to_string()));
         #[cfg(windows)]
         {
@@ -311,10 +345,25 @@ impl Font {
                 }
             }
         }
-        let path = path.ok_or("Liberation Mono not found (install liberation-fonts-ttf)")?;
+        let fallback = load_dejavu();
+        let Some(path) = path else {
+            // no Liberation Mono: DejaVu Sans Mono alone
+            let font = fallback.ok_or("no font found: install liberation-fonts-ttf or dejavu-fonts-ttf")?;
+            return Ok(Font { font, fallback: None, cache: HashMap::new() });
+        };
         let data = std::fs::read(&path).map_err(|e| format!("{}: {}", path, e))?;
         let font = fontdue::Font::from_bytes(data, fontdue::FontSettings::default()).map_err(|e| e.to_string())?;
-        Ok(Font { font, cache: HashMap::new() })
+        Ok(Font { font, fallback, cache: HashMap::new() })
+    }
+
+    /// A character's bitmap: from Liberation Mono, or DejaVu Sans Mono when it lacks it.
+    fn raster(&self, ch: char, px: f32) -> (fontdue::Metrics, Vec<u8>) {
+        if self.font.lookup_glyph_index(ch) == 0 {
+            if let Some(f) = self.fallback.as_ref().filter(|f| f.lookup_glyph_index(ch) != 0) {
+                return f.rasterize(ch, px);
+            }
+        }
+        self.font.rasterize(ch, px)
     }
 
     /// Draw one line of text with its cell grid starting at (x, y), at zoom `z`.
@@ -322,13 +371,24 @@ impl Font {
         self.text_alpha(fb, x, y, s, c, z, 1.0);
     }
 
+    /// Text whose capitals are centred on `cy` (box text: each line's capitals sit in the
+    /// middle of its space).
+    pub fn text_mid(&mut self, fb: &mut Fb, x: i32, cy: f32, s: &str, c: Color, z: i32) {
+        self.text_capmid(fb, x, cy, s, c, z, false);
+    }
+
     /// Text whose capitals/digits are centred on `cy`, drawn with crisper (contrast-boosted)
     /// edges: for short values in small boxes.
     pub fn text_mid_sharp(&mut self, fb: &mut Fb, x: i32, cy: f32, s: &str, c: Color, z: i32) {
+        self.text_capmid(fb, x, cy, s, c, z, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text_capmid(&mut self, fb: &mut Fb, x: i32, cy: f32, s: &str, c: Color, z: i32, sharp: bool) {
         // in physical pixels
         let (x, cy, z) = (x * fb.s, cy * fb.s as f32, z * fb.s);
         let px = 12.0 * z as f32;
-        let cap = self.glyph(('0', z), px).0.height as f32;
+        let cap = self.glyph(('H', z), px).0.height as f32;
         let base = (cy + cap / 2.0).round() as i32;
         for (i, ch) in s.chars().enumerate() {
             if ch == ' ' {
@@ -341,7 +401,7 @@ impl Font {
                 for col in 0..m.width {
                     // steepen the coverage ramp: faint fringe pixels drop out, stems go solid
                     let a = bmp[row * m.width + col] as i32;
-                    let a = ((a - 48) * 256 / 160).clamp(0, 256);
+                    let a = if sharp { ((a - 48) * 256 / 160).clamp(0, 256) } else { a + (a >> 7) };
                     if a > 0 {
                         fb.blend_i(gx + col as i32, gy + row as i32, c, a);
                     }
@@ -361,7 +421,7 @@ impl Font {
 
     fn glyph(&mut self, key: (char, i32), px: f32) -> &(fontdue::Metrics, Vec<u8>) {
         if !self.cache.contains_key(&key) {
-            let g = self.font.rasterize(key.0, px);
+            let g = self.raster(key.0, px);
             self.cache.insert(key, g);
         }
         &self.cache[&key]
@@ -383,7 +443,7 @@ impl Font {
             }
             let key = (ch, z);
             if !self.cache.contains_key(&key) {
-                let g = self.font.rasterize(ch, px);
+                let g = self.raster(ch, px);
                 self.cache.insert(key, g);
             }
             let (m, bmp) = &self.cache[&key];

@@ -313,7 +313,8 @@ impl Iem {
     }
     fn clip(&self, f: f32) -> f32 {
         match self.kind {
-            IemKind::Nbx | IemKind::Slider | IemKind::Knob => {
+            // [hsl]/[vsl] pass values on unclipped (Pd 0.46+); only the knob's drawn position is clipped
+            IemKind::Nbx | IemKind::Knob => {
                 let (lo, hi) = if self.min <= self.max { (self.min, self.max) } else { (self.max, self.min) };
                 f.max(lo).min(hi)
             }

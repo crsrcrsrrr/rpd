@@ -376,6 +376,7 @@ impl Gui {
         }
         if self.term_view(id, rows, cols).is_some() {
             self.term_focus = Some(id);
+            self.term_hovered = false;
         }
     }
 
@@ -503,7 +504,7 @@ impl Gui {
         let id = b.inst.main;
         let focused = id.is_some() && self.term_focus == id;
         self.fb.fill(x, y, w, lh + 2 * z, rgb(22, 22, 22));
-        self.font.text(&mut self.fb, x + 3 * z, y + z, &b.text, col, z);
+        self.font.text(&mut self.fb, x + 3 * z, y + 2 * z, &b.text, col, z);
         let (cols, rows) = dims(b);
         match id {
             Some(id) if self.split_term == Some(id) && self.split => {
@@ -554,6 +555,7 @@ impl Gui {
             self.terms.remove(&id);
         }
         self.term_focus = Some(id);
+        self.term_hovered = false;
     }
 
     /// The terminal under window point `m`: a [term] box, or the split pane showing one.
@@ -568,6 +570,35 @@ impl Gui {
         }
         let (i, _) = self.term_at(e, self.to_patch(m))?;
         self.term_id(i)
+    }
+
+    /// Pointer motion: keys follow the pointer into a terminal (a [term] box in run mode,
+    /// or the split pane showing one) and leave with it, unless a click gave the focus.
+    pub(super) fn term_hover(&mut self, e: &Engine, m: (i32, i32)) {
+        let over = self.term_under(e, m).filter(|&id| !self.edit || self.split_term == Some(id) && self.in_other_pane(m));
+        match over {
+            Some(id) if self.term_focus != Some(id) => {
+                // start the box's shell if it isn't running (the pane starts its own)
+                if !self.terms.contains_key(&id) {
+                    let c = self.cv();
+                    if let Some(i) = (0..c.boxes.len()).find(|&i| c.boxes[i].inst.main == Some(id)) {
+                        let (cols, rows) = dims(&c.boxes[i]);
+                        if self.term_view(id, rows, cols).is_none() {
+                            return;
+                        }
+                    }
+                }
+                self.term_focus = Some(id);
+                self.term_hovered = true;
+                self.dirty = true;
+            }
+            None if self.term_hovered => {
+                self.term_focus = None;
+                self.term_hovered = false;
+                self.dirty = true;
+            }
+            _ => {}
+        }
     }
 
     /// Right-click Open on a [term]: show it in the split view's right pane.

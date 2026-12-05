@@ -21,6 +21,8 @@ pub struct Hover {
 impl Gui {
     /// Called on pointer motion without a drag: start or keep the hover timer.
     pub(super) fn track_hover(&mut self, hit: Option<usize>) {
+        // a [term] shows itself: no card over it
+        let hit = hit.filter(|&i| !self.cv().boxes.get(i).is_some_and(super::term::is_term));
         let view = self.docs[self.cur].view.clone();
         match (hit, &self.hover) {
             (Some(i), Some(h)) if h.idx == i && h.view == view => {}
