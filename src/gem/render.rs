@@ -665,6 +665,7 @@ impl Gpu {
                 let mut depth = [0i32; 3];
                 let mut mode = 0usize;
                 let mut open: Vec<u32> = vec![];
+                let mut drew = false;
                 let ops = f.ops[..f.prelude].iter().chain(f.ops[(*start).min(k)..k].iter());
                 for o in ops {
                     match o {
@@ -680,9 +681,29 @@ impl Gpu {
                             open.pop();
                         }
                         Op::Mark { .. } => continue,
+                        Op::Begin(_) | Op::Call(..) => drew = true,
                         _ => {}
                     }
                     self.op(&gl, o);
+                }
+                // nothing drawn yet at this stage (a colour, a transform): a reference
+                // square with an "up" tick, in the stage's colour and transform
+                if !drew && open.is_empty() {
+                    let r = [
+                        Op::Begin(0x0002),
+                        Op::Vertex([-1.0, -1.0, 0.0]),
+                        Op::Vertex([1.0, -1.0, 0.0]),
+                        Op::Vertex([1.0, 1.0, 0.0]),
+                        Op::Vertex([-1.0, 1.0, 0.0]),
+                        Op::End,
+                        Op::Begin(0x0001),
+                        Op::Vertex([0.0, 0.0, 0.0]),
+                        Op::Vertex([0.0, 0.6, 0.0]),
+                        Op::End,
+                    ];
+                    for o in &r {
+                        self.op(&gl, o);
+                    }
                 }
                 // inside a gemframebuffer: show what it's drawing
                 let img = match open.last().and_then(|s| self.fbos.get(s)).map(|b| (b.w, b.h)) {

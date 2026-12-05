@@ -451,14 +451,14 @@ def build():
             "undocks it again."),
           fig("gem", "[gemwin] docked: the cube renders in the right pane."),
           H2("Live views"),
-          P("Each Gem object has a <b>v</b> box next to it. Click it for a live thumbnail of that object's place in "
-            "the process. For geometry, transforms and colour, rpd replays the chain from [gemhead] through that "
-            "object <i>and everything after it</i>: the part of the picture the object affects, as it is processed "
-            "at that point. For pix objects (images, video, pixel effects) the view is the image as processed up "
-            "to that object, so you can open views down a pix chain and compare each step. The views update "
-            "every frame, with the window's projection and camera."),
-          fig("gem_view", "Views on [colorRGB] and [cube]: both show the orange cube, because the colour set by "
-                          "[colorRGB] is part of what the cube after it draws."),
+          P("Each Gem object has a <b>v</b> box next to it. Click it for a live thumbnail of the chain at that "
+            "object's stage: everything from [gemhead] up to and including that object, and nothing the boxes "
+            "after it do. Open views down a chain to see each step of the process. Where nothing is drawn yet "
+            "(a colour or a transform), the view draws a thin reference square, so you still see the colour and "
+            "the rotation, position and scale set so far. A pix object's view is its image at that stage. The "
+            "[gemhead]'s own view shows the whole chain. Views update every frame."),
+          fig("gem_view", "At [colorRGB] nothing is drawn yet: the reference square shows the orange colour and the "
+                          "rotation from [rotateXYZ]. At [cube] the cube itself appears."),
           PageBreak()]
 
     # ------------------------------------------------------------- 12 help

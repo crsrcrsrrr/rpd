@@ -86,9 +86,10 @@ impl<T: Node> Obj for G<T> {
                 return;
             }
             self.n.render(cx);
-            if self.n.is_pix() {
-                cx.w.gem.mark(self.id, true);
-            }
+            // a viewer shows this stage of the chain: everything up to and including this
+            // object, not what the boxes after it do
+            let pix = self.n.is_pix();
+            cx.w.gem.mark(self.id, pix);
             cx.out(0, gemlist());
             cx.repeat();
             return;
@@ -99,10 +100,6 @@ impl<T: Node> Obj for G<T> {
     }
     fn resume(&mut self, cx: &mut Cx) {
         self.n.post(cx);
-        // a viewer shows what this object's chain draws, everything after it included
-        if !self.n.is_pix() {
-            cx.w.gem.mark(self.id, false);
-        }
     }
     fn perform(&mut self, ins: &[f32], _outs: &mut [f32], cx: &mut DspCx) {
         self.n.perform(ins, cx.n);
