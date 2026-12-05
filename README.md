@@ -9,6 +9,10 @@ Ported by s.tonus, written with Claude Code (Anthropic).
 > **Status: beta (v0.1.0-beta.1).** Linux is the main platform. The Windows build is
 > cross-compiled and the macOS build comes from GitHub Actions; both have had less testing.
 
+**Manual:** [docs/rpd-manual.pdf](docs/rpd-manual.pdf), an illustrated guide to everything rpd adds
+to Pd. Rebuild it with `python3 docs/manual/shots.py && python3 docs/manual/build.py` (needs reportlab
+and Pillow).
+
 ---
 
 ## Spec sheet

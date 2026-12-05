@@ -1,0 +1,14 @@
+#N canvas 0 50 900 600 12;
+#X msg 40 70 dock 1 \, create \, 1;
+#X obj 40 110 gemwin;
+#X obj 300 40 gemhead;
+#X obj 300 80 rotateXYZ 30 40 0;
+#X obj 300 120 colorRGB 1 0.6 0.2;
+#X obj 300 160 cube 1;
+#X obj 40 30 loadbang;
+#X text 40 170 Gem: the window docked in the editor;
+#X connect 6 0 0 0;
+#X connect 0 0 1 0;
+#X connect 2 0 3 0;
+#X connect 3 0 4 0;
+#X connect 4 0 5 0;
