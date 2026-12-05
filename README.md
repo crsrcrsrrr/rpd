@@ -6,7 +6,7 @@ and comes with its own SDL patch editor and a Gem-style OpenGL renderer.
 
 Ported by s.tonus, written with Claude Code (Anthropic).
 
-> **Status: beta (v0.1.0-beta.7).** Linux is the main platform. The Windows build is
+> **Status: beta (v0.1.0-beta.8).** Linux is the main platform. The Windows build is
 > cross-compiled and the macOS build comes from GitHub Actions; both have had less testing.
 
 **Manual:** [docs/rpd-manual.pdf](docs/rpd-manual.pdf), an illustrated guide to everything rpd adds
@@ -21,8 +21,8 @@ and Pillow).
 
 | | |
 |---|---|
-| Version | 0.1.0-beta.7 |
-| Language | Rust, about 37,000 lines, no C code of its own |
+| Version | 0.1.0-beta.8 |
+| Language | Rust, about 46,000 lines, no C code of its own |
 | Patch format | Pure Data `.pd` (Pd 0.57), read and written |
 | Platforms | Linux x86_64, Windows 10/11 x64, macOS 11+ (Apple Silicon and Intel) |
 | License | GPL-3.0 |
@@ -153,14 +153,14 @@ Covered families:
 
 ## Install
 
-**Windows:** download `rpd-0.1.0-beta.7-windows-x64-setup.exe` from Releases. It adds
+**Windows:** download `rpd-0.1.0-beta.8-windows-x64-setup.exe` from Releases. It adds
 Start-menu entries ("rpd", "rpd (ASIO)"), an optional desktop shortcut, an optional
 `.pd` file association, and an uninstaller. A portable zip is also provided.
 
-**macOS:** download `rpd-0.1.0-beta.7-macos-arm64.dmg` (Apple Silicon) or `-macos-x86_64.dmg`
+**macOS:** download `rpd-0.1.0-beta.8-macos-arm64.dmg` (Apple Silicon) or `-macos-x86_64.dmg`
 (Intel) and drag rpd.app to Applications. The first time, right-click it and choose Open.
 
-**Linux:** unpack `rpd-0.1.0-beta.7-linux-x86_64.tar.gz` and run `./rpd`, or build it:
+**Linux:** unpack `rpd-0.1.0-beta.8-linux-x86_64.tar.gz` and run `./rpd`, or build it:
 
     cargo install --path . --locked
     rpd patch.pd

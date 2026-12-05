@@ -23,7 +23,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 SHOTS = os.path.join(HERE, "build", "shots")
 CROPS = os.path.join(HERE, "build", "crops")
 OUT = os.path.join(HERE, "build", "rpd-manual.pdf")
-VERSION = "0.1.0-beta.7"
+VERSION = "0.1.0-beta.8"
 
 # fonts: DejaVu Sans for text, Liberation Mono (rpd's own font) for keys and code
 FONT_DIRS = ["/usr/share/fonts/TTF", "/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/TTF/liberation",
@@ -455,6 +455,13 @@ def build():
             "The search field filters by name and group, and `Enter` opens the first match. The tab can be "
             "hidden in the settings (DISPLAY, examples tab)."),
           fig("examples", "The EXAMPLES tab: rpd's examples, then Pd's.", 0.5),
+          H2("Data structures"),
+          P("Pd's data structures work as in Pd: [struct] defines a template, scalars live in canvases and are "
+            "saved with the patch, and [pointer], [get], [set], [element], [getsize], [setsize], [append] and "
+            "[scalar define] traverse and change them. `; pd-<i>name</i> clear`, `scalar`, `read` and `write` act on "
+            "a canvas's scalars. The editor draws scalars with their [plot], [drawpolygon], [filledpolygon], "
+            "[drawcurve], [filledcurve] and [drawnumber] instructions, in grey: Pd's colours become shades, light "
+            "where Pd's are dark. Dragging scalar points with the mouse isn't supported yet."),
           H2("[afile~]: a sound file player"),
           P("[afile~ <i>file</i> <i>folder</i>] is rpd's own object (not in Pd). It plays any format the browser reads, "
             "with one signal outlet per channel and a control outlet on the right. In the patch it's drawn as a "
@@ -571,13 +578,19 @@ def build():
     # ------------------------------------------------------------- 14 pieces
     s += [H1("14  Pieces: extensions"),
           P("A <b>piece</b> is rpd's equivalent of a Pd external: a shared library with the extension `.rpdp` "
-            "that adds classes of boxes. The source includes `[browser~]`, a web page in a box with its audio, "
-            "messages and MIDI; build it with `pieces/install.sh` (it needs Chromium, Chrome, Edge or Brave)."),
+            "that adds classes of boxes. `[browser~]` (a web page in a box, with its audio, messages and MIDI, "
+            "drawn by its own Chromium engine) and `[field]` (a rhythm field) are pieces."),
           H2("The pieces manager"),
           P("`PCS` in the top bar opens the manager: pieces grouped by category (audio, abstraction, system, "
             "multimedia, development, electronics, etc), each with a thumbnail, its name and a line about it. "
             "<b>+</b> installs a piece from the catalog, the pieces on offer (`pieces/` beside rpd, and "
             "`&lt;config&gt;/rpd/catalog`); patches can't use them until then. <b>-</b> removes one (click twice)."),
+          H2("The piece server"),
+          P("Each time the manager opens it asks the piece server, the `pieces` release of rpd on GitHub, which "
+            "pieces it has for this system, and lists the ones not installed yet, marked \"online\". <b>+</b> "
+            "downloads and installs them (rpd uses the system's `curl`). `[browser~]` comes with its web engine, "
+            "about 150 MB. Set `RPD_PIECE_SERVER`, or `pieceserver <i>url</i>` in gui.conf, to use another server; "
+            "`pieces/publish.sh` publishes pieces to one."),
           P("Drop a `.rpdp` or a `.zip` on the window to install it. A `.zip` installs every `.rpdp` in it "
             "built for this system, and puts its `.pd` files in an abstraction pack, "
             "`&lt;config&gt;/rpd/pieces/&lt;zip name&gt;`, which rpd searches for abstractions."),
@@ -608,7 +621,7 @@ def build():
 
     # ------------------------------------------------------------- 15 architecture
     s += [H1("15  Program architecture"),
-          P("rpd is one Rust program of about 37,000 lines. It contains no Pd C code: the engine reimplements Pd's "
+          P("rpd is one Rust program of about 46,000 lines. It contains no Pd C code: the engine reimplements Pd's "
             "model (objects, messages, logical time, the DSP chain) from Pd's documented behaviour and sources, and "
             "the test suite runs each test patch in real Pd 0.57 and in rpd to compare the printed output and the "
             "rendered audio. Around the engine sit the editor, the Gem renderer and the audio and MIDI I/O, each on "
