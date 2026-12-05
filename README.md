@@ -1,39 +1,162 @@
 # rpd
 
-A Pure Data engine and patch editor written in Rust. rpd opens and runs Pd 0.57 patches,
-aiming to sound sample-for-sample like Pd (checked against real Pd by `tests/compare.py`),
-with its own SDL editor and a Gem-style OpenGL renderer.
+**A Pure Data engine and patch editor written in Rust.** rpd opens and runs Pd 0.57
+patches, aims to match Pd sample for sample (checked against real Pd by `tests/compare.py`),
+and comes with its own SDL patch editor and a Gem-style OpenGL renderer.
 
 Ported by s.tonus, written with Claude Code (Anthropic).
 
-**Status: beta.** Linux (JACK / ALSA) is the main platform; Windows (ASIO / WASAPI) builds
-are cross-compiled and less tested.
+> **Status: beta (v0.1.0-beta.1).** Linux is the main platform. The Windows build
+> is cross-compiled and has had less testing.
 
-## Features
+---
 
-- Pd's vanilla objects, including `expr`/`expr~`, `clone`, `text`/`array`/`list` families,
-  `file`, multichannel signals (`snake~`, `send~ -n`, `clone -d`...)
-- a patch editor (`-gui`, the default): editing, undo history with branches, scopes,
-  minimap, inspector, file browser; F1 for the keys
-- Gem objects rendered with OpenGL, in a window or docked in the editor
-- audio: JACK (one client "rpd") or ALSA on Linux; ASIO or WASAPI on Windows; MIDI
+## Spec sheet
 
-## Build (Linux)
+### At a glance
+
+| | |
+|---|---|
+| Version | 0.1.0-beta.1 |
+| Language | Rust, about 40,000 lines, no C code of its own |
+| Patch format | Pure Data `.pd` (Pd 0.57), read and written |
+| Platforms | Linux x86_64, Windows 10/11 x64 |
+| License | GPL-3.0 |
+| Binary | one executable: engine, editor and renderer together |
+
+### Engine
+
+| | |
+|---|---|
+| Sample format | 32-bit float |
+| Block size | 64 samples (as in Pd), with `block~` / `switch~` per subpatch |
+| Sample rate | whatever the device runs at; 48 kHz asked for by default (`-r`) |
+| Channels | 2 in / 2 out by default, set in the I/O panel or with `-inchannels` / `-outchannels` |
+| Multichannel signals | Pd 0.54+ style: `snake~`, `send~`/`receive~`/`throw~`/`catch~` with channel counts, `clone -d`, `sig~` with several values, `print~`/`snapshot~` per channel |
+| Scheduling | Pd's logical time: messages, clocks and DSP ticks in Pd's order |
+| Message model | Pd's depth-first message passing, `$` arguments, abstractions, subpatches, `declare` |
+| Audio buffer | 20 ms by default (`-audiobuf`) |
+
+### Objects
+
+| | count |
+|---|---|
+| Object names registered | **360**, including aliases |
+| Pd vanilla names | 229 (92 of them signal `~` objects) |
+| Gem names | 131 (39 Gem objects plus 92 `GEMgl*` OpenGL wrappers) |
+| Built into the loader | `pd` subpatches, `clone`, abstractions; the `list`, `text`, `array` and `file` families are chosen by their first word |
+
+Covered families:
+- **Control:** `trigger`, `route`, `select`, `pack`/`unpack`, `spigot`, `moses`, `until`, `value`, `send`/`receive`, `pipe`, `metro`, `delay`, `timer`, `realtime`, `cputime`, `makenote`, `stripnote`, `poly`, `swap`, `change`, `savestate`, `pdcontrol`, `namecanvas`
+- **Math:** all of Pd's binops and unops, `expr` / `expr~` / `fexpr~`, `random`, `wrap`, `clip`, `mtof`/`ftom`, dB conversions
+- **Lists and data:** `list` (append, prepend, split, trim, length, fromsymbol, tosymbol, store), `text` (define, get, set, insert, delete, size, tolist, fromlist, search, sequence, sort), `array` (define, get, set, size, sum, quantile, random, max, min), `qlist`, `textfile`, `fudiparse`/`fudiformat`, `oscparse`/`oscformat`
+- **Signal:** oscillators, `line~`/`vline~`, filters (`lop~`, `hip~`, `bp~`, `vcf~`, `biquad~`, `slop~`, raw poles and zeros), `bob~`, delays (`delwrite~`, `delread~`, `delread4~`/`vd~`), tables (`tabread4~`, `tabosc4~`, `tabplay~`, `tabwrite~`, `tabsend~`/`tabreceive~`), `fft~`/`ifft~`/`rfft~`/`rifft~`, `env~`, `threshold~`, `samphold~`, `noise~`, `lrshift~`
+- **Files and system:** `soundfiler`, `readsf~`/`writesf~`, `file` (which, glob, mkdir, delete, copy, move, split, join, splitext, splitname, isfile, isdirectory, stat, normalize, isabsolute, handle...), `openpanel`/`savepanel`, `netsend`/`netreceive`
+- **MIDI:** `notein`/`noteout`, `ctlin`/`ctlout`, `pgmin`/`pgmout`, `bendin`/`bendout`, `touchin`/`touchout`, `polytouchin`/`polytouchout`, `midiin`/`midiout`, `sysexin`, `midirealtimein`
+- **GUI objects:** `bng`, `tgl`, `nbx`, `hsl`/`vsl`, `hradio`/`vradio`, `vu`, `cnv`, `knob`, number and symbol boxes, comments, arrays drawn in the patch
+
+### Gem (OpenGL)
+
+| | |
+|---|---|
+| Window | `gemwin`, in a separate window or docked in a side pane of the editor (toggled per `gemwin`) |
+| Geometry | `cube`, `sphere`, `square`, `rectangle`, `circle`, `triangle`, `polygon`, `curve` |
+| Transforms | `translate`, `rotate`, `scale` and their XYZ forms, `accumrotate`, `separator`, `ortho` |
+| Color and state | `color`, `colorRGB`, `alpha`, `depth` |
+| Images and video | `pix_image`, `pix_film`/`pix_movie`, `pix_texture`, decoded with an external ffmpeg |
+| Shaders | `glsl_vertex`, `glsl_fragment`, `glsl_geometry`, `glsl_program` |
+| Off-screen | `gemframebuffer` |
+| Input | `gemmouse`, `gemkeyboard`, `gemkeyname` |
+| Raw GL | 92 `GEMgl*` / `GEMglu*` objects, `GLdefine` |
+
+### Audio and MIDI I/O
+
+| | Linux | Windows |
+|---|---|---|
+| Audio APIs | JACK (one client named "rpd", ports `out_N`/`in_N`), ALSA | WASAPI (default), **ASIO** |
+| Sample formats from devices | any: float, or 8/16/32/64-bit integer | any (ASIO drivers usually give 32-bit integers) |
+| MIDI | ALSA sequencer with virtual ports named "rpd"; JACK MIDI on JACK | Windows MIDI devices (loopMIDI for connecting programs) |
+| No-device modes | `-nosound` (system clock), `-batch`, `-render file.wav seconds` | same |
+| Settings | editor I/O panel, saved in `~/.config/rpd/io.conf` | same panel, saved in `%APPDATA%\rpd\io.conf` |
+
+### Sound files
+
+| | |
+|---|---|
+| Read and write | WAV, AIFF/AIFC, CAF |
+| Read only | MP3, FLAC, Ogg Vorbis, AAC/M4A, ALAC, MKV/WebM audio |
+| Render output | 32-bit float WAV |
+
+### Patch editor
+
+| | |
+|---|---|
+| Rendering | SDL2, drawn in software, with a HiDPI option |
+| Editing | place, connect, move, copy, paste and duplicate; grid snap; routed and 45° cords; zoom |
+| History | undo/redo with named branches, and a history panel |
+| Panels | file browser (opens patches, auditions sounds, converts to WAV), object list, inspector, scopes, control monitor, minimap, CPU and memory gauges (Linux) |
+| Help | F1: the keys in three columns, plus an About page with all credits; object help opens Pd's own help patches |
+| Font | Liberation Mono on Pd's 7×16 grid |
+
+### Verification
+
+| | |
+|---|---|
+| Method | each test patch runs in real Pd 0.57 and in rpd; the printed output and the rendered audio are compared |
+| Test patches | 24: `c_*` control (arrays, expr, gui, math, pack/unpack, route/select, savestate, subpatches and abstractions, text sequence, time, trigger, misc) and `d_*` DSP (bob~, clone, delay, expr~, filters, lines, multichannel, oscillators, tables, misc) |
+| Result | all 24 pass; the audio is bit-exact or within 1e-7 |
+| Unit tests | `cargo test` |
+
+### Command line (selection)
+
+    rpd [options] [patch.pd ...]
+      -nogui / -gui         run without or with the editor (the editor is the default)
+      -dsp                  switch DSP on after loading
+      -send "pd dsp 1"      send messages after loading
+      -nosound | -batch | -render out.wav 10
+      -jack | -alsa | -asio | -wasapi
+      -audiodev <name>  -audioindev <name>  -midiin <name>  -midiout <name>  -nomidi
+      -path <dir>  -noprefs  -nostdpath
+      -check                load the patches, report errors and exit
+      -listdev              list audio devices
+
+`rpd -h` lists all 27 options.
+
+### Requirements
+
+| | |
+|---|---|
+| Linux runtime | SDL2, ALSA (libasound), JACK (optional, loaded when used), Liberation Mono font, ffmpeg (optional, for Gem images and video), OpenGL 2.1 for Gem |
+| Windows runtime | 64-bit Windows 10/11; `SDL2.dll` and the font are included; an ASIO driver for ASIO; ffmpeg on the PATH for Gem images and video |
+| Building | Rust (stable), SDL2 and JACK development files; for Windows, see `winbuild/README.md` |
+
+### Known limits
+
+- Not multichannel yet: `delwrite~`, `tabsend~`/`tabplay~`, `readsf~`/`writesf~`, `fft~`.
+- No loading of compiled Pd externals (`.pd_linux`, `.dll`); abstractions work.
+- Whether the Gem window is docked isn't saved in the patch.
+- No JACK on Windows, and Windows has no virtual MIDI ports.
+
+---
+
+## Install
+
+**Windows:** download `rpd-0.1.0-beta.1-windows-x64-setup.exe` from Releases. It adds
+Start-menu entries ("rpd", "rpd (ASIO)"), an optional desktop shortcut, an optional
+`.pd` file association, and an uninstaller. A portable zip is also provided.
+
+**Linux:** unpack `rpd-0.1.0-beta.1-linux-x86_64.tar.gz` and run `./rpd`, or build it:
 
     cargo install --path . --locked
-    rpd patch.pd            # editor
-    rpd -nogui -dsp patch.pd
-    rpd -h                  # all options
-
-Needs SDL2 and JACK development files, and Liberation Mono (liberation-fonts-ttf).
-Windows: see `winbuild/README.md`.
+    rpd patch.pd
 
 ## Tests
 
-    python3 tests/compare.py        # runs each test patch in Pd and rpd and compares
+    python3 tests/compare.py            # needs Pd 0.57 installed as `pd`
 
-## License
+## License and credits
 
-GPL-3.0 (see LICENSE). Pure Data is by Miller Puckette and others (BSD-3-Clause); Gem by
-Mark Danks, IOhannes m zmölnig and others (GPL-2.0+). The credits are listed under About in
-the editor's F1 help.
+rpd is GPL-3.0 (see LICENSE). The Windows build includes Steinberg's ASIO SDK, used under
+GPLv3. It follows the behaviour of Pure Data (Miller Puckette and others, BSD-3-Clause) and
+Gem (Mark Danks, Günter Geiger, IOhannes m zmölnig, James Tittle II, Chris Clepper;
+GPL-2.0+). The full list of credits is under About in the editor's F1 help.
