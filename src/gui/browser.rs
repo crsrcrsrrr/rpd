@@ -134,6 +134,77 @@ pub enum Tab {
     #[default]
     Files,
     Objects,
+    Examples,
+}
+
+/// A row of the examples list: a group heading, or a patch (path, label).
+#[derive(Clone)]
+enum XRow {
+    Head(String),
+    Patch(PathBuf, String),
+}
+
+/// The .pd files in `dir` and its subfolders (labels relative to `dir`), sorted.
+fn patches_in(dir: &Path) -> Vec<(PathBuf, String)> {
+    let mut out = vec![];
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for en in rd.flatten() {
+            let p = en.path();
+            let hidden = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.'));
+            if hidden {
+                continue;
+            }
+            if p.is_dir() {
+                if out.len() < 2000 {
+                    todo.push(p);
+                }
+            } else if p.extension().is_some_and(|x| x == "pd") {
+                let rel = p.strip_prefix(dir).unwrap_or(&p).with_extension("");
+                out.push((p.clone(), rel.to_string_lossy().replace('\\', "/")));
+            }
+        }
+    }
+    out.sort_by_key(|(_, l)| l.to_lowercase());
+    out
+}
+
+/// rpd's own examples folder: next to the program (Windows zip, Linux tarball), in the
+/// app's Resources (macOS), share/rpd/examples (installed), or the source tree it was
+/// built from.
+fn rpd_examples() -> Option<PathBuf> {
+    let mut v = vec![];
+    if let Some(d) = crate::paths::exe_dir() {
+        v.push(d.join("examples"));
+        v.push(d.join("..").join("Resources").join("examples"));
+        v.push(d.join("..").join("share").join("rpd").join("examples"));
+    }
+    v.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples"));
+    // the first that holds patches (cargo leaves an empty target/<profile>/examples)
+    v.into_iter().find(|d| std::fs::read_dir(d).is_ok_and(|rd| rd.flatten().any(|e| e.path().extension().is_some_and(|x| x == "pd"))))
+}
+
+/// Every example: rpd's, then the example folders of an installed Pd.
+fn example_rows() -> Vec<XRow> {
+    let mut rows = vec![];
+    if let Some(d) = rpd_examples() {
+        let ps = patches_in(&d);
+        if !ps.is_empty() {
+            rows.push(XRow::Head("rpd".into()));
+            rows.extend(ps.into_iter().map(|(p, l)| XRow::Patch(p, l)));
+        }
+    }
+    if let Some(pd) = super::help::pd_dirs().into_iter().find(|d| d.join("doc").is_dir()) {
+        for (folder, head) in [("2.control.examples", "Pd: control"), ("3.audio.examples", "Pd: audio"), ("4.data.structures", "Pd: data structures"), ("7.stuff", "Pd: stuff")] {
+            let ps = patches_in(&pd.join("doc").join(folder));
+            if !ps.is_empty() {
+                rows.push(XRow::Head(head.into()));
+                rows.extend(ps.into_iter().map(|(p, l)| XRow::Patch(p, l)));
+            }
+        }
+    }
+    rows
 }
 
 /// A row of the object list: a group heading, or a class.
@@ -178,6 +249,11 @@ pub struct Browser {
     search_gen: Arc<std::sync::atomic::AtomicU64>,
     /// OBJ rows matching `oquery`
     ofound: Vec<ORow>,
+    /// EXAMPLES: every example, the matches of `xquery`, the scroll
+    xrows: Vec<XRow>,
+    xfound: Vec<XRow>,
+    xquery: String,
+    xscroll: usize,
 }
 
 /// Every word of `q` (case ignored) appears in `text`.
@@ -245,7 +321,7 @@ impl Browser {
 
     /// What the search shows, for the editor's redraw check.
     pub fn search_state(&self) -> (bool, String, String, usize, bool) {
-        (self.typing, self.query.clone(), self.oquery.clone(), self.found.len(), self.searching.is_some())
+        (self.typing, self.query.clone(), self.oquery.clone() + "\n" + &self.xquery, self.found.len(), self.searching.is_some())
     }
 
     /// The FILES rows shown: the folder, or the search results while there is a query.
@@ -266,17 +342,59 @@ impl Browser {
         }
     }
 
+    /// The EXAMPLES rows shown: all, or the matches (with their group headings).
+    fn xrows(&self) -> &[XRow] {
+        if self.xquery.trim().is_empty() {
+            &self.xrows
+        } else {
+            &self.xfound
+        }
+    }
+
     /// The search field's text for the tab shown.
     fn query_mut(&mut self) -> &mut String {
-        if self.tab == Tab::Objects {
-            &mut self.oquery
-        } else {
-            &mut self.query
+        match self.tab {
+            Tab::Objects => &mut self.oquery,
+            Tab::Examples => &mut self.xquery,
+            Tab::Files => &mut self.query,
+        }
+    }
+
+    fn query(&self) -> &str {
+        match self.tab {
+            Tab::Objects => &self.oquery,
+            Tab::Examples => &self.xquery,
+            Tab::Files => &self.query,
         }
     }
 
     /// The query changed: start the FILES search (in the background) or filter OBJ.
     fn search_changed(&mut self) {
+        if self.tab == Tab::Examples {
+            self.xscroll = 0;
+            let q = self.xquery.clone();
+            let mut out = vec![];
+            let mut head: Option<&XRow> = None;
+            for r in &self.xrows {
+                match r {
+                    XRow::Head(_) => head = Some(r),
+                    XRow::Patch(_, l) => {
+                        let group = match head {
+                            Some(XRow::Head(h)) => h.as_str(),
+                            _ => "",
+                        };
+                        if matches_words(&format!("{} {}", group, l), &q) {
+                            if let Some(h) = head.take() {
+                                out.push(h.clone());
+                            }
+                            out.push(r.clone());
+                        }
+                    }
+                }
+            }
+            self.xfound = out;
+            return;
+        }
         if self.tab == Tab::Objects {
             self.oscroll = 0;
             let q = self.oquery.clone();
@@ -387,6 +505,9 @@ impl Gui {
         if tab == Tab::Objects && self.files.objs.is_empty() {
             self.list_objects(e);
         }
+        if tab == Tab::Examples && self.files.xrows.is_empty() {
+            self.files.xrows = example_rows();
+        }
     }
 
     fn list_objects(&mut self, e: &Engine) {
@@ -436,6 +557,11 @@ impl Gui {
     }
 
     pub(super) fn browser_wheel(&mut self, dy: i32) {
+        if self.files.tab == Tab::Examples {
+            let max = self.files.xrows().len().saturating_sub(self.rows_shown());
+            self.files.xscroll = (self.files.xscroll as i64 + dy as i64 * 3).clamp(0, max as i64) as usize;
+            return;
+        }
         if self.files.tab == Tab::Objects {
             let max = self.files.orows().len().saturating_sub(self.rows_shown());
             self.files.oscroll = (self.files.oscroll as i64 + dy as i64 * 3).clamp(0, max as i64) as usize;
@@ -553,6 +679,16 @@ impl Gui {
             return;
         }
         self.files.typing = false;
+        if self.files.tab == Tab::Examples {
+            if y < HEAD {
+                return;
+            }
+            let k = ((y - HEAD) / ROW) as usize + self.files.xscroll;
+            let Some(XRow::Patch(p, _)) = self.files.xrows().get(k) else { return };
+            let p = p.clone();
+            self.open(e, &p);
+            return;
+        }
         if self.files.tab == Tab::Objects {
             if y < HEAD {
                 return;
@@ -688,6 +824,51 @@ impl Gui {
         }
     }
 
+    fn draw_examples(&mut self) {
+        let y0 = self.top();
+        let ty = |row: i32| y0 + row * ROW + (ROW - LH) / 2;
+        let n = self.files.xrows().iter().filter(|r| matches!(r, XRow::Patch(..))).count();
+        self.font.text(&mut self.fb, 8, ty(0), "EXAMPLES", SEL, 1);
+        let c = format!("{}", n);
+        self.font.text(&mut self.fb, SIDE_W - 8 - c.len() as i32 * CW, ty(0), &c, DIM, 1);
+        self.font.text(&mut self.fb, 8, ty(1), "click: open the patch", DIM, 1);
+        let status = if self.files.xrows.is_empty() {
+            "none found"
+        } else if self.files.xrows().is_empty() {
+            "no match"
+        } else {
+            ""
+        };
+        self.draw_search(status);
+        self.fb.fill(0, y0 + HEAD - 4, SIDE_W - 1, 1, BAR_LINE);
+        let rows = self.rows_shown();
+        let mouse_row = if self.in_browser(self.mouse) && self.mouse.1 >= y0 + HEAD { Some(((self.mouse.1 - y0 - HEAD) / ROW) as usize + self.files.xscroll) } else { None };
+        let xrows = self.files.xrows().to_vec();
+        for (r, k) in (self.files.xscroll..xrows.len()).take(rows).enumerate() {
+            let y = y0 + HEAD + r as i32 * ROW;
+            let tyy = y + (ROW - LH) / 2;
+            match &xrows[k] {
+                XRow::Head(h) => {
+                    let w = h.chars().count() as i32;
+                    self.font.text(&mut self.fb, 8, tyy, h, DIM, 1);
+                    self.fb.fill(8 + (w + 1) * CW, y + ROW / 2, (SIDE_W - 24 - (w + 1) * CW).max(0), 1, BAR_LINE);
+                }
+                XRow::Patch(_, label) => {
+                    if mouse_row == Some(k) {
+                        self.fb.fill(0, y, SIDE_W - 1, ROW, rgb(30, 30, 30));
+                    }
+                    let room = ((SIDE_W - 28) / CW) as usize;
+                    let len = label.chars().count();
+                    let t: String = if len > room { label.chars().take(room.saturating_sub(1)).chain(std::iter::once('…')).collect() } else { label.clone() };
+                    self.font.text(&mut self.fb, 20, tyy, &t, FG, 1);
+                }
+            }
+        }
+        if self.files.xrows.is_empty() {
+            self.font.text(&mut self.fb, 8, y0 + HEAD + 4, "(no rpd examples, no Pd found)", DIM, 1);
+        }
+    }
+
     /// The search field (header row SEARCH_ROW), with `status` (match count) at its right.
     fn draw_search(&mut self, status: &str) {
         let y = self.top() + SEARCH_ROW * ROW;
@@ -697,12 +878,17 @@ impl Gui {
         self.fb.fill(bx, y + 2, bw, bh, rgb(22, 22, 22));
         self.fb.rect(bx, y + 2, bw, bh, if typing { SEL } else if hot { FG } else { rgb(60, 60, 60) }, 1);
         let ty = y + (ROW - LH) / 2;
-        let q = if self.files.tab == Tab::Objects { self.files.oquery.clone() } else { self.files.query.clone() };
+        let q = self.files.query().to_string();
         let clear = !q.is_empty();
         let right = if clear { 2 * CW + 4 } else { 0 } + if status.is_empty() { 0 } else { (status.chars().count() as i32 + 1) * CW };
         let room = ((bw - 12 - right) / CW).max(1) as usize;
         if q.is_empty() && !typing {
-            self.font.text(&mut self.fb, bx + 6, ty, if self.files.tab == Tab::Objects { "search objects" } else { "search files" }, DIM, 1);
+            let hint = match self.files.tab {
+                Tab::Objects => "search objects",
+                Tab::Examples => "search examples",
+                Tab::Files => "search files",
+            };
+            self.font.text(&mut self.fb, bx + 6, ty, hint, DIM, 1);
         } else {
             let n = q.chars().count();
             let shown: String = if n + 1 > room { q.chars().skip(n + 1 - room).collect() } else { q.clone() };
@@ -754,7 +940,16 @@ impl Gui {
                 self.files.search_changed();
             }
             Keycode::Return | Keycode::KpEnter => {
-                if self.files.tab == Tab::Objects {
+                if self.files.tab == Tab::Examples {
+                    let first = self.files.xrows().iter().find_map(|r| match r {
+                        XRow::Patch(p, _) => Some(p.clone()),
+                        _ => None,
+                    });
+                    if let Some(p) = first {
+                        self.files.typing = false;
+                        self.open(e, &p);
+                    }
+                } else if self.files.tab == Tab::Objects {
                     let first = self.files.orows().iter().find_map(|r| match r {
                         ORow::Class(n) => Some(n.clone()),
                         _ => None,
@@ -787,6 +982,9 @@ impl Gui {
         self.fb.fill(SIDE_W - 1, y0, 1, bottom - y0, BAR_LINE);
         if self.files.tab == Tab::Objects {
             return self.draw_objects();
+        }
+        if self.files.tab == Tab::Examples {
+            return self.draw_examples();
         }
         let ty = |row: i32| y0 + row * ROW + (ROW - LH) / 2;
         // header: title, rate; folder

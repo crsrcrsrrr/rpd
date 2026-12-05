@@ -13,6 +13,7 @@ rm -rf "$W/stage" && mkdir -p "$S" "$W/dist"
 cp "$W/target/x86_64-pc-windows-gnu/release/rpd.exe" "$S/"
 cp "$W/dl/sdl/SDL2-2.32.10/x86_64-w64-mingw32/bin/SDL2.dll" "$S/"
 cp /usr/share/fonts/TTF/liberation/LiberationMono-Regular.ttf "$S/"
+mkdir -p "$S/examples" && cp "$W/../examples/"*.pd "$S/examples/"
 sed 's/$/\r/' "$W/README-windows.txt" > "$S/README-windows.txt"
 sed 's/$/\r/' /usr/share/licenses/GPL-3 > "$S/COPYING.txt"
 {

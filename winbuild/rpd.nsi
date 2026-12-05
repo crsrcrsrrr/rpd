@@ -63,6 +63,9 @@ Section "rpd (required)" SecCore
   File "${STAGE}\README-windows.txt"
   File "${STAGE}\COPYING.txt"
   File "${STAGE}\LICENSES.txt"
+  SetOutPath "$INSTDIR\examples"
+  File "${STAGE}\examples\*.pd"
+  SetOutPath "$INSTDIR"
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
   WriteRegStr HKLM "Software\${APP}" "InstallDir" "$INSTDIR"
@@ -125,6 +128,8 @@ Section "Uninstall"
   Delete "$INSTDIR\COPYING.txt"
   Delete "$INSTDIR\LICENSES.txt"
   Delete "$INSTDIR\uninstall.exe"
+  Delete "$INSTDIR\examples\*.pd"
+  RMDir "$INSTDIR\examples"
   RMDir "$INSTDIR"
 
   Delete "$SMPROGRAMS\rpd\rpd.lnk"

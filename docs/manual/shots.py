@@ -14,7 +14,7 @@ OUT = os.path.join(HERE, "build", "shots")
 W, H = 1280, 800
 
 # window coordinates of the top bar's buttons (right-aligned, at 1280 px wide)
-BTN = {"run": (31, 10), "files": (85, 10), "obj": (130, 10), "insp": (171, 10),
+BTN = {"run": (31, 10), "files": (85, 10), "obj": (130, 10), "examples": (186, 10), "insp": (245, 10),
        "route": (855, 10), "grid": (900, 10), "io": (937, 10), "hist": (975, 10),
        "ctrl": (1016, 10), "scope": (1060, 10), "map": (1101, 10), "split": (1142, 10),
        "dsp": (1190, 10), "f1": (1243, 10)}
@@ -47,6 +47,7 @@ SHOTS = {
     "files_search": ("demo.pd", [], ["key ctrl+shift+F", "wait 2", "click 100 77", "type a", "wait 15"], (0, 0, 420, 300)),
     "files_drop": ("demo.pd", [], ["key ctrl+shift+F", "wait 2", "click 80 126", "wait 2", "click 60 32",
                                    "drag 200 149 700 420", "wait 10"], None),
+    "examples": ("demo.pd", [], [btn("examples"), "wait 3"], (0, 22, 620, 640)),
     "obj_search": ("demo.pd", [], ["key ctrl+shift+O", "wait 2", "click 100 77", "type osc", "wait 3"], (0, 0, 420, 260)),
     "afile_range": ("demo.pd", [], ["drag 470 150 610 150", "wait 2"], (400, 50, 700, 230)),
     "split": ("demo.pd", [], [click("split"), "wait 3", "click 190 261", "wait 5"], None),

@@ -290,6 +290,7 @@ def build():
                  ["corner triangle", "hides / shows the top bar", ""],
                  ["RUN / EDIT", "the mode: run (use the patch) or edit (change it)", "`Ctrl+E`"],
                  ["FILES / OBJ", "the sidebar: file browser, object list", "`Ctrl+Shift+F` / `O`"],
+                 ["EXAMPLES", "the sidebar: example patches (can be hidden in the settings)", ""],
                  ["INSP", "the inspector (properties of the selected box)", "`Ctrl+I`"],
                  ["patch name, x", "the open patch; click x to close it; `Ctrl+Tab` switches patches", ""],
                  ["path chips", "subpatches you are in; click a parent to go back up", ""],
@@ -394,12 +395,18 @@ def build():
           PageBreak()]
 
     # ------------------------------------------------------------- 8 obj, afile
-    s += [H1("8  The object list and [afile~]"),
+    s += [H1("8  Objects, examples and [afile~]"),
           H2("OBJ: every object"),
           P("`Ctrl+Shift+O` lists every object class rpd knows, grouped as GUI, control and signal. Click one to place "
             "it; the ? opens its help patch (from an installed Pd). The search field filters the list: the exact "
             "name first, then names that start with what you typed; `Enter` places the first match."),
           fig("obj_search", "Typing \"osc\": osc~ comes first.", 0.6),
+          H2("EXAMPLES"),
+          P("EXAMPLES in the top bar lists example patches: rpd's own (shipped next to the program), then the "
+            "example folders of an installed Pd (control, audio, data structures, stuff). Click one to open it. "
+            "The search field filters by name and group, and `Enter` opens the first match. The tab can be "
+            "hidden in the settings (DISPLAY, examples tab)."),
+          fig("examples", "The EXAMPLES tab: rpd's examples, then Pd's.", 0.5),
           H2("[afile~]: a sound file player"),
           P("[afile~ <i>file</i> <i>folder</i>] is rpd's own object (not in Pd). It plays any format the browser reads, "
             "with one signal outlet per channel and a control outlet on the right. In the patch it's drawn as a "
@@ -438,7 +445,7 @@ def build():
           fig("split", "The demo patch with [pd voice] open on the right."),
           H2("Settings"),
           P("`Ctrl+,` (or I/O) opens the settings. <b>DISPLAY</b>: high DPI drawing, and the three editor helpers, "
-            "each on by default: ghost snap, hover previews and cord flashes. <b>AUDIO</b>: the audio API, devices, "
+            "each on by default: ghost snap, hover previews and cord flashes, and whether the EXAMPLES tab shows. <b>AUDIO</b>: the audio API, devices, "
             "sample rate, buffer and channels. <b>MIDI</b>: the ports to connect. Apply (or Return) reopens the "
             "devices while the patch keeps running; Save makes the settings the defaults. Display settings apply "
             "and save at once."),

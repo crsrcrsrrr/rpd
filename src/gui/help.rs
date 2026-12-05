@@ -160,7 +160,7 @@ const HELP_NAMES: &[(&str, &str)] = &[
 ];
 
 /// Pd's installations: $RPD_PD_DIR (or $PD_DIR) first, then the usual places.
-fn pd_dirs() -> Vec<PathBuf> {
+pub(super) fn pd_dirs() -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = ["RPD_PD_DIR", "PD_DIR"].iter().filter_map(|k| std::env::var_os(k)).map(PathBuf::from).collect();
     for d in ["/usr/lib/pd", "/usr/local/lib/pd", "/usr/lib/puredata", "/usr/local/lib/puredata", "/opt/homebrew/lib/pd", "/Applications/Pd.app/Contents/Resources"] {
         v.push(PathBuf::from(d));

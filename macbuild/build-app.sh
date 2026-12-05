@@ -23,6 +23,7 @@ FONT=${RPD_FONT:-$M/fonts/LiberationMono-Regular.ttf}
 cp "$FONT" "$APP/Contents/Resources/"
 cp LICENSE "$APP/Contents/Resources/LICENSE.txt"
 cp "$M/README-macos.txt" "$APP/Contents/Resources/"
+mkdir -p "$APP/Contents/Resources/examples" && cp examples/*.pd "$APP/Contents/Resources/examples/"
 # no non-system libraries may remain (SDL2 is linked in)
 if otool -L "$APP/Contents/MacOS/rpd" | tail -n +2 | grep -vE '^\s*(/usr/lib/|/System/)'; then
   echo "error: rpd links libraries outside the system" >&2

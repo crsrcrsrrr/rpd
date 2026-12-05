@@ -128,6 +128,13 @@ enum VKind {
     Knob,
 }
 
+/// A button on the top bar's left side.
+#[derive(Clone, Copy)]
+enum LeftBtn {
+    Tab(browser::Tab),
+    Insp,
+}
+
 #[derive(Clone, Copy)]
 enum BarBtn {
     Dsp,
@@ -367,6 +374,8 @@ pub struct Gui {
     previews_on: bool,
     /// control cords glow when they carry a message; gui.conf "flashes on|off"
     flashes_on: bool,
+    /// the EXAMPLES tab in the top bar; gui.conf "examples on|off"
+    examples_on: bool,
     /// while drawing an IEM box: its background as changed at run time
     iem_bg: Option<Color>,
     /// history panel shown
@@ -661,6 +670,7 @@ impl Gui {
             snap_on: Self::conf_get("snap").as_deref() != Some("off"),
             previews_on: Self::conf_get("previews").as_deref() != Some("off"),
             flashes_on: Self::conf_get("flashes").as_deref() != Some("off"),
+            examples_on: Self::conf_get("examples").as_deref() != Some("off"),
             iem_bg: None,
             hist: false,
             hist_tags: vec![],
@@ -2315,13 +2325,14 @@ impl Gui {
             } else {
                 self.save(e, None);
             }
-        } else if m.0 >= 62 && m.0 < 110 {
-            self.sidebar(e, browser::Tab::Files);
-        } else if m.0 >= 114 && m.0 < 148 {
-            self.sidebar(e, browser::Tab::Objects);
-        } else if m.0 >= 152 && m.0 < 192 {
-            self.insp_commit(e);
-            self.insp = !self.insp;
+        } else if let Some((.., what)) = self.left_tabs().into_iter().find(|t| m.0 >= t.0 && m.0 < t.0 + t.1) {
+            match what {
+                LeftBtn::Tab(t) => self.sidebar(e, t),
+                LeftBtn::Insp => {
+                    self.insp_commit(e);
+                    self.insp = !self.insp;
+                }
+            }
         } else if m.0 < 60 {
             self.set_edit(e, !self.edit);
         }
@@ -3271,6 +3282,34 @@ impl Gui {
         Self::conf_set("snap", if self.snap_on { "on" } else { "off" });
     }
 
+    /// The EXAMPLES tab on / off (saved in gui.conf).
+    pub(super) fn toggle_examples(&mut self) {
+        self.examples_on = !self.examples_on;
+        if !self.examples_on && self.files.open && self.files.tab == browser::Tab::Examples {
+            self.files.open = false;
+        }
+        Self::conf_set("examples", if self.examples_on { "on" } else { "off" });
+    }
+
+    /// The top bar's left buttons after RUN/EDIT: (x, width, label, what).
+    fn left_tabs(&self) -> Vec<(i32, i32, &'static str, LeftBtn)> {
+        let mut items = vec![("FILES", LeftBtn::Tab(browser::Tab::Files)), ("OBJ", LeftBtn::Tab(browser::Tab::Objects))];
+        if self.examples_on {
+            items.push(("EXAMPLES", LeftBtn::Tab(browser::Tab::Examples)));
+        }
+        items.push(("INSP", LeftBtn::Insp));
+        let mut x = 62;
+        items
+            .into_iter()
+            .map(|(label, what)| {
+                let bw = label.len() as i32 * CW + 13;
+                let r = (x, bw, label, what);
+                x += bw + 4;
+                r
+            })
+            .collect()
+    }
+
     /// Cord flashes on / off (saved in gui.conf).
     pub(super) fn toggle_flashes(&mut self) {
         self.flashes_on = !self.flashes_on;
@@ -3818,12 +3857,11 @@ impl Gui {
         self.draw_bar_toggle();
         self.fb.fill(16, 3, 40, self.top() - 6, mc);
         self.font.text(&mut self.fb, 22, ty, mode, BADGE_TEXT, 1);
-        // FILES / OBJ: the sidebar's tabs
-        // FILES / OBJ: the sidebar's tabs; INSP: the inspector (it opens top left too)
-        for (x, bw, label, tab) in [(62, 48, "FILES", Some(browser::Tab::Files)), (114, 34, "OBJ", Some(browser::Tab::Objects)), (152, 40, "INSP", None)] {
-            let on = match tab {
-                Some(t) => self.files.open && self.files.tab == t,
-                None => self.insp,
+        // FILES / OBJ / EXAMPLES: the sidebar's tabs; INSP: the inspector (it opens top left too)
+        for (x, bw, label, what) in self.left_tabs() {
+            let on = match what {
+                LeftBtn::Tab(t) => self.files.open && self.files.tab == t,
+                LeftBtn::Insp => self.insp,
             };
             if on {
                 self.fb.fill(x, 3, bw, self.top() - 6, SEL);
@@ -3836,7 +3874,8 @@ impl Gui {
         let (btns, zx, dx) = self.bar_layout(e);
         let left_end = btns.first().map(|b| b.0).unwrap_or(zx) - BAR_GAP;
         let gx = left_end - gauges::GAUGES_W;
-        if gx - 65 >= 180 {
+        let crumbs_x = self.left_tabs().last().map(|t| t.0 + t.1 + 7).unwrap_or(199);
+        if gx - 65 >= crumbs_x - 19 {
             self.draw_crumbs(gx - 8, ty);
             self.draw_gauges(gx, e);
         } else {
@@ -3955,7 +3994,7 @@ impl Gui {
             .collect();
         self.crumbs.clear();
         self.close_x = None;
-        let mut x = 199;
+        let mut x = self.left_tabs().last().map(|t| t.0 + t.1 + 7).unwrap_or(199);
         let last = parts.len() - 1;
         for (k, (name, view)) in parts.into_iter().enumerate() {
             if k > 0 {

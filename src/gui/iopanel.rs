@@ -22,6 +22,7 @@ pub enum Row {
     Previews,
     /// control cords glow when a message passes (applies and saves at once)
     Flashes,
+    Examples,
     AudioOn,
     Api,
     OutDev,
@@ -125,7 +126,7 @@ impl Gui {
 
     fn io_rows(&self) -> Vec<Row> {
         let d = self.io.draft.as_ref().unwrap();
-        let mut r = vec![Row::Heading("DISPLAY"), Row::HiDpi, Row::Snap, Row::Previews, Row::Flashes, Row::Heading("AUDIO"), Row::AudioOn];
+        let mut r = vec![Row::Heading("DISPLAY"), Row::HiDpi, Row::Snap, Row::Previews, Row::Flashes, Row::Examples, Row::Heading("AUDIO"), Row::AudioOn];
         if self.io.scanning.is_some() {
             r.push(Row::Status("scanning devices and ports...".into()));
         }
@@ -195,6 +196,7 @@ impl Gui {
             Row::Snap => if self.snap_on { "on  (cords snap to inlets)" } else { "off" }.into(),
             Row::Previews => if self.previews_on { "on  (rest on a box / cord)" } else { "off" }.into(),
             Row::Flashes => if self.flashes_on { "on  (cords glow with messages)" } else { "off" }.into(),
+            Row::Examples => if self.examples_on { "on  (EXAMPLES in the top bar)" } else { "off" }.into(),
             _ => String::new(),
         }
     }
@@ -214,6 +216,7 @@ impl Gui {
             Row::Snap => "ghost snap",
             Row::Previews => "hover previews",
             Row::Flashes => "cord flashes",
+            Row::Examples => "examples tab",
             _ => "",
         }
     }
@@ -226,6 +229,7 @@ impl Gui {
             Row::Snap => return self.toggle_snap(),
             Row::Previews => return self.toggle_previews(),
             Row::Flashes => return self.toggle_flashes(),
+            Row::Examples => return self.toggle_examples(),
             _ => {}
         }
         let (x0, ..) = self.io.rect;
@@ -445,7 +449,7 @@ impl Gui {
                     let v: String = v.chars().take(cols).collect();
                     let vx = x0 + LABEL_W;
                     let numeric = matches!(row, Row::Buf | Row::OutCh | Row::InCh);
-                    let toggle = matches!(row, Row::AudioOn | Row::MidiOn | Row::HiDpi | Row::Snap | Row::Previews | Row::Flashes);
+                    let toggle = matches!(row, Row::AudioOn | Row::MidiOn | Row::HiDpi | Row::Snap | Row::Previews | Row::Flashes | Row::Examples);
                     if numeric {
                         self.fb.rect(vx - 4, y + 2, 80, ROW_H - 4, if editing.is_some() { SEL } else { BAR_LINE }, 1);
                         self.font.text(&mut self.fb, vx, ty, &v, if editing.is_some() { SEL } else { FG }, 1);
