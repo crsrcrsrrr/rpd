@@ -17,7 +17,7 @@ InstallDirRegKey HKLM "Software\${APP}" "InstallDir"
 RequestExecutionLevel admin
 BrandingText "rpd ${VERSION} -- Pure Data in Rust"
 
-VIProductVersion "${VERSION}.0"
+VIProductVersion "${VERNUM}.0"
 VIAddVersionKey "ProductName" "rpd"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "FileVersion" "${VERSION}"

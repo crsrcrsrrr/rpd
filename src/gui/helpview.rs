@@ -131,6 +131,8 @@ const ABOUT: &[(&str, &[&str])] = &[
             "hound  Ruud van Asseldonk  (Apache-2.0)",
             "rtrb  Stjepan Glavina, Matthias Geier  (MIT / Apache-2.0)",
             "ctrlc  Detegr and contributors  (MIT / Apache-2.0)",
+            "portable-pty  Wez Furlong  (MIT)  [term]",
+            "vt100  Jesse Luehrs  (MIT)  [term]",
             "FFmpeg  (Gem films and images)  the FFmpeg developers  (LGPL-2.1+)",
         ],
     ),

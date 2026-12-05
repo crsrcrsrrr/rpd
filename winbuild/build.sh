@@ -32,6 +32,7 @@ sed 's/$/\r/' /usr/share/licenses/GPL-3 > "$S/COPYING.txt"
   echo "ASIO is a trademark and software of Steinberg Media Technologies GmbH."
   echo
   echo "Rust crates: sdl2, fontdue, cpal, asio-sys, midir, symphonia, hound, rtrb, ctrlc,"
+  echo "portable-pty (Wez Furlong, MIT) and vt100 (Jesse Luehrs, MIT) for [term],"
   echo "and their dependencies (MIT / Apache-2.0 / zlib / MPL-2.0)."
   echo
   echo "------------------------------------------------------------------"
@@ -46,8 +47,8 @@ sed 's/$/\r/' /usr/share/licenses/GPL-3 > "$S/COPYING.txt"
   cat /usr/share/licenses/OFL-1.1
 } | sed 's/$/\r/' > "$S/LICENSES.txt"
 KB=$(du -sk "$S" | cut -f1)
-OUT="$W/dist/rpd-$VER-setup.exe"
-NSISDIR="$W/dl/nsis/bin/nsis-3.13" "$W/dl/nsis/inst/makensis" -V2 -DVERSION="$VER" -DSTAGE="$S" -DOUTFILE="$OUT" -DSIZE_KB="$KB" "$W/rpd.nsi"
+OUT="$W/dist/rpd-$VER-windows-x64-setup.exe"
+NSISDIR="$W/dl/nsis/bin/nsis-3.13" "$W/dl/nsis/inst/makensis" -V2 -DVERSION="$VER" -DVERNUM="${VER%%-*}" -DSTAGE="$S" -DOUTFILE="$OUT" -DSIZE_KB="$KB" "$W/rpd.nsi"
 rm -f "$W/dist/rpd-$VER-windows-x64.zip"
 (cd "$W/stage" && python3 -I -c "import shutil,sys;shutil.make_archive(sys.argv[1],'zip','.','rpd')" "$W/dist/rpd-$VER-windows-x64")
 ls -la "$W/dist"
