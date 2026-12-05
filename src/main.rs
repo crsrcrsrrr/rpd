@@ -11,6 +11,7 @@ mod objects;
 mod paths;
 mod patch;
 mod piece;
+mod piece_server;
 mod sound;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -126,6 +127,15 @@ fn parse_args() -> Result<Opts, String> {
     };
     // the editor's saved audio/MIDI settings are the defaults for live runs; flags override
     let all: Vec<String> = std::env::args().skip(1).collect();
+    // `rpd -pieceinfo <file.rpdp>`: its classes as "name<TAB>category<TAB>about" lines (for
+    // pieces/publish.sh, which writes the piece server's index)
+    if all.first().map(String::as_str) == Some("-pieceinfo") {
+        let Some(f) = all.get(1) else { return Err("-pieceinfo needs a .rpdp file".into()) };
+        for m in piece::probe_meta(std::path::Path::new(f))? {
+            println!("{}\t{}\t{}", m.name, m.category, m.about.replace(['\t', '\n'], " "));
+        }
+        std::process::exit(0);
+    }
     let offline = all.iter().any(|a| matches!(a.as_str(), "-batch" | "-render" | "-check" | "-noprefs" | "-listdev"));
     if !offline {
         if let Some(c) = io::IoSettings::load() {

@@ -23,6 +23,10 @@ pub(super) struct Pieces {
     report: Vec<String>,
     /// a remove waiting for its second click
     confirm: Option<PathBuf>,
+    /// the piece server's index, fetched when the window opens
+    fetch: Option<crate::piece_server::Fetch>,
+    /// the online pieces are in `list`
+    merged: bool,
 }
 
 enum Hit {
@@ -50,9 +54,51 @@ impl Gui {
     }
 
     fn pcs_rows(&mut self, e: &Engine) {
+        if self.pcs.fetch.is_none() {
+            let base = crate::piece_server::base(Self::conf_get("pieceserver"));
+            self.pcs.fetch = Some(crate::piece_server::Fetch::start(base));
+            self.pcs.merged = false;
+        }
+        let fetched = self.pcs.fetch.as_ref().is_some_and(|f| f.done());
+        if fetched && !self.pcs.merged {
+            self.pcs.list = None;
+        }
         if self.pcs.list.is_none() {
             let dir = self.docs.get(self.cur).and_then(|d| d.path.parent()).map(Path::to_path_buf);
-            self.pcs.list = Some(crate::piece::list(&e.w, dir.as_deref()));
+            let mut list = crate::piece::list(&e.w, dir.as_deref());
+            if fetched {
+                let f = self.pcs.fetch.clone().unwrap();
+                let res = f.result.lock().unwrap().clone().unwrap();
+                match res {
+                    // online pieces nobody has here yet (installed or in the catalog)
+                    Ok(remote) => {
+                        for r in remote {
+                            if list.iter().any(|x| x.name == r.name) {
+                                continue;
+                            }
+                            let cat = r.category.to_lowercase();
+                            let category = if rpd_piece::CATEGORIES.contains(&cat.as_str()) { cat } else { "etc".into() };
+                            let ver = if r.version.is_empty() { String::new() } else { format!(" {}", r.version) };
+                            list.push(Entry {
+                                name: r.name.clone(),
+                                category,
+                                about: format!("{} (online{})", r.about, ver),
+                                icon: None,
+                                path: PathBuf::from(crate::piece_server::url_of(&f.base, &r)),
+                                installed: false,
+                                error: None,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        if !self.pcs.merged {
+                            self.pcs_report(format!("piece server: {}", err));
+                        }
+                    }
+                }
+                self.pcs.merged = true;
+            }
+            self.pcs.list = Some(list);
         }
     }
 
@@ -118,6 +164,8 @@ impl Gui {
             Hit::Close | Hit::Outside => {
                 self.pieces = false;
                 self.pcs.confirm = None;
+                // the server is asked again next time the window opens
+                self.pcs.fetch = None;
             }
             Hit::Install(p) => {
                 self.pcs.confirm = None;
@@ -138,6 +186,12 @@ impl Gui {
             }
             Hit::Inside => self.pcs.confirm = None,
         }
+    }
+
+    /// The window opened or closed: the piece server is asked again when it opens.
+    pub(super) fn pcs_refresh(&mut self) {
+        self.pcs.list = None;
+        self.pcs.fetch = None;
     }
 
     fn pcs_report(&mut self, line: String) {
@@ -189,7 +243,8 @@ impl Gui {
 
     /// For redraws while an install runs.
     pub(super) fn pcs_signature(&self) -> u32 {
-        self.pcs.job.as_ref().map(|j| (j.progress.lock().unwrap().0 * 1000.0) as u32 + j.done() as u32).unwrap_or(0)
+        let fetched = self.pcs.fetch.as_ref().is_some_and(|f| f.done()) as u32 * 7919;
+        self.pcs.job.as_ref().map(|j| (j.progress.lock().unwrap().0 * 1000.0) as u32 + j.done() as u32).unwrap_or(0) + fetched
     }
 
     fn pcs_thumb(&mut self, en: &Entry, x: i32, y: i32) {
@@ -226,7 +281,11 @@ impl Gui {
         self.font.text(&mut self.fb, x + PAD, y + PAD, "PIECES", FG, 1);
         self.font.text(&mut self.fb, x + bw - 2 * CW - PAD, y + PAD, "x", FG, 1);
         let dest = crate::piece::install_dir().map(|d| d.display().to_string()).unwrap_or_default();
-        let hint = format!("drop a .rpdp or .zip on the window to install it into {}", dest);
+        let server = match &self.pcs.fetch {
+            Some(f) if !f.done() => " -- asking the piece server…",
+            _ => "",
+        };
+        let hint = format!("drop a .rpdp or .zip on the window to install it into {}{}", dest, server);
         let max = ((bw - 2 * PAD) / CW).max(4) as usize;
         let hint: String = if hint.chars().count() > max { hint.chars().take(max - 1).chain(Some('…')).collect() } else { hint };
         self.font.text(&mut self.fb, x + PAD, y + PAD + LH + 4, &hint, DIM, 1);
@@ -259,6 +318,7 @@ impl Gui {
                     let about = match &en.error {
                         Some(err) => format!("can't load: {}", err),
                         None if en.installed => en.about.clone(),
+                        None if crate::piece_server::is_url(&en.path) => en.about.clone(),
                         None => format!("{} (in the catalog)", en.about),
                     };
                     let max = ((lw - THUMB - 10 - 10 * CW) / CW).max(4) as usize;

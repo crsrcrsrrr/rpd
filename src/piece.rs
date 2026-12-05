@@ -119,6 +119,11 @@ pub fn find(w: &World, dir: &Path, paths: &[PathBuf], name: &str) -> bool {
 
 /// Load a library file once (later calls give the first answer): its classes, which become
 /// usable if `register` (catalog files are only read for the manager).
+/// The classes a piece file makes, without registering them.
+pub fn probe_meta(p: &Path) -> Result<Vec<Meta>, String> {
+    probe(p, false)
+}
+
 fn probe(p: &Path, register: bool) -> Result<Vec<Meta>, String> {
     if let Some(r) = reg(|r| r.files.get(p).cloned()) {
         return r;
@@ -530,6 +535,23 @@ pub fn start_install(files: Vec<PathBuf>) -> Job {
             let name = f.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
             let base = k as f32 / n;
             let step = |frac: f32, what: &str| *p.lock().unwrap() = (base + frac / n, format!("{} {}", what, name));
+            // an online piece: download it first
+            let local;
+            let f = if crate::piece_server::is_url(f) {
+                step(0.0, "downloading");
+                match crate::piece_server::fetch_piece(&f.to_string_lossy()) {
+                    Ok(p) => {
+                        local = p;
+                        &local
+                    }
+                    Err(e) => {
+                        r.lock().unwrap().push(format!("error: {}", e));
+                        continue;
+                    }
+                }
+            } else {
+                f
+            };
             step(0.0, "reading");
             let res = install_with(f, &step);
             let mut rep = r.lock().unwrap();
@@ -609,8 +631,29 @@ fn install_with(src: &Path, step: &dyn Fn(f32, &str)) -> Result<Vec<String>, Str
             let mut libs: Vec<(String, &[u8])> = vec![];
             let mut skipped = vec![];
             let mut pd = 0;
+            let mut runtime = 0;
             for (k, (path, body)) in files.iter().enumerate() {
                 step(0.3 + 0.6 * k as f32 / total, "installing");
+                // a runtime a piece needs (the browser's CEF): kept as a folder beside the pieces
+                if let Some(rel) = path.strip_prefix("cef/") {
+                    if rel.is_empty() || rel.ends_with('/') || rel.split('/').any(|c| c == "..") {
+                        continue;
+                    }
+                    let to = dest.join("cef").join(rel);
+                    if let Some(d) = to.parent() {
+                        std::fs::create_dir_all(d).map_err(|e| format!("{}: {}", d.display(), e))?;
+                    }
+                    put(&to, body)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if !rel.contains('.') || rel.ends_with(".so") || rel.contains(".so.") {
+                            let _ = std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755));
+                        }
+                    }
+                    runtime += 1;
+                    continue;
+                }
                 let base = path.rsplit('/').next().unwrap_or(path);
                 if base.is_empty() {
                     continue;
@@ -636,10 +679,13 @@ fn install_with(src: &Path, step: &dyn Fn(f32, &str)) -> Result<Vec<String>, Str
                 put(&dest.join(base), body)?;
                 done.insert(0, format!("installed {}", base));
             }
+            if runtime > 0 {
+                done.push(format!("installed the browser runtime ({} files) into {}", runtime, dest.join("cef").display()));
+            }
             if pd > 0 {
                 done.push(format!("installed {} .pd file{} into {}", pd, if pd == 1 { "" } else { "s" }, src.file_stem().unwrap_or_default().to_string_lossy()));
             }
-            if libs.is_empty() && pd == 0 {
+            if libs.is_empty() && pd == 0 && runtime == 0 {
                 return Err(if skipped.is_empty() {
                     format!("{}: no .rpdp or .pd inside", src.display())
                 } else {

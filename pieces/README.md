@@ -8,6 +8,8 @@ boxes. `PCS` in the editor's top bar opens the pieces manager.
 | `pieces/sdk` | the `rpd-piece` crate: the C interface rpd loads, and a Rust trait over it |
 | `pieces/browser` | `[browser~]`: a web page in a box, with its audio, messages and MIDI |
 | `pieces/install.sh` | builds the pieces in this repository and puts them in the catalog, `<config>/rpd/catalog` |
+| `pieces/publish.sh` | builds pieces and publishes them on the piece server |
+| `src/piece_server.rs` | rpd's side of the piece server: reading its index, downloading |
 | `src/piece.rs` | rpd's side: finding, loading and running pieces |
 | `src/gui/pieces.rs` | the pieces manager (PCS) |
 
@@ -20,6 +22,8 @@ thumbnail, the name and a line about the piece, and a button:
 - **+** installs a piece from the **catalog**: the pieces on offer, which patches can't use
   yet. The catalog is `pieces/` beside the rpd program (what a release ships) and
   `<config>/rpd/catalog` (where `pieces/install.sh` puts builds).
+  It also installs pieces from the **piece server** (online, see below): their line ends
+  with "(online <version>)", and **+** downloads them first.
 - **-** removes an installed piece. Click it twice.
 
 Drop a `.rpdp` or a `.zip` on the editor window to install it. From a `.zip`, rpd
@@ -32,6 +36,35 @@ installs:
 
 A progress bar and a report of what was done show at the bottom. Esc, `x` or a click
 outside closes the window.
+
+## The piece server
+
+Each time the manager opens, it asks the piece server which pieces it has for this
+computer's system, and lists the ones not here yet. The server is a folder on the web
+holding an index, `pieces.txt`, and the files it names. rpd's own is the `pieces` release
+of the rpd repository on GitHub:
+`https://github.com/crsrcrsrrr/rpd/releases/download/pieces`.
+
+`pieces.txt` has one line per piece and system, with tab-separated fields:
+
+    name  version  category  platform  file  about
+
+`platform` is `linux-x86_64`, `windows-x86_64`, `macos-aarch64` or `macos-x86_64`.
+`file` is a `.rpdp`, or a `.zip` holding the piece and its help files, relative to the
+index. Lines starting with `#` are comments.
+
+rpd downloads with the system's `curl`, which Linux, macOS and Windows 10 and later have.
+Downloads are kept in `<cache>/rpd/downloads`.
+
+To use another server, set `RPD_PIECE_SERVER` to its URL, or put a line
+`pieceserver <url>` in `<config>/rpd/gui.conf`. A `file://` URL works too.
+
+To publish, run `pieces/publish.sh` on each system. It builds the pieces for that system,
+packs each into `<crate>-<platform>.zip` with its help files, and uploads them with the
+updated index (it keeps the other systems' lines). It needs `gh`, logged in.
+`pieces/publish.sh --local DIR` writes the server folder to `DIR` instead, for testing
+(`RPD_PIECE_SERVER=file://DIR rpd`) or for hosting it on your own web server. Name the
+crates to publish only some: `pieces/publish.sh field`.
 
 ## Using pieces
 

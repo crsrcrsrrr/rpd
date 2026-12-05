@@ -2951,8 +2951,8 @@ impl Gui {
                 BarBtn::Route => self.routing = !self.routing,
                 BarBtn::Pieces => {
                     self.pieces = !self.pieces;
-                    // read the pieces again each time it opens
-                    self.pcs.list = None;
+                    // read the pieces (and the piece server) again each time it opens
+                    self.pcs_refresh();
                 }
                 BarBtn::Grid => self.grid = !self.grid,
                 BarBtn::Io => self.io_toggle(),
@@ -3339,6 +3339,7 @@ impl Gui {
         }
         if self.pieces && k == Keycode::Escape {
             self.pieces = false;
+            self.pcs_refresh();
             self.dirty = true;
             return;
         }
