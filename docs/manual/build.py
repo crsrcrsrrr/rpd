@@ -23,7 +23,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 SHOTS = os.path.join(HERE, "build", "shots")
 CROPS = os.path.join(HERE, "build", "crops")
 OUT = os.path.join(HERE, "build", "rpd-manual.pdf")
-VERSION = "0.1.0-beta.6"
+VERSION = "0.1.0-beta.7"
 
 # fonts: DejaVu Sans for text, Liberation Mono (rpd's own font) for keys and code
 FONT_DIRS = ["/usr/share/fonts/TTF", "/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/TTF/liberation",
@@ -568,8 +568,46 @@ def build():
                  ["Gem media", "ffmpeg", "ffmpeg on PATH", "ffmpeg (Homebrew)"]], [0.16, 0.28, 0.26, 0.30]),
           FrameBreak()]
 
-    # ------------------------------------------------------------- 14 architecture
-    s += [H1("14  Program architecture"),
+    # ------------------------------------------------------------- 14 pieces
+    s += [H1("14  Pieces: extensions"),
+          P("A <b>piece</b> is rpd's equivalent of a Pd external: a shared library with the extension `.rpdp` "
+            "that adds classes of boxes. The source includes `[browser~]`, a web page in a box with its audio, "
+            "messages and MIDI; build it with `pieces/install.sh` (it needs Chromium, Chrome, Edge or Brave)."),
+          H2("The pieces manager"),
+          P("`PCS` in the top bar opens the manager: pieces grouped by category (audio, abstraction, system, "
+            "multimedia, development, electronics, etc), each with a thumbnail, its name and a line about it. "
+            "<b>+</b> installs a piece from the catalog, the pieces on offer (`pieces/` beside rpd, and "
+            "`&lt;config&gt;/rpd/catalog`); patches can't use them until then. <b>-</b> removes one (click twice)."),
+          P("Drop a `.rpdp` or a `.zip` on the window to install it. A `.zip` installs every `.rpdp` in it "
+            "built for this system, and puts its `.pd` files in an abstraction pack, "
+            "`&lt;config&gt;/rpd/pieces/&lt;zip name&gt;`, which rpd searches for abstractions."),
+          P("The first time a box names a class rpd doesn't have, rpd looks for `&lt;name&gt;.rpdp`, and for "
+            "`&lt;name&gt;/&lt;name&gt;.rpdp`, in the patch's folder, the declared and global paths and "
+            "`&lt;config&gt;/rpd/pieces`, where the manager installs. Pieces are tried before abstractions, as Pd tries externals "
+            "first. A library is loaded once and all its classes become available. If a file won't load, the "
+            "console says why."),
+          P("A piece is native code running inside rpd with your permissions: install only pieces you trust."),
+          H2("Writing a piece"),
+          P("In Rust, depend on the `rpd-piece` crate (`pieces/sdk`), build a `cdylib`, implement the `Piece` "
+            "trait and name your types in `export!`; `CATEGORY`, `ABOUT` and `icon()` describe it to the manager. Then copy the library to `&lt;config&gt;/rpd/pieces/&lt;name&gt;.rpdp`. "
+            "Other languages use the C interface: export `rpd_piece_library`, returning a list of classes, each "
+            "a name and its functions (new, free, shape, msg, tick, dsp, perform, view, event, ui, bar) plus category, about and icon. A piece built for another "
+            "interface version is refused; the manager shows it as \"can't load\"."),
+          KeepTogether([table([["Method", "Called"],
+                 ["`new`, `shape`", "when the box is made; its inlets and outlets, signal ones first"],
+                 ["`msg`", "for each message, with Pd's selectors"],
+                 ["`tick`", "every scheduler tick, if asked for"],
+                 ["`dsp`, `perform`", "when audio starts; every block"],
+                 ["`view`, `event`", "a picture drawn as the box; mouse, keys, menu picks and pastes from the editor"],
+                 ["`ui`", "requests to the editor: show a menu, copy, paste"],
+                 ["`bar`", "a navigation bar above the view: back, forward, reload, an address"]], [0.3, 0.7])]),
+          P("Pieces follow rpd's coding style: behave like Pd, comment why, never panic on bad input, keep "
+            "`perform` free of allocation, locks and I/O, start nothing heavy in batch runs, and clean up when "
+            "the box is deleted. `pieces/README.md` has the full guide, with an example and the style rules."),
+          FrameBreak()]
+
+    # ------------------------------------------------------------- 15 architecture
+    s += [H1("15  Program architecture"),
           P("rpd is one Rust program of about 37,000 lines. It contains no Pd C code: the engine reimplements Pd's "
             "model (objects, messages, logical time, the DSP chain) from Pd's documented behaviour and sources, and "
             "the test suite runs each test patch in real Pd 0.57 and in rpd to compare the printed output and the "
@@ -653,6 +691,7 @@ def build():
                  ["src/gem/", "10,101", "Gem objects, the GL renderer, media via ffmpeg"],
                  ["src/io.rs, jackio.rs", "553", "audio and MIDI settings, scanning, rpd's JACK client"],
                  ["src/sound.rs", "370", "decoding sound files for the browser, conversion to WAV"],
+                 ["src/piece.rs, pieces/", "", "pieces: loading .rpdp libraries; the SDK and the pieces in this repository"],
                  ["src/paths.rs", "60", "per-platform folders (XDG, ~/Library, %APPDATA%)"],
                  ["tests/", "", "gen.py writes the test patches; compare.py runs Pd and rpd and compares"],
                  ["winbuild/, macbuild/", "", "the Windows cross-build (zig, NSIS) and the macOS app (GitHub Actions)"]],
