@@ -31,7 +31,7 @@ fn unit_of(a: &[Atom], i: usize) -> f64 {
     }
 }
 
-fn parse_unit(amount: f32, unit: &str) -> f64 {
+pub(super) fn parse_unit(amount: f32, unit: &str) -> f64 {
     let amount = if amount <= 0.0 { 1.0 } else { amount as f64 };
     let base = match unit {
         u if u.starts_with("ms") || u == "msec" || u == "millisecond" => 1.0,

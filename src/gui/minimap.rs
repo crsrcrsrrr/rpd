@@ -11,7 +11,7 @@ impl Gui {
     /// The visible part of the canvas, in patch coordinates.
     pub(super) fn view_rect(&self) -> (i32, i32, i32, i32) {
         let s = self.cv().scroll;
-        let w = self.fb.w;
+        let w = self.pane_right() - self.left();
         let h = self.fb.h - self.top() - self.con_h();
         (s.0, s.1, (w / self.z).max(1), (h / self.z).max(1))
     }

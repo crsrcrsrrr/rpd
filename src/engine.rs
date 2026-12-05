@@ -10,6 +10,18 @@ use std::rc::Rc;
 pub type ObjId = usize;
 pub type CanvasId = usize;
 
+/// Multichannel behaviour of a signal object.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Mc {
+    /// One-channel only: a multichannel input is an error (Pd: "can't take multichannel inputs").
+    No,
+    /// Runs channel by channel (stateless per-sample objects): every outlet gets the largest
+    /// input channel count and narrower inputs are reused cyclically, as Pd's binops do.
+    Wrap,
+    /// The object handles channels itself (`out_chans`, `DspCx::ich`/`och`).
+    Custom,
+}
+
 /// Something an object asks the engine to do after its method returns.
 pub enum Out {
     Outlet(usize, Msg),
@@ -18,6 +30,8 @@ pub enum Out {
     Repeat,
     /// Print an error in sequence with the messages around it.
     Error(String),
+    /// Deliver straight to an object's inlet (Gem's frame clock calling each [gemhead]).
+    Deliver(ObjId, usize, Msg),
 }
 
 pub trait Obj {
@@ -35,6 +49,16 @@ pub trait Obj {
         0.0
     }
     fn msg(&mut self, inlet: usize, m: &Msg, cx: &mut Cx);
+    /// How multichannel signal inputs are handled (Pd's CLASS_MULTICHANNEL).
+    fn mc(&self) -> Mc {
+        Mc::No
+    }
+    /// For `Mc::Custom`: channel count of each signal outlet, given the channel count of
+    /// each signal inlet (1 for an unconnected one).  `perform` then sees inlet/outlet i as
+    /// `chans[i]` blocks of `n` samples back to back (see `DspCx::ich`/`och`).
+    fn out_chans(&self, _ins: &[usize], _w: &World) -> Vec<usize> {
+        vec![1; self.sig_outlets()]
+    }
     /// A message arriving through a bound receive name.
     fn receive(&mut self, m: &Msg, cx: &mut Cx) {
         self.msg(0, m, cx)
@@ -68,11 +92,23 @@ pub trait Obj {
     /// Current displayed value of a GUI object (atom boxes, IEM GUIs), for the editor.
     fn gui_value(&self) -> Option<Vec<Atom>> {
         None
+    }    /// For the editor to read an object's own state (afile~'s waveform).
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
     }
 }
 
 /// When Some, post/error lines are also collected here (for the editor's console).  Global,
 /// not per thread: the engine posts from its own thread while the editor reads.
+/// Live runs (audio / editor): slow file reads ([soundfiler] read, [afile~]) decode on
+/// their own thread and finish a few ticks later, so the audio never waits on them.  Off
+/// for batch / render / check runs, which keep Pd's synchronous reads (and match it).
+pub static BG_LOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn bg_load() -> bool {
+    BG_LOAD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub static CONSOLE: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
 
 fn console_push(s: String) {
@@ -152,11 +188,26 @@ pub struct World {
     pub scope_len: usize,
     pub scope_pos: usize,
     pub scope_on: bool,
+    /// per output channel: peak level with a ~300 ms fall, for the editor's VU
+    pub out_peak: Vec<f32>,
     /// while an abstraction's parent is being saved: state lists sent to [savestate]
     pub savestate_buf: Option<Vec<Vec<Atom>>>,
     /// (object, outlet) of each message sent along cords since the editor last looked, so
     /// it can light those cords up; None when no editor is watching
     pub cord_log: Option<Vec<(ObjId, usize)>>,
+    /// the editor's control monitor: (time ms, "MIDI"/"OSC", text), newest last; None when off
+    pub ctl_log: Option<std::collections::VecDeque<(f64, &'static str, String)>>,
+    /// the last message out of each outlet with cords, with its time and how many went
+    /// (kept while the editor runs, for hovering a cord)
+    pub cord_last: HashMap<(ObjId, usize), (Msg, f64, u64)>,
+    /// a signal outlet the editor is looking at, and its recent samples (a ring)
+    pub tap: Option<(ObjId, usize)>,
+    /// Gem: the window, the frame being recorded, what the editor's renderer shows
+    pub gem: crate::gem::GemWorld,
+    pub tap_buf: Vec<f32>,
+    pub tap_pos: usize,
+    /// MIDI clock ticks seen (time ms), for the monitor's tempo
+    pub midi_clock: std::collections::VecDeque<f64>,
     /// a sound file the editor's browser is auditioning, mixed into the output after
     /// the patch (DSP on or off)
     pub preview: Option<Preview>,
@@ -208,8 +259,16 @@ impl World {
             scope_len: 4096,
             scope_pos: 0,
             scope_on: false,
+            out_peak: vec![],
             savestate_buf: None,
             cord_log: None,
+            ctl_log: None,
+            cord_last: HashMap::new(),
+            tap: None,
+            gem: Default::default(),
+            tap_buf: vec![0.0; 2048],
+            tap_pos: 0,
+            midi_clock: Default::default(),
             preview: None,
         }
     }
@@ -244,6 +303,16 @@ impl World {
     }
     pub fn value(&mut self, name: &Sym) -> Rc<Cell<f32>> {
         self.values.entry(name.clone()).or_insert_with(|| Rc::new(Cell::new(0.0))).clone()
+    }
+    /// Add a line to the control monitor (when it is on).
+    pub fn ctl_push(&mut self, kind: &'static str, text: String) {
+        let t = self.time;
+        if let Some(l) = &mut self.ctl_log {
+            l.push_back((t, kind, text));
+            while l.len() > 500 {
+                l.pop_front();
+            }
+        }
     }
     pub fn block_ms(&self) -> f64 {
         self.n as f64 * 1000.0 / self.sr
@@ -324,6 +393,9 @@ pub struct DspCx<'a> {
     pub me: ObjId,
     pub n: usize,
     pub msgs: &'a mut Vec<(ObjId, Out)>,
+    /// Channel count of each signal inlet / outlet (all 1 unless the object is `Mc::Custom`).
+    pub ich: &'a [usize],
+    pub och: &'a [usize],
 }
 
 impl<'a> DspCx<'a> {
@@ -375,15 +447,29 @@ pub enum Item {
 
 enum InSrc {
     Scalar,
+    /// Sample offsets in `outbufs` of the sources summed into this inlet (same channel count).
     Bufs(Vec<usize>),
 }
 
 struct Step {
     id: ObjId,
     ins: Vec<InSrc>,
+    ich: Vec<usize>,
+    och: Vec<usize>,
     out_base: usize,
+    /// Total output samples (sum of och * n).
+    out_len: usize,
     nout: usize,
+    mode: Mc,
+    /// A one-channel object fed a multichannel signal: outputs silence.
+    skip: bool,
     canvas: CanvasId,
+}
+impl Step {
+    /// Sample offset of outlet `k` in `outbufs`.
+    fn out_off(&self, k: usize, n: usize) -> usize {
+        self.out_base + self.och[..k].iter().sum::<usize>() * n
+    }
 }
 
 #[derive(Default)]
@@ -391,6 +477,8 @@ struct Chain {
     steps: Vec<Step>,
     outbufs: Vec<f32>,
     scratch: Vec<f32>,
+    wrap_in: Vec<f32>,
+    wrap_out: Vec<f32>,
     switches: Vec<(ObjId, CanvasId)>,
 }
 
@@ -554,6 +642,10 @@ impl Engine {
             }
         }
         self.tickers.retain(|t| *t != id);
+        self.w.cord_last.retain(|(o, _), _| *o != id);
+        if self.w.tap.is_some_and(|t| t.0 == id) {
+            self.w.tap = None;
+        }
         let c = self.info[id].canvas;
         self.canvases[c].objs.retain(|x| *x != id);
         self.canvases[c].items.retain(|x| *x != Item::Obj(id));
@@ -678,6 +770,11 @@ impl Engine {
                                 if log.len() < 8192 {
                                     log.push((id, k));
                                 }
+                                let t = self.w.time;
+                                let ent = self.w.cord_last.entry((id, k)).or_insert_with(|| (m.clone(), t, 0));
+                                ent.0 = m.clone();
+                                ent.1 = t;
+                                ent.2 += 1;
                             }
                         }
                         for j in 0..n {
@@ -687,6 +784,7 @@ impl Engine {
                     }
                     Out::Send(name, m) => self.send(&name, m),
                     Out::Error(s) => self.w.error(&s),
+                    Out::Deliver(t, i, m) => self.deliver(t, i, m),
                     Out::Repeat => {
                         repeat = true;
                         break;
@@ -713,6 +811,24 @@ impl Engine {
         }
     }
 
+    /// Gem window input (mouse, keys, resize) to [gemmouse] / [gemkeyboard] / [gemkeyname] /
+    /// [gemwin], and errors from the renderer to the console.
+    fn gem_input(&mut self) {
+        for e in std::mem::take(&mut self.w.gem.errors) {
+            self.w.error(&e);
+        }
+        let evs = std::mem::take(&mut self.w.gem.input);
+        for ev in evs {
+            if let crate::gem::Ev::Dimen(w, h) = ev {
+                self.w.gem.real = (w, h);
+            }
+            let m = ev.to_msg();
+            for id in self.w.gem.listeners.clone() {
+                self.deliver(id, 0, m.clone());
+            }
+        }
+    }
+
     /// Send a message to a receive name (like `; name msg` in a message box).
     pub fn send(&mut self, name: &str, m: Msg) {
         let m = m.normalize();
@@ -720,10 +836,21 @@ impl Engine {
             self.pd_message(&m);
             return;
         }
+        // a [value] name is bound too (Pd's vcommon): it takes floats
+        let val = self.w.values.get(name).cloned();
+        if let Some(c) = &val {
+            if m.is("float") {
+                c.set(m.arg_f(0));
+            } else {
+                self.w.error(&format!("value: no method for '{}'", m.sel));
+            }
+        }
         let ids = match self.w.receivers.get(name) {
             Some(v) => v.clone(),
             None => {
-                self.w.error(&format!("{}: no such object ", name));
+                if val.is_none() {
+                    self.w.error(&format!("{}: no such object ", name));
+                }
                 return;
             }
         };
@@ -816,6 +943,7 @@ impl Engine {
         }
         self.w.receivers.retain(|_, v| !v.is_empty());
         self.tickers.retain(|t| !objs.contains(t));
+        self.w.cord_last.retain(|(id, _), _| !objs.contains(id));
         self.canvases[canvas].alive = false;
         self.w.dsp_dirty = true;
     }
@@ -824,9 +952,27 @@ impl Engine {
 
     /// Advance one block: run tickers, fire due clocks, compute DSP.
     pub fn tick(&mut self) {
+        if !self.w.gem.input.is_empty() || !self.w.gem.errors.is_empty() {
+            self.gem_input();
+        }
         let tickers = self.tickers.clone();
         for id in tickers {
             self.call(id, |o, cx| o.tick(cx));
+        }
+        if self.w.ctl_log.is_some() && !self.w.midi_in.is_empty() {
+            let evs = std::mem::take(&mut self.w.midi_in);
+            for m in &evs {
+                if m.first() == Some(&0xf8) {
+                    let t = self.w.time;
+                    self.w.midi_clock.push_back(t);
+                    while self.w.midi_clock.len() > 97 {
+                        self.w.midi_clock.pop_front();
+                    }
+                } else if let Some(t) = midi_text(m) {
+                    self.w.ctl_push("MIDI", t);
+                }
+            }
+            self.w.midi_in = evs;
         }
         self.w.midi_in.clear();
         let next_samples = self.w.samples + self.w.n as u64;
@@ -854,6 +1000,9 @@ impl Engine {
                 self.build_chain();
             }
             self.run_chain();
+            if self.w.tap.is_some() {
+                self.capture_tap();
+            }
             if self.w.scope_on {
                 self.capture_scope();
             }
@@ -862,6 +1011,20 @@ impl Engine {
         }
         if self.w.preview.is_some() {
             self.mix_preview();
+        }
+        self.meter();
+    }
+
+    fn meter(&mut self) {
+        let (n, nout) = (self.w.n, self.w.nout);
+        if self.w.out_peak.len() != nout {
+            self.w.out_peak = vec![0.0; nout];
+        }
+        let fall = (-(n as f64) / self.w.sr / 0.3).exp() as f32;
+        for c in 0..nout {
+            let blk = self.w.dac.get(c * n..(c + 1) * n).map(|b| b.iter().fold(0f32, |m, x| m.max(x.abs()))).unwrap_or(0.0);
+            let p = &mut self.w.out_peak[c];
+            *p = blk.max(*p * fall);
         }
     }
 
@@ -890,6 +1053,20 @@ impl Engine {
     // ---------------------------------------------------------------- DSP
 
     /// Append this block's dac~ output to the scope history.
+    /// Copy this block of the tapped signal outlet into the tap ring.
+    fn capture_tap(&mut self) {
+        let Some((id, k)) = self.w.tap else { return };
+        let n = self.w.n;
+        let Some(step) = self.chain.steps.iter().find(|s| s.id == id && k < s.nout) else { return };
+        let base = step.out_off(k, n);
+        let len = self.w.tap_buf.len();
+        for i in 0..n {
+            let v = self.chain.outbufs.get(base + i).copied().unwrap_or(0.0);
+            self.w.tap_buf[(self.w.tap_pos + i) % len] = v;
+        }
+        self.w.tap_pos = (self.w.tap_pos + n) % len;
+    }
+
     fn capture_scope(&mut self) {
         let (n, len, nout) = (self.w.n, self.w.scope_len, self.w.nout);
         if self.w.scope.len() != len * nout {
@@ -953,28 +1130,64 @@ impl Engine {
             let names: Vec<&str> = looped.iter().map(|&i| &*self.info[i].name).collect();
             self.w.error(&format!("DSP loop detected (some tilde objects not scheduled): {}", names.join(", ")));
         }
-        // allocate output buffers
-        let mut buf_of = vec![0usize; nobj];
-        let mut nbufs = 0;
-        for &u in &order {
-            buf_of[u] = nbufs;
-            nbufs += self.info[u].sig_out;
+        // channel counts and output buffers, in schedule order (sources come first)
+        let mut pos = vec![usize::MAX; nobj];
+        for (i, &u) in order.iter().enumerate() {
+            pos[u] = i;
         }
+        let mut out_at: Vec<Vec<(usize, usize)>> = vec![vec![]; nobj]; // (offset, nchans) per outlet
+        let mut total = 0usize;
         let mut steps = Vec::new();
-        let mut switches = Vec::new();
+        let (mut max_in, mut max_win, mut max_wout) = (0usize, 0usize, 0usize);
         for &u in &order {
-            let ins = sources[u]
-                .iter()
-                .map(|s| {
-                    if s.is_empty() {
-                        InSrc::Scalar
-                    } else {
-                        InSrc::Bufs(s.iter().map(|&(src, k)| buf_of[src] + k).collect())
+            let mut ins = vec![];
+            let mut ich = vec![];
+            for srcs in sources[u].iter_mut() {
+                srcs.sort_by_key(|&(src, _)| pos[src]);
+                let mut acc: Vec<usize> = vec![];
+                let mut nch = 1;
+                for &(src, k) in srcs.iter() {
+                    let Some(&(off, c)) = out_at[src].get(k) else { continue };
+                    if !acc.is_empty() && c != nch {
+                        self.w.error(&format!("{}: incompatible signal inputs ({}x{} vs. {}x{})", self.info[src].name, c, n, nch, n));
+                        acc.clear();
                     }
-                })
-                .collect();
-            steps.push(Step { id: u, ins, out_base: buf_of[u] * n, nout: self.info[u].sig_out, canvas: self.info[u].canvas });
+                    acc.push(off);
+                    nch = c;
+                }
+                ich.push(nch);
+                ins.push(if acc.is_empty() { InSrc::Scalar } else { InSrc::Bufs(acc) });
+            }
+            let nout = self.info[u].sig_out;
+            let obj = self.objs[u].as_ref().unwrap();
+            let mode = obj.mc();
+            let multi = ich.iter().any(|&c| c != 1);
+            let skip = mode == Mc::No && multi;
+            if skip {
+                self.w.error(&format!("object {} can't take multichannel inputs", self.info[u].name));
+            }
+            let mut och = match mode {
+                Mc::Custom => obj.out_chans(&ich, &self.w),
+                Mc::Wrap => vec![ich.iter().copied().max().unwrap_or(1); nout],
+                Mc::No => vec![1; nout],
+            };
+            och.resize(nout, 1);
+            och.iter_mut().for_each(|c| *c = (*c).max(1));
+            let base = total;
+            let mut off = base;
+            for &c in &och {
+                out_at[u].push((off, c));
+                off += c * n;
+            }
+            total = off;
+            max_in = max_in.max(ich.iter().sum::<usize>());
+            if mode == Mc::Wrap {
+                max_win = max_win.max(ich.len());
+                max_wout = max_wout.max(nout);
+            }
+            steps.push(Step { id: u, ins, ich, och, out_base: base, out_len: off - base, nout, mode, skip, canvas: self.info[u].canvas });
         }
+        let mut switches = Vec::new();
         for i in 0..nobj {
             if let Some(o) = &self.objs[i] {
                 if o.switch_state().is_some() {
@@ -982,8 +1195,14 @@ impl Engine {
                 }
             }
         }
-        let maxin = order.iter().map(|&u| self.info[u].sig_in).max().unwrap_or(0);
-        self.chain = Chain { steps, outbufs: vec![0.0; nbufs * n], scratch: vec![0.0; maxin * n], switches };
+        self.chain = Chain {
+            steps,
+            outbufs: vec![0.0; total],
+            scratch: vec![0.0; max_in * n],
+            wrap_in: vec![0.0; max_win * n],
+            wrap_out: vec![0.0; max_wout * n],
+            switches,
+        };
         for &u in &order {
             if let Some(o) = self.objs[u].as_mut() {
                 o.dsp_start(&mut self.w);
@@ -1109,33 +1328,54 @@ impl Engine {
         for si in 0..nsteps {
             let step = &self.chain.steps[si];
             let id = step.id;
-            if !off.is_empty() && !self.canvas_on(step.canvas, &off) {
-                let base = step.out_base;
-                let len = step.nout * n;
+            if (!off.is_empty() && !self.canvas_on(step.canvas, &off)) || step.skip {
+                let (base, len) = (step.out_base, step.out_len);
                 self.chain.outbufs[base..base + len].iter_mut().for_each(|x| *x = 0.0);
                 continue;
             }
-            let chain = &mut self.chain;
-            let step = &chain.steps[si];
+            let Chain { steps, outbufs, scratch, wrap_in, wrap_out, .. } = &mut self.chain;
+            let step = &steps[si];
+            let mut at = 0;
             for (i, src) in step.ins.iter().enumerate() {
-                let dst = &mut chain.scratch[i * n..(i + 1) * n];
+                let len = step.ich[i] * n;
+                let dst = &mut scratch[at..at + len];
+                at += len;
                 match src {
                     InSrc::Scalar => dst.fill(self.info[id].scalars[i]),
                     InSrc::Bufs(b) => {
-                        dst.copy_from_slice(&chain.outbufs[b[0] * n..(b[0] + 1) * n]);
+                        dst.copy_from_slice(&outbufs[b[0]..b[0] + len]);
                         for &bi in &b[1..] {
-                            for (d, s) in dst.iter_mut().zip(&chain.outbufs[bi * n..(bi + 1) * n]) {
+                            for (d, s) in dst.iter_mut().zip(&outbufs[bi..bi + len]) {
                                 *d += *s;
                             }
                         }
                     }
                 }
             }
-            let nin = step.ins.len();
-            let (base, len) = (step.out_base, step.nout * n);
-            if let Some(obj) = self.objs[id].as_mut() {
-                let mut dcx = DspCx { w: &mut self.w, me: id, n, msgs: &mut msgs };
-                obj.perform(&chain.scratch[..nin * n], &mut chain.outbufs[base..base + len], &mut dcx);
+            let (base, len) = (step.out_base, step.out_len);
+            let Some(obj) = self.objs[id].as_mut() else { continue };
+            let nch = step.och.first().copied().unwrap_or(1);
+            if step.mode == Mc::Wrap && step.ich.iter().any(|&c| c > 1) {
+                // run once per channel; inlet i's channel c is c % ich[i]
+                let (nin, nout) = (step.ich.len(), step.nout);
+                let ones = [1usize; 16];
+                for c in 0..nch {
+                    let mut at = 0;
+                    for i in 0..nin {
+                        let ci = c % step.ich[i];
+                        wrap_in[i * n..(i + 1) * n].copy_from_slice(&scratch[at + ci * n..at + (ci + 1) * n]);
+                        at += step.ich[i] * n;
+                    }
+                    let mut dcx = DspCx { w: &mut self.w, me: id, n, msgs: &mut msgs, ich: &ones[..nin.min(16)], och: &ones[..nout.min(16)] };
+                    obj.perform(&wrap_in[..nin * n], &mut wrap_out[..nout * n], &mut dcx);
+                    for k in 0..nout {
+                        let o = base + (k * nch + c) * n;
+                        outbufs[o..o + n].copy_from_slice(&wrap_out[k * n..(k + 1) * n]);
+                    }
+                }
+            } else {
+                let mut dcx = DspCx { w: &mut self.w, me: id, n, msgs: &mut msgs, ich: &step.ich, och: &step.och };
+                obj.perform(&scratch[..at], &mut outbufs[base..base + len], &mut dcx);
             }
         }
         for (id, o) in msgs.drain(..) {
@@ -1201,4 +1441,30 @@ impl Engine {
         }
         out
     }
+}
+
+/// A MIDI message as monitor text ("ch 1  note 60  vel 100"); None for active sensing.
+pub fn midi_text(m: &[u8]) -> Option<String> {
+    let st = *m.first()?;
+    let d = |k: usize| m.get(k).copied().unwrap_or(0) as i32;
+    let ch = (st & 15) + 1;
+    Some(match st & 0xf0 {
+        0x80 => format!("ch {:<2} note off {:>3}  vel {}", ch, d(1), d(2)),
+        0x90 if d(2) == 0 => format!("ch {:<2} note off {:>3}", ch, d(1)),
+        0x90 => format!("ch {:<2} note {:>3}  vel {}", ch, d(1), d(2)),
+        0xa0 => format!("ch {:<2} poly at {:>3}  {}", ch, d(1), d(2)),
+        0xb0 => format!("ch {:<2} cc {:>3}  {}", ch, d(1), d(2)),
+        0xc0 => format!("ch {:<2} program {}", ch, d(1)),
+        0xd0 => format!("ch {:<2} touch {}", ch, d(1)),
+        0xe0 => format!("ch {:<2} bend {}", ch, (d(1) | d(2) << 7) - 8192),
+        _ => match st {
+            0xf0 => format!("sysex {} bytes", m.len()),
+            0xfa => "start".into(),
+            0xfb => "continue".into(),
+            0xfc => "stop".into(),
+            0xf2 => format!("song position {}", d(1) | d(2) << 7),
+            0xfe => return None,
+            _ => m.iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" "),
+        },
+    })
 }

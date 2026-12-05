@@ -1,0 +1,33 @@
+#!/usr/bin/env python3
+# rustc's windows-gnu linker / cc for build scripts, through zig's bundled mingw-w64.
+# zig supplies the C runtime and libgcc pieces itself, so drop rustc's names for them;
+# -lgcc_eh becomes zig's libunwind; -lfoo found as libfoo.dll.a / libfoo.a in a -L dir
+# is passed as that file (zig's -Bdynamic lookup only accepts .dll otherwise).
+import sys, os
+drop = {"-lgcc_s", "-l:libpthread.a", "-lgcc", "-lmsvcrt", "-lmingwex", "-lmingw32",
+        "-Wl,--disable-auto-image-base", "-fno-use-linker-plugin", "-nodefaultlibs",
+        "-Wl,-Bdynamic", "-Wl,-Bstatic"}
+a = [x for x in sys.argv[1:] if x not in drop and not x.startswith("--target=")]
+dirs = []
+for i, x in enumerate(a):
+    if x == "-L" and i + 1 < len(a):
+        dirs.append(a[i + 1])
+    elif x.startswith("-L") and len(x) > 2:
+        dirs.append(x[2:])
+def find(n):
+    for d in dirs:
+        for f in ("lib%s.dll.a" % n, "lib%s.a" % n, "%s.lib" % n):
+            p = os.path.join(d, f)
+            if os.path.isfile(p):
+                return p
+    return None
+out = []
+for x in a:
+    if x == "-lgcc_eh":
+        out.append("-lunwind")
+    elif x.startswith("-l") and not x.startswith("-l:"):
+        p = find(x[2:])
+        out.append(p if p else x)
+    else:
+        out.append(x)
+os.execvp("zig", ["zig", "cc", "-target", "x86_64-windows-gnu"] + out)

@@ -12,7 +12,7 @@ pub fn register(r: &mut HashMap<&'static str, Ctor>) {
             _ => "handle".to_string(),
         };
         const KNOWN: &[&str] = &[
-            "which", "glob", "isdirectory", "isfile", "size", "delete", "mkdir", "splitext", "splitname", "join", "split", "copy", "move", "cwd", "patchpath",
+            "which", "glob", "isdirectory", "isfile", "size", "delete", "mkdir", "splitext", "splitname", "join", "split", "copy", "move", "cwd", "patchpath", "stat", "normalize", "isabsolute",
         ];
         if !KNOWN.contains(&sub.as_str()) {
             return Err(format!("file {}: not implemented", sub));
@@ -31,8 +31,8 @@ struct File {
 
 fn expand_home(s: &str) -> String {
     if let Some(rest) = s.strip_prefix('~') {
-        if let Ok(h) = std::env::var("HOME") {
-            return format!("{}{}", h, rest);
+        if let Some(h) = crate::paths::home() {
+            return format!("{}{}", h.display(), rest);
         }
     }
     s.to_string()
@@ -236,6 +236,27 @@ impl Obj for File {
                 }
                 cx.outsym(0, sym(&s));
             }
+            "isabsolute" => {
+                let p = expand_home(&arg);
+                cx.outf(0, (p.starts_with('/') || p.starts_with('~')) as i32 as f32);
+            }
+            "normalize" => {
+                let mut notes = vec![];
+                let (check, out) = normalize(&expand_home(&arg).replace('\\', "/"), &mut notes);
+                for n in notes {
+                    cx.post(&n);
+                }
+                cx.outf(1, check as f32);
+                cx.outsym(0, sym(&out));
+            }
+            "stat" => match stat(&expand_home(&arg)) {
+                Some(v) => {
+                    for (sel, args) in v {
+                        cx.out(0, Msg::anything(sel, args));
+                    }
+                }
+                None => cx.outb(1),
+            },
             "split" => {
                 let p = arg.replace('\\', "/");
                 let mut parts: Vec<Atom> = vec![];
@@ -253,4 +274,233 @@ impl Obj for File {
             _ => {}
         }
     }
+}
+
+/// Pd's do_checkpathname: 1 (and a note) if a component would be a problem on Windows
+/// (Pd only warns on other systems), else 0.
+fn check_component(p: &str, notes: &mut Vec<String>) -> i32 {
+    if let Some(c) = p.chars().find(|&c| matches!(c, ':' | '\\' | '<' | '>' | '|' | '"' | '?' | '*') || (c as u32) < 32) {
+        let ill = if c == ':' || c == '\\' { "reserved" } else { "illegal" };
+        notes.push(format!("cross-platform issue: the path \"{}\" contains the character '{}', which is {} on MSW.", p, c, ill));
+        return 1;
+    }
+    let b = p.as_bytes();
+    if b.len() >= 3 && p.is_char_boundary(3) {
+        let up = p[..3].to_ascii_uppercase();
+        let after = |i: usize| b.get(i).is_none_or(|&c| c == b'.');
+        if ["AUX", "CON", "NUL", "PRN"].contains(&up.as_str()) && after(3) {
+            notes.push(format!("cross-platform issue: the path \"{}\" contains the name '{}' which is reserved on MSW.", p, up));
+            return 1;
+        }
+        if ["COM", "LPT"].contains(&up.as_str()) && b.get(3).is_some_and(|c| (b'1'..=b'9').contains(c)) && after(4) {
+            notes.push(format!("cross-platform issue: the path \"{}\" contains the name '{}[1-9]' which is reserved on MSW.", p, up));
+            return 1;
+        }
+    }
+    0
+}
+
+/// [file normalize] (x_file.c file_normalize_symbol): (check level, normalized path).
+fn normalize(path: &str, notes: &mut Vec<String>) -> (i32, String) {
+    let isabs = path.starts_with('/') || path.starts_with('~');
+    let isabs_n = isabs as usize;
+    // do_splitpath
+    let mut parts: Vec<Option<String>> = vec![];
+    if path.starts_with('/') {
+        parts.push(Some("/".into()));
+    }
+    let trimmed_end = path.ends_with('/');
+    parts.extend(path.split('/').filter(|x| !x.is_empty()).map(|x| Some(x.to_string())));
+    let suffix = trimmed_end || path.is_empty();
+    // (Pd's isabs for "~..." is set but there's no "/" element; it skips element 0 all the same)
+    for p in parts.iter_mut().skip(isabs_n) {
+        if p.as_deref() == Some(".") {
+            *p = None;
+        }
+    }
+    loop {
+        let mut changed = false;
+        let mut last: Option<usize> = None;
+        for i in isabs_n..parts.len() {
+            let Some(s) = parts[i].clone() else { continue };
+            if s == ".." {
+                if let Some(l) = last {
+                    parts[l] = None;
+                    parts[i] = None;
+                    changed = true;
+                }
+                last = None;
+            } else {
+                last = Some(i);
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    if isabs {
+        for i in isabs_n..parts.len() {
+            match parts[i].as_deref() {
+                None => continue,
+                Some("..") => parts[i] = None,
+                _ => break,
+            }
+        }
+    }
+    // do_joinpath
+    let mut buf = String::new();
+    let mut need_sep = false;
+    for p in parts.iter().flatten() {
+        if p.is_empty() {
+            continue;
+        }
+        if p.ends_with('/') {
+            need_sep = false;
+        }
+        if need_sep {
+            buf.push('/');
+        }
+        need_sep = true;
+        buf.push_str(p);
+    }
+    if suffix {
+        buf.push('/');
+    }
+    while buf.contains("//") {
+        buf = buf.replace("//", "/");
+    }
+    let check = parts.iter().flatten().map(|p| check_component(p, notes)).max().unwrap_or(0);
+    let out = if !buf.is_empty() {
+        if !isabs && buf == "/" {
+            "./".to_string()
+        } else {
+            buf
+        }
+    } else if suffix {
+        "./".into()
+    } else {
+        ".".into()
+    };
+    (check, out)
+}
+
+#[cfg(unix)]
+#[repr(C)]
+struct Tm {
+    sec: i32,
+    min: i32,
+    hour: i32,
+    mday: i32,
+    mon: i32,
+    year: i32,
+    wday: i32,
+    yday: i32,
+    isdst: i32,
+    gmtoff: std::ffi::c_long,
+    zone: *const std::ffi::c_char,
+}
+#[cfg(unix)]
+extern "C" {
+    fn access(path: *const std::ffi::c_char, mode: i32) -> i32;
+    fn geteuid() -> u32;
+    fn localtime_r(t: *const i64, tm: *mut Tm) -> *mut Tm;
+}
+
+/// [file stat] (x_file.c file_stat_symbol): the messages it outputs, or None on failure.
+#[cfg(unix)]
+fn stat(path: &str) -> Option<Vec<(&'static str, Vec<Atom>)>> {
+    use std::os::unix::fs::MetadataExt;
+    let md = std::fs::metadata(path).ok()?;
+    let is_link = std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false);
+    let c = std::ffi::CString::new(path).ok()?;
+    let acc = |m: i32| (unsafe { access(c.as_ptr(), m) } == 0) as i32 as f32;
+    let (r, w, x) = (acc(4), acc(2), acc(1));
+    let owned = (unsafe { geteuid() } == md.uid()) as i32 as f32;
+    let fmt = md.mode() & 0o170000;
+    let size = match fmt {
+        0o100000 | 0o120000 => md.size() as i32 as f32,
+        0o040000 => 0.0,
+        _ => -1.0,
+    };
+    let ty = match fmt {
+        0o100000 => "file",
+        0o040000 => "directory",
+        0o060000 => "blockdevice",
+        0o020000 => "characterdevice",
+        0o010000 => "pipe",
+        0o120000 => "symlink",
+        0o140000 => "socket",
+        _ => "unknown",
+    };
+    let f = |v: f32| vec![Atom::F(v)];
+    let time = |t: i64| -> Vec<Atom> {
+        let mut tm: Tm = unsafe { std::mem::zeroed() };
+        unsafe { localtime_r(&t, &mut tm) };
+        [tm.year + 1900, tm.mon + 1, tm.mday, tm.hour, tm.min, tm.sec, tm.isdst].iter().map(|v| Atom::F(*v as f32)).collect()
+    };
+    Some(vec![
+        ("size", f(size)),
+        ("readable", f(r)),
+        ("writable", f(w)),
+        ("executable", f(x)),
+        ("owned", f(owned)),
+        ("isfile", f(md.is_file() as i32 as f32)),
+        ("isdirectory", f(md.is_dir() as i32 as f32)),
+        ("issymlink", f(is_link as i32 as f32)),
+        ("uid", f(md.uid() as i32 as f32)),
+        ("gid", f(md.gid() as i32 as f32)),
+        ("permissions", f((md.mode() & 0o777) as f32)),
+        ("type", vec![Atom::S(sym(ty))]),
+        ("atime", time(md.atime())),
+        ("mtime", time(md.mtime())),
+    ])
+}
+
+/// [file stat] on Windows, as Pd there reports it (_stat): no owners, permissions from
+/// the read-only flag, times in local time.
+#[cfg(windows)]
+fn stat(path: &str) -> Option<Vec<(&'static str, Vec<Atom>)>> {
+    #[repr(C)]
+    struct Tm([i32; 9]); // sec min hour mday mon year wday yday isdst
+    extern "C" {
+        fn _localtime64_s(tm: *mut Tm, t: *const i64) -> i32;
+    }
+    let md = std::fs::metadata(path).ok()?;
+    let is_link = std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false);
+    let ro = md.permissions().readonly();
+    let exe = md.is_dir()
+        || std::path::Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| ["exe", "com", "bat", "cmd"].contains(&e.to_ascii_lowercase().as_str()));
+    let (r, w, x) = (1.0, (!ro) as i32 as f32, exe as i32 as f32);
+    let size = if md.is_file() { md.len() as i32 as f32 } else if md.is_dir() { 0.0 } else { -1.0 };
+    let ty = if is_link { "symlink" } else if md.is_file() { "file" } else if md.is_dir() { "directory" } else { "unknown" };
+    let mut perm = 0o444 | if ro { 0 } else { 0o222 };
+    if exe {
+        perm |= 0o111;
+    }
+    let f = |v: f32| vec![Atom::F(v)];
+    let secs = |t: std::io::Result<std::time::SystemTime>| -> i64 {
+        t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0)
+    };
+    let time = |t: i64| -> Vec<Atom> {
+        let mut tm = Tm([0; 9]);
+        unsafe { _localtime64_s(&mut tm, &t) };
+        let v = tm.0;
+        [v[5] + 1900, v[4] + 1, v[3], v[2], v[1], v[0], v[8]].iter().map(|v| Atom::F(*v as f32)).collect()
+    };
+    Some(vec![
+        ("size", f(size)),
+        ("readable", f(r)),
+        ("writable", f(w)),
+        ("executable", f(x)),
+        ("owned", f(1.0)),
+        ("isfile", f(md.is_file() as i32 as f32)),
+        ("isdirectory", f(md.is_dir() as i32 as f32)),
+        ("issymlink", f(is_link as i32 as f32)),
+        ("uid", f(0.0)),
+        ("gid", f(0.0)),
+        ("permissions", f(perm as f32)),
+        ("type", vec![Atom::S(sym(ty))]),
+        ("atime", time(secs(md.accessed()))),
+        ("mtime", time(secs(md.modified()))),
+    ])
 }

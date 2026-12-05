@@ -305,15 +305,24 @@ fn ago(t: u64) -> String {
 
 impl Gui {
     fn panel_x(&self) -> i32 {
-        self.fb.w - PANEL_W
+        self.area_right() - PANEL_W
+    }
+
+    /// Where the panel ends: clear above the scope when that shows, else the console.
+    fn hist_bottom(&self) -> i32 {
+        let b = self.fb.h - self.con_h();
+        match self.scope_rect() {
+            Some((_, y, ..)) => (y - 8).min(b),
+            None => b,
+        }
     }
 
     pub(super) fn in_history(&self, m: (i32, i32)) -> bool {
-        self.hist && m.0 >= self.panel_x() && m.1 >= self.top() && m.1 < self.fb.h - self.con_h()
+        self.hist && m.0 >= self.panel_x() && m.1 >= self.top() && m.1 < self.hist_bottom()
     }
 
     fn rows(&self) -> i32 {
-        ((self.fb.h - self.con_h() - self.top() - 2 * ROW_H - 8) / ROW_H).max(1)
+        ((self.hist_bottom() - self.top() - 2 * ROW_H - 8) / ROW_H).max(1)
     }
 
     /// The current patch as history text.
@@ -436,7 +445,7 @@ impl Gui {
     pub(super) fn draw_history(&mut self) {
         let x0 = self.panel_x();
         let y0 = self.top();
-        let h = self.fb.h - self.con_h() - self.top();
+        let h = self.hist_bottom() - self.top();
         self.fb.fill(x0, y0, PANEL_W, h, CON_BG);
         self.fb.fill(x0, y0, 1, h, BAR_LINE);
         let ty = y0 + 3;

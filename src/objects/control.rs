@@ -933,6 +933,9 @@ impl Obj for Outlet {
 /// [inlet~]: signal passes through; non-float messages go out the right outlet.
 pub struct InletSig;
 impl Obj for InletSig {
+    fn mc(&self) -> Mc {
+        Mc::Wrap
+    }
     fn ninlets(&self) -> usize {
         1
     }
@@ -954,6 +957,9 @@ impl Obj for InletSig {
 }
 pub struct OutletSig;
 impl Obj for OutletSig {
+    fn mc(&self) -> Mc {
+        Mc::Wrap
+    }
     fn ninlets(&self) -> usize {
         1
     }

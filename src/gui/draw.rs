@@ -9,11 +9,18 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> Color {
     0xff00_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32
 }
 
+/// The framebuffer.  Drawing calls take logical coordinates (`w` x `h`); the pixels are
+/// `s` times as many each way (`pw` x `ph`): s = 2 on high-DPI screens, where everything is
+/// drawn at twice the resolution (text rasterized at the bigger size, so it stays sharp).
 pub struct Fb {
     pub w: i32,
     pub h: i32,
+    /// physical size and scale
+    pub pw: i32,
+    pub ph: i32,
+    pub s: i32,
     pub px: Vec<u32>,
-    /// clip rectangle x0, y0, x1, y1 (exclusive)
+    /// clip rectangle x0, y0, x1, y1 (exclusive), physical
     clip: (i32, i32, i32, i32),
 }
 
@@ -27,20 +34,33 @@ fn mix(dst: u32, src: u32, a: u32) -> u32 {
 }
 
 impl Fb {
-    pub fn new(w: i32, h: i32) -> Fb {
-        Fb { w, h, px: vec![0; (w * h).max(1) as usize], clip: (0, 0, w, h) }
+    pub fn new(pw: i32, ph: i32) -> Fb {
+        let mut f = Fb { w: 0, h: 0, pw: 0, ph: 0, s: 1, px: vec![], clip: (0, 0, 0, 0) };
+        f.resize(pw, ph, 1);
+        f
     }
-    pub fn resize(&mut self, w: i32, h: i32) {
-        self.w = w;
-        self.h = h;
-        self.px = vec![0; (w * h).max(1) as usize];
-        self.clip = (0, 0, w, h);
+    /// `pw` x `ph` pixels at scale `s`.
+    pub fn resize(&mut self, pw: i32, ph: i32, s: i32) {
+        let s = s.max(1);
+        self.s = s;
+        self.pw = pw.max(1);
+        self.ph = ph.max(1);
+        self.w = self.pw / s;
+        self.h = self.ph / s;
+        self.px = vec![0; (self.pw * self.ph) as usize];
+        self.clip = (0, 0, self.pw, self.ph);
     }
     pub fn set_clip(&mut self, x: i32, y: i32, w: i32, h: i32) {
-        self.clip = (x.max(0), y.max(0), (x + w).min(self.w), (y + h).min(self.h));
+        let s = self.s;
+        self.clip = ((x * s).max(0), (y * s).max(0), ((x + w) * s).min(self.pw), ((y + h) * s).min(self.ph));
     }
     pub fn no_clip(&mut self) {
-        self.clip = (0, 0, self.w, self.h);
+        self.clip = (0, 0, self.pw, self.ph);
+    }
+    /// A logical point (pixel centres at integers) in physical pixels.
+    #[inline]
+    fn pt(&self, v: f32) -> f32 {
+        v * self.s as f32 + (self.s - 1) as f32 / 2.0
     }
     pub fn bytes(&self) -> &[u8] {
         // SAFETY: u32 slice reinterpreted as bytes, same allocation and length * 4
@@ -56,10 +76,29 @@ impl Fb {
         if x < x0 || y < y0 || x >= x1 || y >= y1 || a <= 0 {
             return;
         }
-        let i = (y * self.w + x) as usize;
+        let i = (y * self.pw + x) as usize;
         self.px[i] = if a >= 256 { c } else { mix(self.px[i], c, a as u32) };
     }
+    /// Draw an ARGB image (`sw` x `sh`) scaled into the logical rectangle (nearest pixel).
+    pub fn blit(&mut self, x: i32, y: i32, w: i32, h: i32, src: &[u32], sw: usize, sh: usize) {
+        let s = self.s;
+        let (x, y, w, h) = (x * s, y * s, w * s, h * s);
+        if w <= 0 || h <= 0 || sw == 0 || sh == 0 || src.len() < sw * sh {
+            return;
+        }
+        let (cx0, cy0, cx1, cy1) = self.clip;
+        for yy in y.max(cy0)..(y + h).min(cy1) {
+            let sy = ((yy - y) as usize * sh / h as usize).min(sh - 1);
+            let row = (yy * self.pw) as usize;
+            for xx in x.max(cx0)..(x + w).min(cx1) {
+                let sx = ((xx - x) as usize * sw / w as usize).min(sw - 1);
+                self.px[row + xx as usize] = src[sy * sw + sx];
+            }
+        }
+    }
     pub fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, c: Color) {
+        let s = self.s;
+        let (x, y, w, h) = (x * s, y * s, w * s, h * s);
         let (cx0, cy0, cx1, cy1) = self.clip;
         let (x0, y0) = (x.max(cx0), y.max(cy0));
         let (x1, y1) = ((x + w).min(cx1), (y + h).min(cy1));
@@ -67,11 +106,13 @@ impl Fb {
             return;
         }
         for yy in y0..y1 {
-            let row = (yy * self.w) as usize;
+            let row = (yy * self.pw) as usize;
             self.px[row + x0 as usize..row + x1 as usize].fill(c);
         }
     }
     pub fn fill_alpha(&mut self, x: i32, y: i32, w: i32, h: i32, c: Color, a: f32) {
+        let s = self.s;
+        let (x, y, w, h) = (x * s, y * s, w * s, h * s);
         let (cx0, cy0, cx1, cy1) = self.clip;
         for yy in y.max(cy0)..(y + h).min(cy1) {
             for xx in x.max(cx0)..(x + w).min(cx1) {
@@ -106,6 +147,34 @@ impl Fb {
             i += 2 * d;
         }
     }
+    /// A dashed outline whose dashes run around the rectangle (clockwise), shifted by
+    /// `phase` pixels: animate `phase` for "marching ants".
+    #[allow(clippy::too_many_arguments)]
+    pub fn marching_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: Color, t: i32, phase: i32) {
+        let d = 4 * t;
+        let on = |u: i32| (u - phase).rem_euclid(2 * d) < d;
+        // top, right, bottom (right to left), left (bottom to top): one continuous path
+        for k in 0..w {
+            if on(k) {
+                self.fill(x + k, y, 1, t, c);
+            }
+        }
+        for k in 0..h {
+            if on(w + k) {
+                self.fill(x + w - t, y + k, t, 1, c);
+            }
+        }
+        for k in 0..w {
+            if on(w + h + k) {
+                self.fill(x + w - 1 - k, y + h - t, 1, t, c);
+            }
+        }
+        for k in 0..h {
+            if on(2 * w + h + k) {
+                self.fill(x, y + h - 1 - k, t, 1, c);
+            }
+        }
+    }
     /// Antialiased line of width `wd` between pixel centres.
     pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, c: Color, wd: f32) {
         self.line_alpha(x0, y0, x1, y1, c, wd, 1.0);
@@ -113,6 +182,7 @@ impl Fb {
     /// The same, `alpha` opaque.
     #[allow(clippy::too_many_arguments)]
     pub fn line_alpha(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, c: Color, wd: f32, alpha: f32) {
+        let (x0, y0, x1, y1, wd) = (self.pt(x0), self.pt(y0), self.pt(x1), self.pt(y1), wd * self.s as f32);
         let (dx, dy) = (x1 - x0, y1 - y0);
         let hw = wd / 2.0;
         if dx.abs() < 1e-3 && dy.abs() < 1e-3 {
@@ -150,6 +220,9 @@ impl Fb {
     /// coverage-weighted edges, or outlined with 1 px lines.
     pub fn diamond(&mut self, cx: f32, cy: f32, hw: f32, hh: f32, c: Color, filled: bool) {
         if filled {
+            // edges, not pixel centres: scale plainly
+            let k = self.s as f32;
+            let (cx, cy, hw, hh) = (cx * k, cy * k, hw * k, hh * k);
             for row in (cy - hh).floor() as i32..(cy + hh).ceil() as i32 {
                 let yy = row as f32 + 0.5;
                 let half = hw * (1.0 - (yy - cy).abs() / hh);
@@ -173,6 +246,8 @@ impl Fb {
         }
     }
     pub fn circle(&mut self, cx: f32, cy: f32, r: f32, c: Color, filled: bool, wd: f32) {
+        let k = self.s as f32;
+        let (cx, cy, r, wd) = (self.pt(cx), self.pt(cy), r * k, wd * k);
         let ext = r + wd + 1.0;
         for y in (cy - ext).floor() as i32..=(cy + ext).ceil() as i32 {
             for x in (cx - ext).floor() as i32..=(cx + ext).ceil() as i32 {
@@ -204,7 +279,23 @@ pub const LH: i32 = 16;
 
 impl Font {
     pub fn load() -> Result<Font, String> {
-        let mut path = FONT_PATHS.iter().map(|p| p.to_string()).find(|p| std::path::Path::new(p).is_file());
+        // next to the program first (the Windows build ships the font there), then the system
+        let mut cands: Vec<String> = vec![];
+        if let Some(d) = crate::paths::exe_dir() {
+            for f in ["LiberationMono-Regular.ttf", "fonts/LiberationMono-Regular.ttf"] {
+                cands.push(d.join(f).to_string_lossy().into_owned());
+            }
+        }
+        cands.extend(FONT_PATHS.iter().map(|p| p.to_string()));
+        #[cfg(windows)]
+        {
+            let win = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+            for f in ["LiberationMono-Regular.ttf", "consola.ttf", "cour.ttf"] {
+                cands.push(format!("{}\\Fonts\\{}", win, f));
+            }
+        }
+        let mut path = cands.into_iter().find(|p| std::path::Path::new(p).is_file());
+        #[cfg(unix)]
         if path.is_none() {
             // ask fontconfig
             if let Ok(o) = std::process::Command::new("fc-match").args(["-f", "%{file}", "Liberation Mono"]).output() {
@@ -228,6 +319,8 @@ impl Font {
     /// Text whose capitals/digits are centred on `cy`, drawn with crisper (contrast-boosted)
     /// edges: for short values in small boxes.
     pub fn text_mid_sharp(&mut self, fb: &mut Fb, x: i32, cy: f32, s: &str, c: Color, z: i32) {
+        // in physical pixels
+        let (x, cy, z) = (x * fb.s, cy * fb.s as f32, z * fb.s);
         let px = 12.0 * z as f32;
         let cap = self.glyph(('0', z), px).0.height as f32;
         let base = (cy + cap / 2.0).round() as i32;
@@ -271,6 +364,8 @@ impl Font {
     /// Text at opacity `alpha` (0..1).
     #[allow(clippy::too_many_arguments)]
     pub fn text_alpha(&mut self, fb: &mut Fb, x: i32, y: i32, s: &str, c: Color, z: i32, alpha: f32) {
+        // in physical pixels
+        let (x, y, z) = (x * fb.s, y * fb.s, z * fb.s);
         let am = (alpha.clamp(0.0, 1.0) * 256.0) as i32;
         let px = 12.0 * z as f32;
         let lm = self.font.horizontal_line_metrics(px);

@@ -165,6 +165,13 @@ fn pd_dirs() -> Vec<PathBuf> {
     for d in ["/usr/lib/pd", "/usr/local/lib/pd", "/usr/lib/puredata", "/usr/local/lib/puredata", "/opt/homebrew/lib/pd", "/Applications/Pd.app/Contents/Resources"] {
         v.push(PathBuf::from(d));
     }
+    // Pd for Windows' installer: %ProgramFiles%\Pd (and the 32-bit folder)
+    #[cfg(windows)]
+    for k in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+        if let Some(d) = std::env::var_os(k) {
+            v.push(PathBuf::from(d).join("Pd"));
+        }
+    }
     v.into_iter().filter(|d| d.is_dir()).collect()
 }
 

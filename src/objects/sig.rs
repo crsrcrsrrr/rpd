@@ -16,7 +16,13 @@ pub fn register(r: &mut HashMap<&'static str, Ctor>) {
     r.insert("osc~", |a, _| ok(Osc { phase: 0.0, init: argf(a, 0, 0.0), cos: true }));
     r.insert("phasor~", |a, _| ok(Osc { phase: 0.0, init: argf(a, 0, 0.0), cos: false }));
     r.insert("cos~", |_, _| ok(Map1 { f: |x| costab_lookup((x * COSTABSIZE as f32) as f64) }));
-    r.insert("sig~", |a, _| ok(SigConst { v: argf(a, 0, 0.0) }));
+    r.insert("sig~", |a, _| ok(SigConst { v: if a.is_empty() { vec![0.0] } else { a.iter().map(|x| x.getf()).collect() } }));
+    r.insert("snake~", |a, _| match a.first() {
+        Some(Atom::S(s)) if &**s == "in" => ok(SnakeIn { n: snake_n(a, 1) }),
+        Some(Atom::S(s)) if &**s == "out" => ok(SnakeOut { n: snake_n(a, 1) }),
+        Some(Atom::S(s)) => Err(format!("list {}: unknown function", s)),
+        _ => ok(SnakeIn { n: snake_n(a, 0) }),
+    });
     r.insert("line~", |_, _| ok(LineSig::default()));
     r.insert("vline~", |_, _| ok(VLine::default()));
     r.insert("noise~", |_, _| {
@@ -70,33 +76,26 @@ pub fn register(r: &mut HashMap<&'static str, Ctor>) {
     }
     r.insert("clip~", |a, _| ok(ClipSig { lo: argf(a, 0, 0.0), hi: argf(a, 1, 0.0) }));
     r.insert("samphold~", |_, _| ok(SampHold { last_ctl: 0.0, last_val: 0.0 }));
-    r.insert("snapshot~", |_, _| ok(Snapshot { v: 0.0 }));
+    r.insert("snapshot~", |_, _| ok(Snapshot { v: vec![0.0] }));
     r.insert("env~", Env::new);
     r.insert("threshold~", Threshold::new);
     r.insert("bang~", |_, _| ok(BangSig));
     r.insert("samplerate~", |_, _| ok(SampleRate));
     r.insert("print~", |a, _| ok(PrintSig { name: args_sym(a, 0).map(|s| s.to_string()).unwrap_or_else(|| "print~".into()), count: 0 }));
-    r.insert("send~", |a, cx| {
-        let name = args_sym(a, 0).ok_or("needs a name")?;
-        let buf = cx.w.sig_sends.entry(name.clone()).or_insert_with(|| std::rc::Rc::new(std::cell::RefCell::new(vec![0.0; 64]))).clone();
-        ok(SendSig { buf })
-    });
-    r.insert("s~", |a, cx| {
-        let name = args_sym(a, 0).ok_or("needs a name")?;
-        let buf = cx.w.sig_sends.entry(name.clone()).or_insert_with(|| std::rc::Rc::new(std::cell::RefCell::new(vec![0.0; 64]))).clone();
-        ok(SendSig { buf })
-    });
+    r.insert("send~", SendSig::new);
+    r.insert("s~", SendSig::new);
     r.insert("receive~", |a, _| ok(RecvSig { name: args_sym(a, 0), buf: None }));
     r.insert("r~", |a, _| ok(RecvSig { name: args_sym(a, 0), buf: None }));
     r.insert("throw~", |a, _| ok(Throw { name: args_sym(a, 0), buf: None }));
     r.insert("catch~", |a, cx| {
         let name = args_sym(a, 0).ok_or("needs a name")?;
-        let buf = std::rc::Rc::new(std::cell::RefCell::new(vec![0.0; 64]));
+        let nch = (argf(a, 1, 1.0) as i64).max(1) as usize;
+        let buf = std::rc::Rc::new(std::cell::RefCell::new(vec![0.0; nch * cx.w.n]));
         if cx.w.catches.contains_key(&name) {
             return Err(format!("catch~ {}: duplicate name", name));
         }
         cx.w.catches.insert(name.clone(), buf.clone());
-        ok(Catch { buf, name })
+        ok(Catch { buf, name, nch })
     });
 }
 
@@ -151,18 +150,27 @@ impl Obj for Dac {
     fn sig_inlets(&self) -> usize {
         self.ch.len()
     }
+    fn mc(&self) -> Mc {
+        Mc::Custom
+    }
     fn msg(&mut self, _: usize, _: &Msg, _: &mut Cx) {}
     fn perform(&mut self, ins: &[f32], _: &mut [f32], cx: &mut DspCx) {
+        // an N-channel input fills N consecutive outputs from its channel number
         let n = cx.n;
         let nout = cx.w.nout;
+        let mut at = 0;
         for (i, &c) in self.ch.iter().enumerate() {
-            if c == 0 || c > nout {
-                continue;
+            let nch = cx.ich[i];
+            for j in 0..nch {
+                let ch = c + j;
+                if ch >= 1 && ch <= nout {
+                    let dst = &mut cx.w.dac[(ch - 1) * n..ch * n];
+                    for (d, s) in dst.iter_mut().zip(&ins[at + j * n..at + (j + 1) * n]) {
+                        *d += *s;
+                    }
+                }
             }
-            let dst = &mut cx.w.dac[(c - 1) * n..c * n];
-            for (d, s) in dst.iter_mut().zip(sl(ins, i, n)) {
-                *d += *s;
-            }
+            at += nch * n;
         }
     }
 }
@@ -250,6 +258,9 @@ struct Map1 {
     f: fn(f32) -> f32,
 }
 impl Obj for Map1 {
+    fn mc(&self) -> Mc {
+        Mc::Wrap
+    }
     fn ninlets(&self) -> usize {
         1
     }
@@ -275,6 +286,9 @@ struct Bin {
     init: f32,
 }
 impl Obj for Bin {
+    fn mc(&self) -> Mc {
+        Mc::Wrap
+    }
     fn ninlets(&self) -> usize {
         2
     }
@@ -305,11 +319,11 @@ impl Obj for Bin {
 }
 
 struct SigConst {
-    v: f32,
+    v: Vec<f32>,
 }
 impl Obj for SigConst {
     fn ninlets(&self) -> usize {
-        1
+        self.v.len()
     }
     fn noutlets(&self) -> usize {
         1
@@ -317,17 +331,103 @@ impl Obj for SigConst {
     fn sig_outlets(&self) -> usize {
         1
     }
-    fn msg(&mut self, _: usize, m: &Msg, _: &mut Cx) {
+    fn mc(&self) -> Mc {
+        Mc::Custom
+    }
+    fn out_chans(&self, _: &[usize], _: &World) -> Vec<usize> {
+        vec![self.v.len()]
+    }
+    fn list_method(&self) -> bool {
+        false
+    }
+    fn msg(&mut self, inlet: usize, m: &Msg, _: &mut Cx) {
         if let Some(f) = m.as_float() {
-            self.v = f;
-        } else if m.is("set") {
-            self.v = m.arg_f(0);
+            self.v[inlet] = f;
+        } else if m.is("set") && inlet == 0 {
+            self.v[0] = m.arg_f(0);
         }
     }
-    fn perform(&mut self, _: &[f32], outs: &mut [f32], _: &mut DspCx) {
-        outs.fill(self.v);
+    fn perform(&mut self, _: &[f32], outs: &mut [f32], cx: &mut DspCx) {
+        let n = cx.n;
+        for (c, v) in self.v.iter().enumerate() {
+            outs[c * n..(c + 1) * n].fill(*v);
+        }
     }
 }
+
+fn snake_n(a: &[Atom], i: usize) -> usize {
+    let f = argf(a, i, 0.0) as i64;
+    if f <= 0 {
+        2
+    } else {
+        f as usize
+    }
+}
+
+/// [snake~ in N]: N one-channel signals -> one N-channel signal.
+struct SnakeIn {
+    n: usize,
+}
+impl Obj for SnakeIn {
+    fn ninlets(&self) -> usize {
+        self.n
+    }
+    fn noutlets(&self) -> usize {
+        1
+    }
+    fn sig_inlets(&self) -> usize {
+        self.n
+    }
+    fn sig_outlets(&self) -> usize {
+        1
+    }
+    fn mc(&self) -> Mc {
+        Mc::Custom
+    }
+    fn out_chans(&self, _: &[usize], _: &World) -> Vec<usize> {
+        vec![self.n]
+    }
+    fn msg(&mut self, _: usize, _: &Msg, _: &mut Cx) {}
+    fn perform(&mut self, ins: &[f32], outs: &mut [f32], cx: &mut DspCx) {
+        // each inlet contributes its first channel (Pd copies s_length samples per inlet)
+        let n = cx.n;
+        let mut at = 0;
+        for i in 0..self.n {
+            outs[i * n..(i + 1) * n].copy_from_slice(&ins[at..at + n]);
+            at += cx.ich[i] * n;
+        }
+    }
+}
+
+/// [snake~ out N]: an N-channel signal -> N one-channel signals (missing channels silent).
+struct SnakeOut {
+    n: usize,
+}
+impl Obj for SnakeOut {
+    fn ninlets(&self) -> usize {
+        1
+    }
+    fn noutlets(&self) -> usize {
+        self.n
+    }
+    fn sig_inlets(&self) -> usize {
+        1
+    }
+    fn sig_outlets(&self) -> usize {
+        self.n
+    }
+    fn mc(&self) -> Mc {
+        Mc::Custom
+    }
+    fn msg(&mut self, _: usize, _: &Msg, _: &mut Cx) {}
+    fn perform(&mut self, ins: &[f32], outs: &mut [f32], cx: &mut DspCx) {
+        let n = cx.n;
+        let use_n = self.n.min(cx.ich[0]);
+        outs[..use_n * n].copy_from_slice(&ins[..use_n * n]);
+        outs[use_n * n..].fill(0.0);
+    }
+}
+
 
 #[derive(Default)]
 struct LineSig {
@@ -565,6 +665,9 @@ struct ClipSig {
     hi: f32,
 }
 impl Obj for ClipSig {
+    fn mc(&self) -> Mc {
+        Mc::Wrap
+    }
     fn ninlets(&self) -> usize {
         3
     }
@@ -632,7 +735,7 @@ impl Obj for SampHold {
 }
 
 struct Snapshot {
-    v: f32,
+    v: Vec<f32>,
 }
 impl Obj for Snapshot {
     fn ninlets(&self) -> usize {
@@ -644,15 +747,32 @@ impl Obj for Snapshot {
     fn sig_inlets(&self) -> usize {
         1
     }
+    fn mc(&self) -> Mc {
+        Mc::Custom
+    }
     fn msg(&mut self, _: usize, m: &Msg, cx: &mut Cx) {
         match &*m.sel {
-            "bang" => cx.outf(0, self.v),
-            "set" => self.v = m.arg_f(0),
+            "bang" => {
+                let v = self.v.iter().map(|x| Atom::F(*x)).collect();
+                cx.outlist(0, v);
+            }
+            "set" => {
+                if m.args.is_empty() {
+                    self.v[0] = 0.0;
+                }
+                for (d, a) in self.v.iter_mut().zip(&m.args) {
+                    *d = a.getf();
+                }
+            }
             _ => {}
         }
     }
     fn perform(&mut self, ins: &[f32], _: &mut [f32], cx: &mut DspCx) {
-        self.v = ins[cx.n - 1];
+        let (n, nch) = (cx.n, cx.ich[0]);
+        self.v.resize(nch, 0.0);
+        for c in 0..nch {
+            self.v[c] = ins[c * n + n - 1];
+        }
     }
 }
 
@@ -846,17 +966,39 @@ impl Obj for PrintSig {
             _ => {}
         }
     }
+    fn mc(&self) -> Mc {
+        Mc::Custom
+    }
     fn perform(&mut self, ins: &[f32], _: &mut [f32], cx: &mut DspCx) {
         if self.count > 0 {
             self.count -= 1;
-            let v: Vec<String> = ins.iter().map(|x| fmt_g(*x)).collect();
-            cx.w.post(&format!("{}:\n{}", self.name, v.chunks(8).map(|c| c.join(" ")).collect::<Vec<_>>().join("\n")));
+            let (n, nch) = (cx.n, cx.ich[0]);
+            let mut lines = vec![format!("{}:", self.name)];
+            for c in 0..nch {
+                if nch > 1 {
+                    lines.push(format!("channel {}:", c + 1));
+                }
+                let v: Vec<String> = ins[c * n..(c + 1) * n].iter().map(|x| fmt_g(*x)).collect();
+                lines.extend(v.chunks(8).map(|c| c.join(" ")));
+            }
+            cx.w.post(&lines.join("\n"));
         }
     }
 }
 
 struct SendSig {
     buf: Array,
+    nch: usize,
+}
+impl SendSig {
+    fn new(a: &[Atom], cx: &mut NewCx) -> Result<Box<dyn Obj>, String> {
+        let name = args_sym(a, 0).ok_or("needs a name")?;
+        let nch = (argf(a, 1, 1.0) as i64).max(1) as usize;
+        let n = cx.w.n;
+        let buf = cx.w.sig_sends.entry(name).or_insert_with(|| std::rc::Rc::new(std::cell::RefCell::new(vec![]))).clone();
+        buf.borrow_mut().resize(nch * n, 0.0);
+        ok(SendSig { buf, nch })
+    }
 }
 impl Obj for SendSig {
     fn ninlets(&self) -> usize {
@@ -868,9 +1010,25 @@ impl Obj for SendSig {
     fn sig_inlets(&self) -> usize {
         1
     }
-    fn msg(&mut self, _: usize, _: &Msg, _: &mut Cx) {}
-    fn perform(&mut self, ins: &[f32], _: &mut [f32], _: &mut DspCx) {
-        self.buf.borrow_mut()[..ins.len()].copy_from_slice(ins);
+    fn mc(&self) -> Mc {
+        Mc::Custom
+    }
+    fn msg(&mut self, _: usize, m: &Msg, cx: &mut Cx) {
+        if m.is("channels") {
+            self.nch = (m.arg_f(0) as i64).max(1) as usize;
+            self.buf.borrow_mut().resize(self.nch * cx.w.n, 0.0);
+            cx.w.dsp_dirty = true;
+        }
+    }
+    fn perform(&mut self, ins: &[f32], _: &mut [f32], cx: &mut DspCx) {
+        let n = cx.n;
+        let use_n = self.nch.min(cx.ich[0]) * n;
+        let mut b = self.buf.borrow_mut();
+        if b.len() < self.nch * n {
+            b.resize(self.nch * n, 0.0);
+        }
+        b[..use_n].copy_from_slice(&ins[..use_n]);
+        b[use_n..].fill(0.0);
     }
 }
 
@@ -894,6 +1052,14 @@ impl Obj for RecvSig {
             self.buf = self.name.as_ref().and_then(|n| cx.w.sig_sends.get(n).cloned());
         }
     }
+    fn mc(&self) -> Mc {
+        Mc::Custom
+    }
+    /// As many channels as the matching [send~] has.
+    fn out_chans(&self, _: &[usize], w: &World) -> Vec<usize> {
+        let b = self.name.as_ref().and_then(|nm| w.sig_sends.get(nm));
+        vec![b.map(|b| b.borrow().len() / w.n.max(1)).unwrap_or(1).max(1)]
+    }
     fn dsp_start(&mut self, w: &mut World) {
         self.buf = self.name.as_ref().and_then(|n| w.sig_sends.get(n).cloned());
         if self.buf.is_none() {
@@ -904,7 +1070,12 @@ impl Obj for RecvSig {
     }
     fn perform(&mut self, _: &[f32], outs: &mut [f32], _: &mut DspCx) {
         match &self.buf {
-            Some(b) => outs.copy_from_slice(&b.borrow()[..outs.len()]),
+            Some(b) => {
+                let b = b.borrow();
+                let k = outs.len().min(b.len());
+                outs[..k].copy_from_slice(&b[..k]);
+                outs[k..].fill(0.0);
+            }
             None => outs.fill(0.0),
         }
     }
@@ -938,6 +1109,9 @@ impl Obj for Throw {
             }
         }
     }
+    fn mc(&self) -> Mc {
+        Mc::Custom
+    }
     fn perform(&mut self, ins: &[f32], _: &mut [f32], _: &mut DspCx) {
         if let Some(b) = &self.buf {
             for (d, s) in b.borrow_mut().iter_mut().zip(ins) {
@@ -950,6 +1124,7 @@ impl Obj for Throw {
 struct Catch {
     buf: Array,
     name: Sym,
+    nch: usize,
 }
 impl Obj for Catch {
     fn ninlets(&self) -> usize {
@@ -961,7 +1136,19 @@ impl Obj for Catch {
     fn sig_outlets(&self) -> usize {
         1
     }
-    fn msg(&mut self, _: usize, _: &Msg, _: &mut Cx) {}
+    fn mc(&self) -> Mc {
+        Mc::Custom
+    }
+    fn out_chans(&self, _: &[usize], _: &World) -> Vec<usize> {
+        vec![self.nch]
+    }
+    fn msg(&mut self, _: usize, m: &Msg, cx: &mut Cx) {
+        if m.is("channels") {
+            self.nch = (m.arg_f(0) as i64).max(1) as usize;
+            self.buf.borrow_mut().resize(self.nch * cx.w.n, 0.0);
+            cx.w.dsp_dirty = true;
+        }
+    }
     fn perform(&mut self, _: &[f32], outs: &mut [f32], _: &mut DspCx) {
         let mut b = self.buf.borrow_mut();
         outs.copy_from_slice(&b[..outs.len()]);

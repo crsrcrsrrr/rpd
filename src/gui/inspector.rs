@@ -315,6 +315,8 @@ impl Gui {
                         let val = match fk {
                             Text => name_value(&raw),
                             Check => if raw.parse::<f32>().map(|x| x != 0.0).unwrap_or(false) { "1".into() } else { "0".into() },
+                            // old patches' numeric colours (palette index, 6-bit RGB) as #rrggbb
+                            Color => super::iem_color(&raw).map(|c| format!("#{:06x}", c)).unwrap_or(raw),
                             _ => raw,
                         };
                         v.push(fld(label, val, fk, Tg::Arg(k)));

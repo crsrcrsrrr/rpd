@@ -209,15 +209,15 @@ impl fmt::Display for Msg {
 }
 
 /// A symbol as Pd's atom_string shows it: `\` and `$` before a digit get a backslash.
-/// (";" and "," stand for Pd's separator atoms here, so they stay bare.)
+/// ";" and "," (also Pd's separator atoms, which print the same way) get one too.
 pub fn print_sym(s: &str) -> String {
-    if !s.contains('\\') && !s.contains('$') {
+    if !s.contains(['\\', '$', ' ', ';', ',']) {
         return s.to_string();
     }
     let b: Vec<char> = s.chars().collect();
     let mut o = String::new();
     for (i, &c) in b.iter().enumerate() {
-        if c == '\\' || (c == '$' && b.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
+        if c == '\\' || c == ' ' || c == ';' || c == ',' || (c == '$' && b.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
             o.push('\\');
         }
         o.push(c);
@@ -232,7 +232,8 @@ pub fn fmt_g(x: f32) -> String {
         return "0".into();
     }
     if x.is_nan() {
-        return "nan".into();
+        // %g shows the sign bit: x86's default NaN (sqrt(-1) ...) is "-nan"
+        return if x.is_sign_negative() { "-nan" } else { "nan" }.into();
     }
     if x.is_infinite() {
         return if x > 0.0 { "inf".into() } else { "-inf".into() };

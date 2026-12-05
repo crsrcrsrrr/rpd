@@ -191,3 +191,185 @@ impl Gui {
         }
     }
 }
+
+/// The cord the pointer rests on: view path, cord index, since when.
+#[derive(Clone, PartialEq)]
+pub struct CordHover {
+    pub view: Vec<usize>,
+    pub conn: usize,
+    pub since: Instant,
+}
+
+const SCOPE_W: i32 = 220;
+const SCOPE_H: i32 = 60;
+
+impl Gui {
+    /// Pointer motion over the canvas off any box: the cord under it, if any.  A signal
+    /// cord's outlet is tapped (the engine keeps its recent samples) while hovered.
+    pub(super) fn track_cord_hover(&mut self, e: &mut Engine, hit: Option<usize>) {
+        let view = self.docs[self.cur].view.clone();
+        match (hit, &self.cord_hover) {
+            (Some(k), Some(h)) if h.conn == k && h.view == view => {}
+            (Some(k), _) => {
+                self.cord_hover = Some(CordHover { view, conn: k, since: Instant::now() });
+                let c = self.cv();
+                let cn = c.conns[k];
+                let src = c.boxes.get(cn.0).and_then(|b| b.inst.outs.get(cn.1)).copied();
+                e.w.tap = src.filter(|_| Self::is_sig_conn(c, cn, e));
+                e.w.tap_buf.iter_mut().for_each(|x| *x = 0.0);
+            }
+            (None, _) => {
+                self.cord_hover = None;
+                e.w.tap = None;
+            }
+        }
+    }
+
+    pub(super) fn cord_hover_ready(&self) -> bool {
+        self.cord_hover.as_ref().is_some_and(|h| h.since.elapsed() >= DELAY && h.view == self.docs[self.cur].view)
+    }
+
+    /// For the redraw signature: what the card shows changes.
+    pub(super) fn cord_hover_sig(&self, e: &Engine) -> u64 {
+        let Some(h) = self.cord_hover.as_ref().filter(|_| self.cord_hover_ready()) else { return 0 };
+        if e.w.tap.is_some() {
+            // the signal moves: redraw at ~30 Hz
+            return 1 + (h.since.elapsed().as_millis() / 33) as u64;
+        }
+        let c = self.cv();
+        let Some(cn) = c.conns.get(h.conn) else { return 0 };
+        let src = c.boxes.get(cn.0).and_then(|b| b.inst.outs.get(cn.1)).copied();
+        // the "... s ago" text ticks once a second
+        2 + src.and_then(|s| e.w.cord_last.get(&s)).map(|x| x.2 * 1000 + (e.w.time / 1000.0) as u64).unwrap_or(0)
+    }
+
+    pub(super) fn draw_cord_hover(&mut self, e: &Engine) {
+        if !self.cord_hover_ready() || !matches!(self.drag, Drag::None) || self.te.is_some() || self.prompt.is_some() {
+            return;
+        }
+        let h = self.cord_hover.clone().unwrap();
+        let c = self.cv();
+        let Some(&cn) = c.conns.get(h.conn) else { return };
+        let Some(src) = c.boxes.get(cn.0).and_then(|b| b.inst.outs.get(cn.1)).copied() else { return };
+        let sig = Self::is_sig_conn(c, cn, e);
+        let from = c.boxes[cn.0].text.clone();
+        let to = c.boxes.get(cn.2).map(|b| b.text.clone()).unwrap_or_default();
+        let head = format!("{} {} -> {} {}", short(&from), cn.1, short(&to), cn.3);
+        let (m0, m1) = (self.mouse.0 + 14, self.mouse.1 + 14);
+        if sig {
+            let w = SCOPE_W + 2 * PAD;
+            let hh = SCOPE_H + 2 * LH + 3 * PAD;
+            let x = m0.min(self.fb.w - w - 4);
+            let y = m1.min(self.fb.h - hh - 4);
+            self.fb.fill_alpha(x, y, w, hh, CARD_BG, 0.95);
+            self.fb.rect(x, y, w, hh, BAR_LINE, 1);
+            self.font.text(&mut self.fb, x + PAD, y + PAD / 2, &format!("~ {}", head), DIM, 1);
+            let (px, py) = (x + PAD, y + PAD + LH);
+            self.fb.fill(px, py + SCOPE_H / 2, SCOPE_W, 1, rgb(45, 45, 45));
+            self.fb.rect(px - 1, py - 1, SCOPE_W + 2, SCOPE_H + 2, rgb(40, 40, 40), 1);
+            let buf = &e.w.tap_buf;
+            let len = buf.len();
+            let pos = e.w.tap_pos;
+            let at = |k: usize| buf[(pos + k) % len];
+            // newest 1024 samples, from the last rising zero crossing when there is one
+            let win = 1024usize;
+            let mut start = len - win;
+            for t in (1..=len - win).rev() {
+                if at(t - 1) <= 0.0 && at(t) > 0.0 {
+                    start = t;
+                    break;
+                }
+            }
+            let (mut peak, mut sq) = (0f32, 0f64);
+            for k in 0..len {
+                peak = peak.max(at(k).abs());
+                sq += (at(k) as f64).powi(2);
+            }
+            let rms = (sq / len as f64).sqrt() as f32;
+            // scale small signals up so they're visible; say so
+            let gain = if peak > 1.0 { 1.0 / peak } else if peak > 1e-6 && peak < 0.25 { 0.25 / peak } else { 1.0 };
+            self.fb.set_clip(px, py, SCOPE_W, SCOPE_H);
+            let mut prev: Option<(f32, f32)> = None;
+            for cx in 0..SCOPE_W {
+                let k0 = start + cx as usize * win / SCOPE_W as usize;
+                let k1 = (start + (cx as usize + 1) * win / SCOPE_W as usize).max(k0 + 1);
+                let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+                for k in k0..k1.min(len) {
+                    lo = lo.min(at(k) * gain);
+                    hi = hi.max(at(k) * gain);
+                }
+                let sy = |v: f32| py as f32 + (0.5 - v.clamp(-1.0, 1.0) * 0.5) * (SCOPE_H - 1) as f32;
+                let fx = (px + cx) as f32;
+                let mid = (sy(lo) + sy(hi)) / 2.0;
+                if let Some(q) = prev {
+                    self.fb.line(q.0, q.1, fx, mid, FG, 1.0);
+                }
+                if sy(lo) - sy(hi) > 1.5 {
+                    self.fb.line(fx, sy(hi), fx, sy(lo), FG, 1.0);
+                }
+                prev = Some((fx, mid));
+            }
+            self.fb.no_clip();
+            let db = |v: f32| if v > 1e-6 { format!("{:.1}", (200.0 * v.log10()).round() / 10.0 + 0.0) } else { "-inf".into() };
+            let mut info = if !e.w.dsp_on {
+                "DSP off".to_string()
+            } else {
+                format!("peak {}  rms {} dB", db(peak), db(rms))
+            };
+            if gain != 1.0 && e.w.dsp_on {
+                info.push_str(&format!("  x{}", fmt_g((gain * 10.0).round() / 10.0)));
+            }
+            self.font.text(&mut self.fb, x + PAD, py + SCOPE_H + PAD / 2, &info, FG, 1);
+        } else {
+            let last = e.w.cord_last.get(&src);
+            let body = match last {
+                Some((m, _, _)) => {
+                    let mut t = match &*m.sel {
+                        "float" | "list" => m.to_string(),
+                        "symbol" => format!("symbol {}", m),
+                        _ => m.to_string(),
+                    };
+                    if m.sel.as_ref() == "symbol" {
+                        t = format!("symbol {}", m.args.first().map(|a| a.to_string()).unwrap_or_default());
+                    }
+                    if t.chars().count() > 60 {
+                        t = t.chars().take(59).collect::<String>() + "…";
+                    }
+                    t
+                }
+                None => "nothing has passed yet".into(),
+            };
+            let meta = match last {
+                Some((_, t, n)) => {
+                    let ago = (e.w.time - t) / 1000.0;
+                    let ago = if ago < 1.0 { "just now".to_string() } else { format!("{:.0} s ago", ago) };
+                    format!("{}  ·  {} message{}", ago, n, if *n == 1 { "" } else { "s" })
+                }
+                None => String::new(),
+            };
+            let cols = [head.chars().count() + 2, body.chars().count(), meta.chars().count()].into_iter().max().unwrap_or(10) as i32;
+            let w = cols * CW + 2 * PAD;
+            let rows = if meta.is_empty() { 2 } else { 3 };
+            let hh = rows * LH + PAD;
+            let x = m0.min(self.fb.w - w - 4);
+            let y = m1.min(self.fb.h - hh - 4);
+            self.fb.fill_alpha(x, y, w, hh, CARD_BG, 0.95);
+            self.fb.rect(x, y, w, hh, BAR_LINE, 1);
+            self.font.text(&mut self.fb, x + PAD, y + PAD / 2, &format!("• {}", head), DIM, 1);
+            self.font.text(&mut self.fb, x + PAD, y + PAD / 2 + LH, &body, if last.is_some() { SEL } else { DIM }, 1);
+            if !meta.is_empty() {
+                self.font.text(&mut self.fb, x + PAD, y + PAD / 2 + 2 * LH, &meta, DIM, 1);
+            }
+        }
+    }
+}
+
+/// A box's text, cut for a one-line card.
+fn short(s: &str) -> String {
+    let s = s.replace('\n', " ");
+    if s.chars().count() > 18 {
+        s.chars().take(17).collect::<String>() + "…"
+    } else {
+        s
+    }
+}

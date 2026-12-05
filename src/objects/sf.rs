@@ -5,7 +5,7 @@ use super::*;
 use std::path::{Path, PathBuf};
 
 pub fn register(r: &mut HashMap<&'static str, Ctor>) {
-    r.insert("soundfiler", |_, cx| ok(Soundfiler { dir: cx.dir.to_path_buf() }));
+    r.insert("soundfiler", |_, cx| ok(Soundfiler { dir: cx.dir.to_path_buf(), jobs: vec![] }));
     r.insert("writesf~", |a, cx| ok(WriteSf { nch: argf(a, 0, 1.0).max(1.0) as usize, dir: cx.dir.to_path_buf(), w: None, spec: None, on: false }));
     r.insert("readsf~", |a, cx| ok(ReadSf { nch: argf(a, 0, 1.0).max(1.0) as usize, dir: cx.dir.to_path_buf(), data: vec![], fch: 1, pos: 0, on: false }));
 }
@@ -51,8 +51,84 @@ fn write_sample<W: std::io::Write + std::io::Seek>(w: &mut hound::WavWriter<W>, 
 
 struct Soundfiler {
     dir: PathBuf,
+    /// reads decoding on their own threads (live runs): result, then where it goes
+    jobs: Vec<(std::sync::mpsc::Receiver<Result<Decoded, String>>, Fill)>,
 }
+
+/// interleaved samples, channels, rate, bytes per sample
+type Decoded = (Vec<f32>, usize, u32, u16);
+
+/// What a read does with the samples: arrays, -resize, -skip, -maxsize.
+struct Fill {
+    names: Vec<Sym>,
+    resize: bool,
+    skip: usize,
+    maxsize: usize,
+}
+
+/// WAV as Pd does; anything else (AIFF, CAF, and beyond Pd: MP3, FLAC, Ogg ...) through
+/// the editor's decoder.
+fn decode_any(path: &Path) -> Result<Decoded, String> {
+    match read_wav(path) {
+        Ok((d, spec)) => Ok((d, spec.channels.max(1) as usize, spec.sample_rate, spec.bits_per_sample / 8)),
+        Err(e) => crate::sound::load(path).map(|s| (s.data, s.ch, s.sr, (crate::sound::info(path).bits.unwrap_or(16) / 8) as u16)).map_err(|_| e),
+    }
+}
+
+impl Fill {
+    fn apply(&self, d: Decoded, cx: &mut Cx) {
+        let (data, nch, sr, bytes) = d;
+        let frames = data.len() / nch.max(1);
+        let avail = frames.saturating_sub(self.skip).min(self.maxsize);
+        let mut nread = avail;
+        for (c, name) in self.names.iter().enumerate() {
+            let Some(arr) = cx.w.array(name) else {
+                cx.error(&format!("soundfiler: {}: no such array", name));
+                continue;
+            };
+            let mut a = arr.borrow_mut();
+            if self.resize {
+                a.resize(avail.max(1), 0.0);
+            }
+            let n = avail.min(a.len());
+            nread = n;
+            for i in 0..n {
+                a[i] = if c < nch { data[(self.skip + i) * nch + c] } else { 0.0 };
+            }
+            for x in a[n..].iter_mut() {
+                *x = 0.0;
+            }
+        }
+        if self.resize {
+            cx.w.dsp_dirty = true;
+        }
+        cx.outlist(1, vec![Atom::F(sr as f32), Atom::F(nch as f32), Atom::F(44.0), Atom::F(bytes as f32), Atom::S(sym("l"))]);
+        cx.outf(0, nread as f32);
+    }
+}
+
 impl Obj for Soundfiler {
+    fn wants_tick(&self) -> bool {
+        true
+    }
+    fn tick(&mut self, cx: &mut Cx) {
+        let mut k = 0;
+        while k < self.jobs.len() {
+            match self.jobs[k].0.try_recv() {
+                Ok(r) => {
+                    let (_, fill) = self.jobs.remove(k);
+                    match r {
+                        Ok(d) => fill.apply(d, cx),
+                        Err(e) => cx.error(&format!("soundfiler read: {}", e)),
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.jobs.remove(k);
+                }
+                Err(_) => k += 1,
+            }
+        }
+    }
     fn ninlets(&self) -> usize {
         1
     }
@@ -95,40 +171,19 @@ impl Obj for Soundfiler {
         let names: Vec<Sym> = rest[1..].iter().filter_map(|a| a.s().cloned()).collect();
         match &*m.sel {
             "read" => {
-                let (data, spec) = match read_wav(&path) {
-                    Ok(x) => x,
-                    Err(e) => {
-                        cx.error(&format!("soundfiler read: {}", e));
-                        return;
-                    }
-                };
-                let nch = spec.channels as usize;
-                let frames = data.len() / nch.max(1);
-                let avail = frames.saturating_sub(skip).min(maxsize);
-                let mut nread = avail;
-                for (c, name) in names.iter().enumerate() {
-                    let Some(arr) = cx.w.array(name) else {
-                        cx.error(&format!("soundfiler: {}: no such array", name));
-                        continue;
-                    };
-                    let mut a = arr.borrow_mut();
-                    if resize {
-                        a.resize(avail.max(1), 0.0);
-                    }
-                    let n = avail.min(a.len());
-                    nread = n;
-                    for i in 0..n {
-                        a[i] = if c < nch { data[(skip + i) * nch + c] } else { 0.0 };
-                    }
-                    for x in a[n..].iter_mut() {
-                        *x = 0.0;
-                    }
+                let fill = Fill { names, resize, skip, maxsize };
+                if crate::engine::bg_load() {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(decode_any(&path));
+                    });
+                    self.jobs.push((rx, fill));
+                    return;
                 }
-                if resize {
-                    cx.w.dsp_dirty = true;
+                match decode_any(&path) {
+                    Ok(d) => fill.apply(d, cx),
+                    Err(e) => cx.error(&format!("soundfiler read: {}", e)),
                 }
-                cx.outlist(1, vec![Atom::F(spec.sample_rate as f32), Atom::F(nch as f32), Atom::F(44.0), Atom::F((spec.bits_per_sample / 8) as f32), Atom::S(sym("l"))]);
-                cx.outf(0, nread as f32);
             }
             "write" => {
                 let arrays: Vec<Vec<f32>> = names.iter().filter_map(|n| cx.w.array(n)).map(|a| a.borrow().clone()).collect();

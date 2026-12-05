@@ -1,6 +1,13 @@
-//! [expr], [expr~] and [fexpr~].
+//! [expr], [expr~] and [fexpr~], ported from Pd's x_vexp*.c (expr 0.58 in Pd 0.57).
+//!
+//! Values are ints (C `long`), floats (t_float) or symbols, typed as Pd types them: int op
+//! int stays int, anything with a float is float, functions compute in double.  Strings come
+//! from "quoted" literals, $s inlets and the string functions.  Several expressions are
+//! separated by `;` and evaluated (and output) right to left.  Like Pd, unknown functions,
+//! wrong argument counts and syntax errors make the object fail to create.
 
 use super::*;
+use std::cell::Cell;
 
 pub fn register(r: &mut HashMap<&'static str, Ctor>) {
     r.insert("expr", |a, cx| Expr::new(a, Mode::Ctl, cx));
@@ -15,28 +22,41 @@ enum Mode {
     F,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum V {
-    I(i32),
+    I(i64),
     F(f32),
+    S(Sym),
 }
 impl V {
-    fn f(self) -> f32 {
+    fn f(&self) -> f32 {
         match self {
-            V::I(i) => i as f32,
-            V::F(f) => f,
+            V::I(i) => *i as f32,
+            V::F(f) => *f,
+            V::S(_) => 0.0,
         }
     }
-    fn i(self) -> i32 {
+    fn d(&self) -> f64 {
         match self {
-            V::I(i) => i,
-            V::F(f) => f as i32,
+            V::I(i) => *i as f64,
+            V::F(f) => *f as f64,
+            V::S(_) => 0.0,
         }
     }
-    fn truth(self) -> bool {
+    /// C's (long) of the value
+    fn l(&self) -> i64 {
         match self {
-            V::I(i) => i != 0,
-            V::F(f) => f != 0.0,
+            V::I(i) => *i,
+            V::F(f) => *f as i64,
+            V::S(_) => 0,
+        }
+    }
+    /// C's (int) of the value
+    fn i(&self) -> i32 {
+        match self {
+            V::I(i) => *i as i32,
+            V::F(f) => *f as i32,
+            V::S(_) => 0,
         }
     }
 }
@@ -50,6 +70,7 @@ enum TabRef {
 #[derive(Debug, Clone)]
 enum E {
     Num(V),
+    Str(Sym),
     /// $f / $i / $v / $x (current sample), 0-based inlet
     In(char, usize),
     Sym(usize),
@@ -58,15 +79,15 @@ enum E {
     Var(Sym),
     Un(&'static str, Box<E>),
     Bin(&'static str, Box<E>, Box<E>),
-    Call(String, Vec<E>),
-    TabFn(String, TabRef, Vec<E>),
+    Call(&'static str, Vec<E>),
     /// `name = e` or `table[i] = e`
     Assign(Box<E>, Box<E>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
-    Num(String),
+    Num(V),
+    Str(String),
     Ident(String),
     Dollar(char, usize),
     Op(&'static str),
@@ -77,58 +98,142 @@ enum Tok {
     Comma,
 }
 
-const OPS: [&str; 24] = ["<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "+", "-", "*", "/", "%", "<", ">", "&", "|", "^", "!", "~", "=", "?", ":", "**"];
+/// Pd's function table: name, argument count (-1: any)
+const FUNCS: &[(&str, i32)] = &[
+    ("min", 2), ("max", 2), ("int", 1), ("rint", 1), ("float", 1), ("fmod", 2), ("floor", 1), ("ceil", 1),
+    ("pow", 2), ("sqrt", 1), ("exp", 1), ("log10", 1), ("ln", 1), ("log", 1), ("sin", 1), ("cos", 1),
+    ("tan", 1), ("asin", 1), ("acos", 1), ("atan", 1), ("atan2", 2), ("sinh", 1), ("cosh", 1), ("tanh", 1),
+    ("fact", 1), ("random", 2), ("abs", 1), ("if", 3), ("ldexp", 2), ("imodf", 1), ("modf", 1), ("mtof", 1),
+    ("ftom", 1), ("dbtorms", 1), ("rmstodb", 1), ("dbtopow", 1), ("powtodb", 1), ("asinh", 1), ("acosh", 1),
+    ("atanh", 1), ("isnan", 1), ("cbrt", 1), ("round", 1), ("trunc", 1), ("erf", 1), ("erfc", 1),
+    ("expm1", 1), ("log1p", 1), ("finite", 1), ("nearbyint", 1), ("copysign", 2), ("isinf", 1),
+    ("remainder", 2), ("hypot", 2), ("symbol", -1), ("sym", -1), ("tolower", 1), ("tonlower", 2),
+    ("toupper", 1), ("tonupper", 2), ("strlen", 1), ("strcat", -1), ("strncat", 3), ("strcmp", 2),
+    ("strncmp", 3), ("strcasecmp", 2), ("strncasecmp", 3), ("strpbrk", 2), ("strspn", 2), ("strcspn", 2),
+    ("var", 1), ("size", 1), ("sum", 1), ("Sum", 3), ("avg", 1), ("Avg", 3),
+];
 
-fn lex(s: &str) -> Result<Vec<Tok>, String> {
+const OPS: [&str; 21] = ["<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "+", "-", "*", "/", "%", "<", ">", "&", "|", "^", "!", "~", "="];
+
+/// C's strtod/strtof prefix of `s` (decimal or 0x hex): value and length.
+fn c_number(s: &[char]) -> Option<(f64, usize)> {
+    let mut i = 0;
+    if s.len() > 1 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
+        let st = 2;
+        let mut j = st;
+        while j < s.len() && s[j].is_ascii_hexdigit() {
+            j += 1;
+        }
+        if j > st {
+            let v = i64::from_str_radix(&s[st..j].iter().collect::<String>(), 16).unwrap_or(i64::MAX);
+            return Some((v as f64, j));
+        }
+        return Some((0.0, 1));
+    }
+    while i < s.len() && s[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i < s.len() && s[i] == '.' {
+        i += 1;
+        while i < s.len() && s[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i == 0 || (i == 1 && s[0] == '.') {
+        return None;
+    }
+    if i < s.len() && (s[i] == 'e' || s[i] == 'E') {
+        let mut j = i + 1;
+        if j < s.len() && (s[j] == '+' || s[j] == '-') {
+            j += 1;
+        }
+        if j < s.len() && s[j].is_ascii_digit() {
+            while j < s.len() && s[j].is_ascii_digit() {
+                j += 1;
+            }
+            i = j;
+        }
+    }
+    s[..i].iter().collect::<String>().parse::<f64>().ok().map(|v| (v, i))
+}
+
+/// Pd's atoif: an int unless the text has '.', 'e' or doesn't fit an int.
+fn atoif(s: &[char]) -> Option<(V, usize)> {
+    let (v, n) = c_number(s)?;
+    let lval = v as i64;
+    let fval = v as f32;
+    if lval != fval as i32 as i64 {
+        return Some((V::F(fval), n));
+    }
+    let txt = &s[..n];
+    if !txt.iter().any(|c| *c == 'x' || *c == 'X') && txt.iter().any(|c| matches!(c, '.' | 'e' | 'E')) {
+        return Some((V::F(fval), n));
+    }
+    Some((V::I(lval), n))
+}
+
+fn lex(s: &str, mode: Mode) -> Result<Vec<Tok>, String> {
     let c: Vec<char> = s.chars().collect();
     let mut i = 0;
     let mut out = vec![];
     while i < c.len() {
         let ch = c[i];
-        if ch.is_whitespace() {
+        if ch.is_whitespace() || ch == '\\' {
             i += 1;
             continue;
         }
-        if ch.is_ascii_digit() || (ch == '.' && i + 1 < c.len() && c[i + 1].is_ascii_digit()) {
-            let st = i;
-            while i < c.len() && (c[i].is_ascii_digit() || c[i] == '.') {
-                i += 1;
+        if ch.is_ascii_digit() || ch == '.' {
+            let (v, n) = atoif(&c[i..]).ok_or_else(|| format!("syntax error: {}", c[i..].iter().collect::<String>()))?;
+            out.push(Tok::Num(v));
+            i += n;
+            continue;
+        }
+        if ch == '"' {
+            let st = i + 1;
+            let mut j = st;
+            while j < c.len() && c[j] != '"' {
+                j += 1;
             }
-            if i < c.len() && (c[i] == 'e' || c[i] == 'E') {
-                let save = i;
-                i += 1;
-                if i < c.len() && (c[i] == '+' || c[i] == '-') {
-                    i += 1;
-                }
-                if i < c.len() && c[i].is_ascii_digit() {
-                    while i < c.len() && c[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                } else {
-                    i = save;
-                }
+            if j >= c.len() {
+                return Err("syntax error: missing '\"'".into());
             }
-            out.push(Tok::Num(c[st..i].iter().collect()));
+            let body: String = c[st..j].iter().collect();
+            i = j + 1;
+            // old style func("$s2"): the inlet
+            if let Some(n) = body.strip_prefix("$s").and_then(|d| d.parse::<usize>().ok()).filter(|n| *n > 0) {
+                out.push(Tok::Dollar('s', n - 1));
+            } else {
+                out.push(Tok::Str(body));
+            }
             continue;
         }
         if ch == '$' {
             i += 1;
-            let kind = c.get(i).copied().ok_or("bad $")?.to_ascii_lowercase();
+            let kind = c.get(i).copied().ok_or("syntax error: $")?.to_ascii_lowercase();
             i += 1;
+            match kind {
+                'v' if mode != Mode::Sig => return Err("$v? works only for expr~".into()),
+                'x' | 'y' if mode != Mode::F => return Err(format!("${}? works only for fexpr~", kind)),
+                'i' | 'f' | 's' | 'v' | 'x' | 'y' => {}
+                _ => return Err(format!("syntax error: ${}", kind)),
+            }
             let st = i;
             while i < c.len() && c[i].is_ascii_digit() {
                 i += 1;
             }
-            let n: usize = c[st..i].iter().collect::<String>().parse().map_err(|_| "bad $ variable")?;
-            if n == 0 {
-                return Err("$ variables start at 1".into());
+            let n: usize = if i == st && (kind == 'x' || kind == 'y') { 1 } else { c[st..i].iter().collect::<String>().parse().map_err(|_| "syntax error: $")? };
+            if n == 0 || n > 100 {
+                return Err("syntax error: inlet or outlet out of range".into());
+            }
+            if n == 1 && mode != Mode::Ctl && matches!(kind, 'i' | 'f' | 's') {
+                return Err("first inlet of expr~/fexpr~ can only be a vector".into());
             }
             out.push(Tok::Dollar(kind, n - 1));
             continue;
         }
-        if ch.is_alphabetic() || ch == '_' {
+        if ch.is_alphanumeric() || ch == '_' {
             let st = i;
-            while i < c.len() && (c[i].is_alphanumeric() || c[i] == '_' || c[i] == '-' && false) {
+            while i < c.len() && (c[i].is_alphanumeric() || c[i] == '_') {
                 i += 1;
             }
             out.push(Tok::Ident(c[st..i].iter().collect()));
@@ -150,7 +255,7 @@ fn lex(s: &str) -> Result<Vec<Tok>, String> {
                 let one = ch.to_string();
                 match OPS.iter().find(|o| o.len() == 1 && **o == one) {
                     Some(op) => out.push(Tok::Op(op)),
-                    None => return Err(format!("syntax error at '{}'", ch)),
+                    None => return Err(format!("syntax error: {}", c[i..].iter().collect::<String>())),
                 }
             }
         }
@@ -178,22 +283,20 @@ impl Parser {
     fn expect(&mut self, t: Tok) -> Result<(), String> {
         match self.next() {
             Some(x) if x == t => Ok(()),
-            x => Err(format!("expected {:?}, got {:?}", t, x)),
+            Some(Tok::Comma) => Err("syntax error: illegal comma".into()),
+            None => Err("syntax error: missing operand".into()),
+            _ => Err("syntax error".into()),
         }
     }
     fn expr(&mut self) -> Result<E, String> {
         let c = self.binary(0)?;
-        if self.peek() == Some(&Tok::Op("=")) && matches!(c, E::Var(_) | E::Table(..)) {
+        if self.peek() == Some(&Tok::Op("=")) {
+            if !matches!(c, E::Var(_) | E::Table(..)) {
+                return Err("Bad left value: ".into());
+            }
             self.next();
             let rhs = self.expr()?;
             return Ok(E::Assign(Box::new(c), Box::new(rhs)));
-        }
-        if self.peek() == Some(&Tok::Op("?")) {
-            self.next();
-            let a = self.expr()?;
-            self.expect(Tok::Op(":"))?;
-            let b = self.expr()?;
-            return Ok(E::Call("if".into(), vec![c, a, b]));
         }
         Ok(c)
     }
@@ -215,21 +318,14 @@ impl Parser {
     }
     fn unary(&mut self) -> Result<E, String> {
         match self.peek() {
-            Some(Tok::Op("-")) => {
+            Some(Tok::Op(op @ ("-" | "!" | "~"))) => {
+                let op = *op;
                 self.next();
-                Ok(E::Un("-", Box::new(self.unary()?)))
+                Ok(E::Un(op, Box::new(self.unary()?)))
             }
             Some(Tok::Op("+")) => {
                 self.next();
                 self.unary()
-            }
-            Some(Tok::Op("!")) => {
-                self.next();
-                Ok(E::Un("!", Box::new(self.unary()?)))
-            }
-            Some(Tok::Op("~")) => {
-                self.next();
-                Ok(E::Un("~", Box::new(self.unary()?)))
             }
             _ => self.postfix(),
         }
@@ -252,30 +348,16 @@ impl Parser {
             match self.next() {
                 Some(Tok::Comma) => continue,
                 Some(Tok::RP) => break,
-                x => return Err(format!("expected , or ) got {:?}", x)),
+                None => return Err("syntax error: missing ')'".into()),
+                _ => return Err("syntax error".into()),
             }
         }
         Ok(v)
     }
-    fn tabref(&mut self) -> Result<TabRef, String> {
-        match self.next() {
-            Some(Tok::Ident(s)) => Ok(TabRef::Name(sym(&s))),
-            Some(Tok::Dollar('s', n)) => Ok(TabRef::Arg(n)),
-            x => Err(format!("expected table name, got {:?}", x)),
-        }
-    }
     fn postfix(&mut self) -> Result<E, String> {
         match self.next() {
-            Some(Tok::Num(s)) => {
-                if s.contains('.') || s.contains('e') || s.contains('E') {
-                    Ok(E::Num(V::F(s.parse::<f32>().map_err(|e| e.to_string())?)))
-                } else {
-                    Ok(E::Num(match s.parse::<i32>() {
-                        Ok(i) => V::I(i),
-                        Err(_) => V::F(s.parse::<f32>().unwrap_or(0.0)),
-                    }))
-                }
-            }
+            Some(Tok::Num(v)) => Ok(E::Num(v)),
+            Some(Tok::Str(s)) => Ok(E::Str(sym(&s))),
             Some(Tok::LP) => {
                 let e = self.expr()?;
                 self.expect(Tok::RP)?;
@@ -300,42 +382,39 @@ impl Parser {
                         Ok(E::Hist('y', n, Box::new(E::Num(V::I(-1)))))
                     }
                 }
-                'f' | 'i' | 'v' => Ok(E::In(k, n)),
-                _ => Err(format!("bad variable ${}", k)),
+                _ => Ok(E::In(k, n)),
             },
             Some(Tok::Ident(name)) => {
                 if self.peek() == Some(&Tok::LP) {
-                    if matches!(name.as_str(), "size" | "sum" | "Sum" | "avg" | "Avg") {
-                        self.expect(Tok::LP)?;
-                        let t = self.tabref()?;
-                        let mut rest = vec![];
-                        while self.peek() == Some(&Tok::Comma) {
-                            self.next();
-                            rest.push(self.expr()?);
-                        }
-                        self.expect(Tok::RP)?;
-                        return Ok(E::TabFn(name, t, rest));
-                    }
+                    let Some(&(fname, want)) = FUNCS.iter().find(|f| f.0 == name) else {
+                        return Err(format!("error: function {} not found", name));
+                    };
                     let a = self.args()?;
-                    Ok(E::Call(name, a))
+                    if want >= 0 && a.len() as i32 != want {
+                        return Err(format!("syntax error: function '{}' needs {} arguments", fname, want));
+                    }
+                    Ok(E::Call(fname, a))
                 } else if self.peek() == Some(&Tok::LB) {
                     let i = self.index()?;
                     Ok(E::Table(TabRef::Name(sym(&name)), Box::new(i)))
                 } else {
-                    match name.as_str() {
-                        "pi" | "M_PI" => Ok(E::Num(V::F(std::f32::consts::PI))),
-                        "e" | "M_E" => Ok(E::Num(V::F(std::f32::consts::E))),
-                        _ => Ok(E::Var(sym(&name))),
-                    }
+                    Ok(E::Var(sym(&name)))
                 }
             }
-            x => Err(format!("unexpected {:?}", x)),
+            Some(Tok::Comma) => Err("syntax error: illegal comma".into()),
+            None | Some(Tok::Op(_)) => Err("syntax error: missing operand".into()),
+            Some(_) => Err("syntax error".into()),
         }
     }
 }
 
 struct Ev<'a> {
     w: &'a World,
+    mode: Mode,
+    /// the expression's text, for messages
+    text: &'a str,
+    /// divide by zero already reported
+    dz: &'a Cell<bool>,
     ctl: &'a [V],
     syms: &'a [Option<Sym>],
     /// packed signal inputs for this block
@@ -347,82 +426,145 @@ struct Ev<'a> {
     ycur: &'a [f32],
 }
 
-fn arith(op: &str, a: V, b: V) -> V {
-    use V::*;
-    match (a, b) {
-        (I(x), I(y)) => match op {
-            "+" => I(x.wrapping_add(y)),
-            "-" => I(x.wrapping_sub(y)),
-            "*" => I(x.wrapping_mul(y)),
-            "/" => I(if y == 0 { 0 } else { x.wrapping_div(y) }),
-            "%" => I(if y == 0 { 0 } else { x.wrapping_rem(y) }),
-            _ => cmp_logic(op, a, b),
-        },
-        _ => {
-            let (x, y) = (a.f(), b.f());
-            match op {
-                "+" => F(x + y),
-                "-" => F(x - y),
-                "*" => F(x * y),
-                "/" => F(if y == 0.0 { 0.0 } else { x / y }),
-                "%" => {
-                    let (xi, yi) = (x as i32, y as i32);
-                    I(if yi == 0 { 0 } else { xi.wrapping_rem(yi) })
-                }
-                _ => cmp_logic(op, a, b),
-            }
+/// glibc's rand() from its default seed (Pd never seeds it; expr's random() uses it)
+fn c_rand() -> i32 {
+    use std::sync::Mutex;
+    static S: Mutex<Option<(Vec<i32>, usize)>> = Mutex::new(None);
+    let mut g = S.lock().unwrap_or_else(|p| p.into_inner());
+    let (r, k) = g.get_or_insert_with(|| {
+        let mut r = vec![0i32; 34];
+        r[0] = 1;
+        for i in 1..31 {
+            let v = (16807i64 * r[i - 1] as i64) % 2147483647;
+            r[i] = if v < 0 { (v + 2147483647) as i32 } else { v as i32 };
         }
+        for i in 31..34 {
+            r[i] = r[i - 31];
+        }
+        // the first 310 outputs are discarded
+        let mut st = r;
+        for _ in 34..344 {
+            let n = st.len();
+            let v = st[n - 31].wrapping_add(st[n - 3]);
+            st.push(v);
+        }
+        let len = st.len();
+        (st[len - 34..].to_vec(), 0)
+    });
+    // ring of the last 34 values: next = r[-31] + r[-3]
+    let n = r.len();
+    let a = r[(*k + n - 31) % n];
+    let b = r[(*k + n - 3) % n];
+    let v = a.wrapping_add(b);
+    r[*k] = v;
+    *k = (*k + 1) % n;
+    ((v as u32) >> 1) as i32
+}
+
+fn c_round_half_even(x: f64) -> f64 {
+    x.round_ties_even()
+}
+
+fn c_remainder(x: f64, y: f64) -> f64 {
+    if y == 0.0 || x.is_infinite() {
+        return f64::NAN;
+    }
+    x - y * (x / y).round_ties_even()
+}
+
+fn libm_erf(x: f64) -> f64 {
+    // W. J. Cody's rational approximations would match libm closer; this one is good to ~1e-7
+    let t = 1.0 / (1.0 + 0.5 * x.abs());
+    let y = 1.0
+        - t * (-x * x - 1.26551223
+            + t * (1.00002368 + t * (0.37409196 + t * (0.09678418 + t * (-0.18628806 + t * (0.27886807 + t * (-1.13520398 + t * (1.48851587 + t * (-0.82215223 + t * 0.17087277)))))))))
+            .exp();
+    if x >= 0.0 {
+        y
+    } else {
+        -y
     }
 }
-fn cmp_logic(op: &str, a: V, b: V) -> V {
-    let (x, y) = (a.f(), b.f());
-    V::I(match op {
-        "<" => (x < y) as i32,
-        ">" => (x > y) as i32,
-        "<=" => (x <= y) as i32,
-        ">=" => (x >= y) as i32,
-        "==" => (x == y) as i32,
-        "!=" => (x != y) as i32,
-        "&&" => (a.truth() && b.truth()) as i32,
-        "||" => (a.truth() || b.truth()) as i32,
-        "&" => a.i() & b.i(),
-        "|" => a.i() | b.i(),
-        "^" => a.i() ^ b.i(),
-        "<<" => a.i().wrapping_shl(b.i() as u32),
-        ">>" => a.i().wrapping_shr(b.i() as u32),
-        _ => 0,
-    })
+
+fn s_of(s: &str) -> V {
+    V::S(sym(s))
 }
 
 impl<'a> Ev<'a> {
-    fn table(&self, t: &TabRef) -> Option<Array> {
-        let name = match t {
-            TabRef::Name(s) => s.clone(),
-            TabRef::Arg(n) => self.syms.get(*n).cloned().flatten()?,
-        };
-        self.w.array(&name)
+    fn err(&self, msg: &str) {
+        self.w.error(&format!("expr: '{}'", self.text));
+        self.w.error(msg);
     }
+    fn divzero(&self) {
+        if !self.dz.get() {
+            let et = match self.mode {
+                Mode::Ctl => "expr",
+                Mode::Sig => "expr~",
+                Mode::F => "fexpr~",
+            };
+            self.w.post(&format!("{} divide by zero detected - '{}'", et, self.text));
+            self.dz.set(true);
+        }
+    }
+    fn tabname(&self, t: &TabRef) -> Option<Sym> {
+        match t {
+            TabRef::Name(s) => Some(s.clone()),
+            TabRef::Arg(n) => self.syms.get(*n).cloned().flatten(),
+        }
+    }
+    /// A string argument (a symbol value), or an error and None.
+    fn string(&self, v: &V) -> Option<String> {
+        match v {
+            V::S(s) => Some(s.to_string()),
+            _ => {
+                self.w.error(&format!("expr: '{}' - argument not a string - type = {}", self.text, if matches!(v, V::I(_)) { 1 } else { 2 }));
+                None
+            }
+        }
+    }
+    fn var(&self, s: &Sym) -> V {
+        if &**s == "sys_idx" {
+            return V::I(self.i as i64);
+        }
+        match self.w.values.get(s) {
+            Some(c) => V::F(c.get()),
+            None => {
+                self.err(&format!("no such var '{}'", s));
+                V::I(0)
+            }
+        }
+    }
+    /// The table a function argument names.
+    fn table_arg(&self, v: &V) -> Option<(Sym, Array)> {
+        let V::S(s) = v else {
+            self.w.post(&format!("expr:'{}' arg to function needs to be a table name", self.text));
+            return None;
+        };
+        match self.w.array(s) {
+            Some(a) => Some((s.clone(), a)),
+            None => {
+                self.w.error(&format!("expr: '{}':  '{}': no such table ", self.text, s));
+                None
+            }
+        }
+    }
+
     fn eval(&self, e: &E) -> V {
         match e {
-            E::Num(v) => *v,
+            E::Num(v) => v.clone(),
+            E::Str(s) => V::S(s.clone()),
             E::In(k, n) => match k {
                 'v' | 'x' => {
                     if (n + 1) * self.n <= self.sig.len() {
                         V::F(self.sig[n * self.n + self.i])
                     } else {
-                        self.ctl.get(*n).copied().unwrap_or(V::F(0.0))
+                        self.ctl.get(*n).cloned().unwrap_or(V::F(0.0))
                     }
                 }
-                'i' => V::I(self.ctl.get(*n).copied().unwrap_or(V::I(0)).i()),
-                _ => {
-                    if (n + 1) * self.n <= self.sig.len() {
-                        V::F(self.sig[n * self.n + self.i])
-                    } else {
-                        V::F(self.ctl.get(*n).copied().unwrap_or(V::F(0.0)).f())
-                    }
-                }
+                'i' => V::I(self.ctl.get(*n).map(|v| v.l()).unwrap_or(0)),
+                _ => V::F(self.ctl.get(*n).map(|v| v.f()).unwrap_or(0.0)),
             },
-            E::Sym(_) => V::F(0.0),
+            E::Sym(n) => V::S(self.syms.get(*n).cloned().flatten().unwrap_or_else(|| sym(""))),
             E::Hist(k, n, idx) => {
                 let off = self.eval(idx).f().round() as i64;
                 let off = off.min(0);
@@ -443,36 +585,58 @@ impl<'a> Ev<'a> {
                 V::F(v)
             }
             E::Table(t, idx) => {
-                let i = self.eval(idx).f();
-                match self.table(t) {
+                let iv = self.eval(idx);
+                let Some(name) = self.tabname(t) else {
+                    self.w.error("no such table '(null)'");
+                    return V::F(0.0);
+                };
+                match self.w.array(&name) {
                     Some(a) => {
                         let a = a.borrow();
                         if a.is_empty() {
-                            V::F(0.0)
-                        } else {
-                            let i = (i.max(0.0) as usize).min(a.len() - 1);
-                            V::F(a[i])
+                            return V::F(0.0);
                         }
+                        if let V::S(_) = iv {
+                            self.err(&format!("expr: bad argument for table '{}'", name));
+                            return V::I(0);
+                        }
+                        let i = iv.l().clamp(0, a.len() as i64 - 1) as usize;
+                        V::F(a[i])
                     }
-                    None => V::F(0.0),
+                    None => {
+                        self.w.error(&format!("no such table '{}'", name));
+                        V::F(0.0)
+                    }
                 }
             }
-            E::Var(s) => V::F(self.w.values.get(s).map(|c| c.get()).unwrap_or(0.0)),
+            E::Var(s) => self.var(s),
             E::Assign(target, rhs) => {
                 let v = self.eval(rhs);
+                if let V::S(_) = v {
+                    self.err(&format!("bad right value - '{}'", self.text));
+                    return V::I(0);
+                }
                 match &**target {
-                    E::Var(s) => {
-                        if let Some(c) = self.w.values.get(s) {
-                            c.set(v.f());
+                    E::Var(s) => match self.w.values.get(s) {
+                        Some(c) => c.set(v.f()),
+                        None => {
+                            self.err(&format!("no such var '{}'", s));
+                            return V::I(0);
                         }
-                    }
+                    },
                     E::Table(t, idx) => {
-                        let i = self.eval(idx).f();
-                        if let Some(a) = self.table(t) {
-                            let mut a = a.borrow_mut();
-                            if !a.is_empty() {
-                                let i = (i.max(0.0) as usize).min(a.len() - 1);
-                                a[i] = v.f();
+                        let i = self.eval(idx).l();
+                        match self.tabname(t).and_then(|n| self.w.array(&n).map(|a| (n, a))) {
+                            Some((_, a)) => {
+                                let mut a = a.borrow_mut();
+                                if !a.is_empty() {
+                                    let i = i.clamp(0, a.len() as i64 - 1) as usize;
+                                    a[i] = v.f();
+                                }
+                            }
+                            None => {
+                                self.w.error(&format!("no such table '{}'", self.tabname(t).map(|s| s.to_string()).unwrap_or_else(|| "(null)".into())));
+                                return V::I(0);
                             }
                         }
                     }
@@ -482,130 +646,377 @@ impl<'a> Ev<'a> {
             }
             E::Un(op, a) => {
                 let v = self.eval(a);
-                match *op {
-                    "-" => match v {
-                        V::I(i) => V::I(-i),
-                        V::F(f) => V::F(-f),
-                    },
-                    "!" => V::I(!v.truth() as i32),
-                    _ => V::I(!v.i()),
+                match (*op, &v) {
+                    ("-", V::I(i)) => V::I(i.wrapping_neg()),
+                    ("-", V::F(f)) => V::F(-f),
+                    ("!", V::I(i)) => V::I((*i == 0) as i64),
+                    ("!", V::F(f)) => V::F((*f == 0.0) as i32 as f32),
+                    ("~", V::I(i)) => V::I(!i),
+                    ("~", V::F(f)) => V::F(!(*f as i64) as f32),
+                    _ => {
+                        self.w.error(&format!("expr: ex_eval: bad left type"));
+                        V::I(0)
+                    }
                 }
             }
             E::Bin(op, a, b) => {
                 let (x, y) = (self.eval(a), self.eval(b));
-                arith(op, x, y)
+                self.arith(op, x, y)
             }
-            E::TabFn(f, t, rest) => {
-                let Some(a) = self.table(t) else { return V::F(0.0) };
-                let a = a.borrow();
-                match f.as_str() {
-                    "size" => V::I(a.len() as i32),
-                    "sum" => V::F(a.iter().sum()),
-                    "avg" => V::F(if a.is_empty() { 0.0 } else { a.iter().sum::<f32>() / a.len() as f32 }),
-                    _ => {
-                        let lo = rest.first().map(|e| self.eval(e).f().max(0.0) as usize).unwrap_or(0).min(a.len());
-                        let hi = rest.get(1).map(|e| self.eval(e).f().max(0.0) as usize + 1).unwrap_or(a.len()).min(a.len()).max(lo);
-                        let s: f32 = a[lo..hi].iter().sum();
-                        V::F(if f == "Avg" && hi > lo { s / (hi - lo) as f32 } else { s })
-                    }
-                }
+            E::Call(f, args) => self.call(f, args),
+        }
+    }
+
+    fn arith(&self, op: &str, a: V, b: V) -> V {
+        use V::*;
+        if matches!(a, S(_)) || matches!(b, S(_)) {
+            self.w.error(&format!("expr: ex_eval: bad {} type", if matches!(b, S(_)) { "right" } else { "left" }));
+            return I(0);
+        }
+        // the operators Pd evaluates on (int) casts
+        let ints = |f: fn(i32, i32) -> i32| -> V {
+            let r = f(a.i(), b.i()) as i64;
+            if matches!((&a, &b), (I(_), I(_))) {
+                I(r)
+            } else {
+                F(r as f32)
             }
-            E::Call(f, args) => {
-                if f == "if" && args.len() == 3 {
-                    return if self.eval(&args[0]).truth() { self.eval(&args[1]) } else { self.eval(&args[2]) };
+        };
+        match op {
+            "<<" => return ints(|x, y| x.wrapping_shl(y as u32)),
+            ">>" => return ints(|x, y| x.wrapping_shr(y as u32)),
+            "&" => return ints(|x, y| x & y),
+            "|" => return ints(|x, y| x | y),
+            "^" => return ints(|x, y| x ^ y),
+            "&&" => return ints(|x, y| (x != 0 && y != 0) as i32),
+            "||" => return ints(|x, y| (x != 0 || y != 0) as i32),
+            "%" => {
+                if b.i() == 0 {
+                    self.divzero();
+                    return ints(|_, _| 0);
                 }
-                let v: Vec<V> = args.iter().map(|a| self.eval(a)).collect();
-                let x = v.first().map(|v| v.f()).unwrap_or(0.0);
-                let y = v.get(1).map(|v| v.f()).unwrap_or(0.0);
-                let fl = |r: f32| V::F(r);
-                match f.as_str() {
-                    "min" => match (v.first(), v.get(1)) {
-                        (Some(V::I(a)), Some(V::I(b))) => V::I(*a.min(b)),
-                        _ => fl(x.min(y)),
-                    },
-                    "max" => match (v.first(), v.get(1)) {
-                        (Some(V::I(a)), Some(V::I(b))) => V::I(*a.max(b)),
-                        _ => fl(x.max(y)),
-                    },
-                    "int" | "trunc" => V::I(x as i32),
-                    "rint" | "round" => fl(x.round()),
-                    "floor" => fl(x.floor()),
-                    "ceil" => fl(x.ceil()),
-                    "abs" => match v.first() {
-                        Some(V::I(i)) => V::I(i.abs()),
-                        _ => fl(x.abs()),
-                    },
-                    "fabs" => fl(x.abs()),
-                    "sqrt" => fl(if x > 0.0 { x.sqrt() } else { 0.0 }),
-                    "cbrt" => fl(x.cbrt()),
-                    "exp" => fl(x.exp()),
-                    "expm1" => fl(x.exp_m1()),
-                    "log" | "ln" => fl(if x > 0.0 { x.ln() } else { -1000.0 }),
-                    "log10" => fl(if x > 0.0 { x.log10() } else { -1000.0 }),
-                    "log1p" => fl(x.ln_1p()),
-                    "pow" => fl(crate::objects::math::pd_pow(x, y)),
-                    "sin" => fl(x.sin()),
-                    "cos" => fl(x.cos()),
-                    "tan" => fl(x.tan()),
-                    "asin" => fl(x.asin()),
-                    "acos" => fl(x.acos()),
-                    "atan" => fl(x.atan()),
-                    "atan2" => fl(x.atan2(y)),
-                    "sinh" => fl(x.sinh()),
-                    "cosh" => fl(x.cosh()),
-                    "tanh" => fl(x.tanh()),
-                    "asinh" => fl(x.asinh()),
-                    "acosh" => fl(x.acosh()),
-                    "atanh" => fl(x.atanh()),
-                    "fmod" => fl(if y == 0.0 { 0.0 } else { x % y }),
-                    "hypot" => fl(x.hypot(y)),
-                    "copysign" => fl(x.copysign(y)),
-                    "ldexp" => fl(x * 2f32.powi(y as i32)),
-                    "fact" => {
-                        let mut r = 1.0f64;
-                        for k in 2..=(x.max(0.0) as i64).min(170) {
-                            r *= k as f64;
+                return ints(|x, y| x.wrapping_rem(y));
+            }
+            _ => {}
+        }
+        match (&a, &b) {
+            (I(x), I(y)) => {
+                let (x, y) = (*x, *y);
+                I(match op {
+                    "+" => x.wrapping_add(y),
+                    "-" => x.wrapping_sub(y),
+                    "*" => x.wrapping_mul(y),
+                    "/" => {
+                        if y == 0 {
+                            self.divzero();
+                            0
+                        } else {
+                            x.wrapping_div(y)
                         }
-                        fl(r as f32)
                     }
-                    "random" => {
-                        let lo = v.first().map(|v| v.i()).unwrap_or(0);
-                        let hi = v.get(1).map(|v| v.i()).unwrap_or(1);
-                        let span = (hi - lo).max(1) as f64;
-                        V::I(lo + (rand01() * span) as i32)
+                    "<" => (x < y) as i64,
+                    ">" => (x > y) as i64,
+                    "<=" => (x <= y) as i64,
+                    ">=" => (x >= y) as i64,
+                    "==" => (x == y) as i64,
+                    "!=" => (x != y) as i64,
+                    _ => 0,
+                })
+            }
+            _ => {
+                let (x, y) = (a.f(), b.f());
+                F(match op {
+                    "+" => x + y,
+                    "-" => x - y,
+                    "*" => x * y,
+                    "/" => {
+                        if y == 0.0 {
+                            self.divzero();
+                            0.0
+                        } else {
+                            x / y
+                        }
                     }
-                    "isnan" => V::I(x.is_nan() as i32),
-                    "isinf" => V::I(x.is_infinite() as i32),
-                    "finite" => V::I(x.is_finite() as i32),
-                    "imodf" => V::I(x.trunc() as i32),
-                    "modf" => fl(x.fract()),
-                    "erf" => fl(erf(x as f64) as f32),
-                    "erfc" => fl(1.0 - erf(x as f64) as f32),
-                    "drem" => fl(x - y * (x / y).round()),
-                    _ => V::F(0.0),
-                }
+                    "<" => (x < y) as i32 as f32,
+                    ">" => (x > y) as i32 as f32,
+                    "<=" => (x <= y) as i32 as f32,
+                    ">=" => (x >= y) as i32 as f32,
+                    "==" => (x == y) as i32 as f32,
+                    "!=" => (x != y) as i32 as f32,
+                    _ => 0.0,
+                })
             }
         }
     }
-}
 
-fn rand01() -> f64 {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    // one sequence for the whole program (the engine runs on whichever thread holds its lock)
-    static S: AtomicU32 = AtomicU32::new(1489853723);
-    let v = S.load(Ordering::Relaxed).wrapping_mul(1103515245).wrapping_add(12345);
-    S.store(v, Ordering::Relaxed);
-    (v >> 1) as f64 / (1u64 << 31) as f64
-}
+    fn call(&self, f: &str, args: &[E]) -> V {
+        if f == "if" {
+            return if self.eval(&args[0]).f() != 0.0 { self.eval(&args[1]) } else { self.eval(&args[2]) };
+        }
+        let v: Vec<V> = args.iter().map(|a| self.eval(a)).collect();
+        // numeric functions: Pd's FUNC_EVAL in double; `fltret` false keeps int for int input
+        let num = |k: usize| -> Option<&V> {
+            let x = v.get(k)?;
+            if let V::S(_) = x {
+                self.w.error(&format!("expr: FUNC_EVAL({}): bad left type 3", 0));
+                return None;
+            }
+            Some(x)
+        };
+        let un = |func: fn(f64) -> f64, fltret: bool| -> V {
+            let Some(x) = num(0) else { return V::I(0) };
+            match x {
+                V::I(i) if !fltret => V::I(func(*i as f64) as i32 as i64),
+                _ => V::F(func(x.d()) as f32),
+            }
+        };
+        let bin = |func: fn(f64, f64) -> f64, fltret: bool| -> V {
+            let (Some(x), Some(y)) = (num(0), num(1)) else { return V::I(0) };
+            match (x, y) {
+                (V::I(a), V::I(b)) if !fltret => V::I(func(*a as f64, *b as f64) as i32 as i64),
+                _ => V::F(func(x.d(), y.d()) as f32),
+            }
+        };
+        let s = |k: usize| v.get(k).and_then(|x| self.string(x));
+        let n = |k: usize| v.get(k).map(|x| x.i()).unwrap_or(0);
+        match f {
+            "min" => bin(|a, b| if a > b { b } else { a }, false),
+            "max" => bin(|a, b| if a > b { a } else { b }, false),
+            "int" => {
+                let Some(x) = num(0) else { return V::I(0) };
+                V::I(x.d() as i32 as i64)
+            }
+            "rint" | "nearbyint" => un(c_round_half_even, true),
+            "float" => un(|x| x as f32 as f64, true),
+            "fmod" => bin(|a, b| a % b, true),
+            "floor" => un(f64::floor, true),
+            "ceil" => un(f64::ceil, true),
+            "pow" => bin(f64::powf, true),
+            "sqrt" => un(f64::sqrt, true),
+            "exp" => un(f64::exp, true),
+            "log10" => un(f64::log10, true),
+            "ln" | "log" => un(f64::ln, true),
+            "sin" => un(f64::sin, true),
+            "cos" => un(f64::cos, true),
+            "tan" => un(f64::tan, true),
+            "asin" => un(f64::asin, true),
+            "acos" => un(f64::acos, true),
+            "atan" => un(f64::atan, true),
+            "atan2" => bin(f64::atan2, true),
+            "sinh" => un(f64::sinh, true),
+            "cosh" => un(f64::cosh, true),
+            "tanh" => un(f64::tanh, true),
+            "asinh" => un(f64::asinh, true),
+            "acosh" => un(f64::acosh, true),
+            "atanh" => un(f64::atanh, true),
+            "fact" => un(
+                |x| {
+                    let i = x as i32;
+                    if i <= 0 {
+                        return 1.0;
+                    }
+                    // Pd multiplies in a float
+                    let mut r: f32 = 1.0;
+                    for k in 1..=i {
+                        r *= k as f32;
+                    }
+                    r as f64
+                },
+                true,
+            ),
+            "random" => {
+                let (Some(a), Some(b)) = (num(0), num(1)) else { return V::I(0) };
+                let (i1, i2) = (a.i(), b.i());
+                let j = c_rand() & 0x7fff;
+                let r = i1.wrapping_add((((i2.wrapping_sub(i1)) as f32 * j as f32) as f64 / 32768.0) as i32);
+                if matches!((a, b), (V::I(_), V::I(_))) {
+                    V::I(r as i64)
+                } else {
+                    V::F(r as f32)
+                }
+            }
+            "abs" => un(f64::abs, false),
+            "ldexp" => {
+                let (Some(x), Some(y)) = (num(0), num(1)) else { return V::I(0) };
+                V::F((x.d() * 2f64.powi(y.i())) as f32)
+            }
+            "imodf" => un(f64::trunc, true),
+            "modf" => un(f64::fract, true),
+            "mtof" => un(|x| crate::objects::math::mtof(x as f32) as f64, true),
+            "ftom" => un(|x| crate::objects::math::ftom(x as f32) as f64, true),
+            "dbtorms" => un(|x| crate::objects::math::dbtorms(x as f32) as f64, true),
+            "rmstodb" => un(|x| crate::objects::math::rmstodb(x as f32) as f64, true),
+            "dbtopow" => un(|x| crate::objects::math::dbtopow(x as f32) as f64, true),
+            "powtodb" => un(|x| crate::objects::math::powtodb(x as f32) as f64, true),
+            "isnan" => un(|x| x.is_nan() as i32 as f64, false),
+            "isinf" => un(|x| if x.is_infinite() { x.signum() } else { 0.0 }, false),
+            "finite" => un(|x| x.is_finite() as i32 as f64, false),
+            "cbrt" => un(f64::cbrt, true),
+            "round" => un(f64::round, true),
+            "trunc" => un(f64::trunc, true),
+            "erf" => un(libm_erf, true),
+            "erfc" => un(|x| 1.0 - libm_erf(x), true),
+            "expm1" => un(f64::exp_m1, true),
+            "log1p" => un(f64::ln_1p, true),
+            "copysign" => bin(f64::copysign, true),
+            "remainder" => bin(c_remainder, true),
+            "hypot" => bin(f64::hypot, true),
+            // strings
+            "symbol" | "sym" => self.to_symbol(&v),
+            "tolower" | "toupper" | "tonlower" | "tonupper" => {
+                let Some(t) = s(0) else { return V::I(0) };
+                let lim = if f.starts_with("ton") { n(1).max(0) as usize } else { usize::MAX };
+                let up = f.ends_with("upper");
+                let r: String = t.bytes().enumerate().map(|(k, c)| if k < lim { if up { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() } } else { c } as char).collect();
+                s_of(&r)
+            }
+            "strlen" => s(0).map(|t| V::I(t.len() as i64)).unwrap_or(V::I(0)),
+            "strcat" => {
+                let mut r = String::new();
+                for k in 0..v.len() {
+                    match s(k) {
+                        Some(t) => r.push_str(&t),
+                        None => return V::I(0),
+                    }
+                }
+                s_of(&r)
+            }
+            "strncat" => {
+                let (Some(a), Some(b)) = (s(0), s(1)) else { return V::I(0) };
+                let k = n(2).max(0) as usize;
+                s_of(&format!("{}{}", a, &b[..k.min(b.len())]))
+            }
+            "strcmp" | "strncmp" | "strcasecmp" | "strncasecmp" => {
+                let (Some(mut a), Some(mut b)) = (s(0), s(1)) else { return V::I(0) };
+                if f.contains("case") {
+                    a = a.to_ascii_lowercase();
+                    b = b.to_ascii_lowercase();
+                }
+                let (a, b) = (a.into_bytes(), b.into_bytes());
+                let lim = if f.contains('n') && f != "strcasecmp" { n(2).max(0) as usize } else { usize::MAX };
+                let mut r = 0i64;
+                for k in 0..lim {
+                    let (x, y) = (a.get(k).copied().unwrap_or(0), b.get(k).copied().unwrap_or(0));
+                    if x != y {
+                        r = x as i64 - y as i64;
+                        break;
+                    }
+                    if x == 0 {
+                        break;
+                    }
+                }
+                V::I(r)
+            }
+            "strpbrk" => {
+                let (Some(a), Some(b)) = (s(0), s(1)) else { return V::I(0) };
+                match a.find(|c: char| b.contains(c)) {
+                    Some(k) => s_of(&a[k..]),
+                    None => s_of(""),
+                }
+            }
+            "strspn" | "strcspn" => {
+                let (Some(a), Some(b)) = (s(0), s(1)) else { return V::I(0) };
+                let inn = f == "strspn";
+                V::I(a.chars().take_while(|c| b.contains(*c) == inn).count() as i64)
+            }
+            "var" => match &v[0] {
+                V::S(s) => self.var(s),
+                x => {
+                    self.err(&format!("var(): argument not a string - type = {}", if matches!(x, V::I(_)) { 1 } else { 2 }));
+                    V::I(0)
+                }
+            },
+            "size" | "sum" | "avg" | "Sum" | "Avg" => {
+                let Some((_, a)) = self.table_arg(&v[0]) else { return V::I(0) };
+                let a = a.borrow();
+                let size = a.len() as i64;
+                match f {
+                    "size" => V::I(size),
+                    "sum" | "avg" => {
+                        let mut sum = 0f32;
+                        for x in a.iter() {
+                            sum += *x;
+                        }
+                        if self.mode != Mode::Ctl && f == "sum" {
+                            // Pd's expr~ outputs the size here (sic)
+                            return V::F(size as f32);
+                        }
+                        V::F(if f == "avg" { sum / size as f32 } else { sum })
+                    }
+                    _ => {
+                        let (n1, n2) = (v[1].l().max(0), v[2].l());
+                        let n2 = if f == "Sum" { n2.min(size) } else { n2.min(size - 1) };
+                        let mut sum = 0f32;
+                        let mut k = n1;
+                        while k <= n2 {
+                            if k >= 0 && k < size {
+                                sum += a[k as usize];
+                            }
+                            k += 1;
+                        }
+                        V::F(if f == "Avg" { sum / (n2 - n1 + 1) as f32 } else { sum })
+                    }
+                }
+            }
+            _ => V::I(0),
+        }
+    }
 
-fn erf(x: f64) -> f64 {
-    // Abramowitz-Stegun 7.1.26
-    let t = 1.0 / (1.0 + 0.3275911 * x.abs());
-    let y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * (-x * x).exp();
-    if x >= 0.0 {
-        y
-    } else {
-        -y
+    fn to_symbol(&self, v: &[V]) -> V {
+        let fmt_f = |x: f32, prec: Option<i32>, width: Option<i32>| -> String {
+            let p = prec.map(|p| p.max(0) as usize).unwrap_or(6);
+            let s = format!("{:.*}", p, x);
+            match width {
+                Some(w) => format!("{:>1$}", s, w.max(0) as usize),
+                None => s,
+            }
+        };
+        match v.len() {
+            0 => s_of(""),
+            1 => match &v[0] {
+                V::S(s) => V::S(s.clone()),
+                V::I(i) => s_of(&i.to_string()),
+                V::F(x) => {
+                    // "%.6f", trailing zeros dropped (one is kept after the point)
+                    let mut s = format!("{:.6}", x);
+                    while s.ends_with('0') && !s.ends_with(".0") {
+                        s.pop();
+                    }
+                    s_of(&s)
+                }
+            },
+            2 | 3 => {
+                let num1 = v[1].i();
+                let width = if v.len() == 3 { Some(v[2].i()) } else { None };
+                match &v[0] {
+                    V::S(s) => {
+                        let t: String = s.chars().take(num1.max(0) as usize).collect();
+                        s_of(&match width {
+                            Some(w) => format!("{:>1$}", t, w.max(0) as usize),
+                            None => t,
+                        })
+                    }
+                    V::I(i) => {
+                        let mut t = i.abs().to_string();
+                        while (t.len() as i32) < num1 {
+                            t.insert(0, '0');
+                        }
+                        if *i < 0 {
+                            t.insert(0, '-');
+                        }
+                        s_of(&match width {
+                            Some(w) => format!("{:>1$}", t, w.max(0) as usize),
+                            None => t,
+                        })
+                    }
+                    V::F(x) => s_of(&fmt_f(*x, Some(num1), width)),
+                }
+            }
+            _ => {
+                self.err("expr: symbol/sym takes no more than 3 arguments");
+                V::I(0)
+            }
+        }
     }
 }
 
@@ -625,41 +1036,31 @@ fn scan(e: &E, f: &mut dyn FnMut(char, usize)) {
             }
             scan(i, f)
         }
-        E::TabFn(_, t, r) => {
-            if let TabRef::Arg(n) = t {
-                f('s', *n);
-            }
-            r.iter().for_each(|x| scan(x, f))
-        }
         E::Un(_, a) => scan(a, f),
-        E::Bin(_, a, b) => {
+        E::Bin(_, a, b) | E::Assign(a, b) => {
             scan(a, f);
             scan(b, f)
         }
         E::Call(_, a) => a.iter().for_each(|x| scan(x, f)),
-        E::Assign(t, r) => {
-            scan(t, f);
-            scan(r, f)
-        }
         _ => {}
     }
 }
 
-fn vars(e: &E, out: &mut Vec<Sym>) {
-    match e {
-        E::Var(s) => out.push(s.clone()),
-        E::Hist(_, _, a) | E::Table(_, a) | E::Un(_, a) => vars(a, out),
-        E::Bin(_, a, b) | E::Assign(a, b) => {
-            vars(a, out);
-            vars(b, out)
-        }
-        E::Call(_, v) | E::TabFn(_, _, v) => v.iter().for_each(|x| vars(x, out)),
-        _ => {}
-    }
+/// Pd's expression text (its binbuf text): atoms joined by spaces, `,` and `;` escaped.
+fn expr_text(a: &[Atom]) -> String {
+    a.iter()
+        .map(|x| match x.to_string().as_str() {
+            "," => "\\,".to_string(),
+            ";" => "\\;".to_string(),
+            t => t.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 struct Expr {
     mode: Mode,
+    text: String,
     exprs: Vec<E>,
     nin: usize,
     nsig: usize,
@@ -667,34 +1068,39 @@ struct Expr {
     syms: Vec<Option<Sym>>,
     xprev: Vec<Vec<f32>>,
     yprev: Vec<Vec<f32>>,
+    dz: Cell<bool>,
 }
 
 impl Expr {
     fn new(a: &[Atom], mode: Mode, cx: &mut NewCx) -> Result<Box<dyn Obj>, String> {
-        let text: String = a.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ");
+        let text = expr_text(a);
         let mut exprs = vec![];
-        for part in text.split(';') {
+        let fail = |cx: &mut NewCx, part: &str, e: String| -> String {
+            if e.starts_with("syntax error: function") {
+                cx.w.error(&format!("expr: '{}'", part.trim()));
+                cx.w.error(&e);
+            } else if e.starts_with("syntax error: illegal comma") || e.starts_with("syntax error: missing operand") || e.starts_with("Bad left") {
+                cx.w.post(&format!("expr: '{}' - {}", part.trim(), e));
+            } else {
+                cx.w.post(&format!("expr: {}", e));
+            }
+            "syntax error".into()
+        };
+        for part in text.split("\\;") {
             if part.trim().is_empty() {
                 continue;
             }
-            let toks = lex(part)?;
+            let toks = lex(part, mode).map_err(|e| fail(cx, part, e))?;
             let mut p = Parser { t: toks, p: 0 };
-            let e = p.expr()?;
+            let e = p.expr().map_err(|e| fail(cx, part, e))?;
             if p.p < p.t.len() {
-                return Err(format!("syntax error in '{}'", part.trim()));
+                let e = if p.t[p.p] == Tok::Comma { "syntax error: illegal comma".to_string() } else { "syntax error".to_string() };
+                return Err(fail(cx, part, e));
             }
             exprs.push(e);
         }
         if exprs.is_empty() {
-            return Err("empty expression".into());
-        }
-        // variables are [value]s; make sure they exist so assignments can store
-        let mut vs = vec![];
-        for e in &exprs {
-            vars(e, &mut vs);
-        }
-        for v in vs {
-            cx.w.value(&v);
+            return Err("syntax error".into());
         }
         let mut nin = 1;
         let mut nsig = if mode == Mode::Ctl { 0 } else { 1 };
@@ -713,18 +1119,21 @@ impl Expr {
         }
         let ctl = (0..nin).map(|i| if kinds.get(&i) == Some(&'i') { V::I(0) } else { V::F(0.0) }).collect();
         let nout = exprs.len();
-        Ok(Box::new(Expr { mode, exprs, nin, nsig, ctl, syms: vec![None; nin], xprev: vec![vec![0.0; 64]; nin], yprev: vec![vec![0.0; 64]; nout] }))
+        Ok(Box::new(Expr { mode, text, exprs, nin, nsig, ctl, syms: vec![None; nin], xprev: vec![vec![0.0; 64]; nin], yprev: vec![vec![0.0; 64]; nout], dz: Cell::new(false) }))
     }
     fn set_inlet(&mut self, i: usize, a: &Atom) {
         match a {
             Atom::F(f) => {
                 self.ctl[i] = match self.ctl[i] {
-                    V::I(_) => V::I(*f as i32),
-                    V::F(_) => V::F(*f),
+                    V::I(_) => V::I(*f as i64),
+                    _ => V::F(*f),
                 }
             }
             Atom::S(s) => self.syms[i] = Some(s.clone()),
         }
+    }
+    fn ev<'a>(&'a self, w: &'a World, sig: &'a [f32], n: usize, i: usize, ycur: &'a [f32]) -> Ev<'a> {
+        Ev { w, mode: self.mode, text: &self.text, dz: &self.dz, ctl: &self.ctl, syms: &self.syms, sig, n, i, xprev: &self.xprev, yprev: &self.yprev, ycur }
     }
 }
 
@@ -781,14 +1190,14 @@ impl Obj for Expr {
         if inlet != 0 {
             return;
         }
-        // like Pd, evaluate (and output) the rightmost expression first
-        let vals: Vec<f32> = {
-            let ev = Ev { w: cx.w, ctl: &self.ctl, syms: &self.syms, sig: &[], n: 1, i: 0, xprev: &[], yprev: &[], ycur: &[] };
-            self.exprs.iter().rev().map(|e| ev.eval(e).f()).collect()
-        };
-        let nex = vals.len();
-        for (k, v) in vals.iter().enumerate() {
-            cx.outf(nex - 1 - k, *v);
+        // like Pd, evaluate and output the rightmost expression first
+        let nex = self.exprs.len();
+        for k in (0..nex).rev() {
+            let v = self.ev(cx.w, &[], 1, 0, &[]).eval(&self.exprs[k]);
+            match v {
+                V::S(s) => cx.out(k, Msg::new(sym("symbol"), vec![Atom::S(s)])),
+                v => cx.outf(k, v.f()),
+            }
         }
     }
     fn perform(&mut self, ins: &[f32], outs: &mut [f32], cx: &mut DspCx) {
@@ -800,8 +1209,7 @@ impl Obj for Expr {
         }
         let nex = self.exprs.len();
         if self.mode == Mode::Sig {
-            let ev = Ev { w: cx.w, ctl: &self.ctl, syms: &self.syms, sig: ins, n, i: 0, xprev: &[], yprev: &[], ycur: &[] };
-            let mut ev = ev;
+            let mut ev = self.ev(cx.w, ins, n, 0, &[]);
             for i in 0..n {
                 ev.i = i;
                 for k in 0..nex {
@@ -812,10 +1220,7 @@ impl Obj for Expr {
             let mut ycur = vec![0.0f32; nex * n];
             for i in 0..n {
                 for k in 0..nex {
-                    let v = {
-                        let ev = Ev { w: cx.w, ctl: &self.ctl, syms: &self.syms, sig: ins, n, i, xprev: &self.xprev, yprev: &self.yprev, ycur: &ycur };
-                        ev.eval(&self.exprs[k]).f()
-                    };
+                    let v = self.ev(cx.w, ins, n, i, &ycur).eval(&self.exprs[k]).f();
                     ycur[k * n + i] = v;
                 }
             }
@@ -834,10 +1239,12 @@ impl Obj for Expr {
 mod tests {
     use super::*;
     fn ev(s: &str, ctl: &[V]) -> V {
-        let mut p = Parser { t: lex(s).unwrap(), p: 0 };
+        let mut p = Parser { t: lex(s, Mode::Ctl).unwrap(), p: 0 };
         let e = p.expr().unwrap();
         let mut w = crate::engine::Engine::new(48000.0, 0, 0);
-        let ev = Ev { w: &mut w.w, ctl, syms: &[], sig: &[], n: 1, i: 0, xprev: &[], yprev: &[], ycur: &[] };
+        w.w.value(&sym("zz"));
+        let dz = Cell::new(false);
+        let ev = Ev { w: &w.w, mode: Mode::Ctl, text: s, dz: &dz, ctl, syms: &[], sig: &[], n: 1, i: 0, xprev: &[], yprev: &[], ycur: &[] };
         ev.eval(&e)
     }
     #[test]

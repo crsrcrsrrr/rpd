@@ -2,10 +2,12 @@
 
 mod atom;
 mod engine;
+mod gem;
 mod gui;
 mod io;
 mod jackio;
 mod objects;
+mod paths;
 mod patch;
 mod sound;
 
@@ -38,6 +40,7 @@ audio:
   -jack / -alsa        choose the audio API (default: JACK if a server is running).
                        On JACK rpd is one client, \"rpd\", with ports out_N, in_N,
                        midi_in and midi_out (MIDI then goes through JACK, not ALSA)
+  -asio / -wasapi      on Windows: ASIO (the device's ASIO driver) or WASAPI (default)
 
 offline:
   -render <file.wav> <seconds>   compute dac~ output into a 32-bit float WAV and exit
@@ -169,6 +172,8 @@ fn parse_args() -> Result<Opts, String> {
             "-check" => o.check = true,
             "-jack" => o.api = Some("jack".into()),
             "-alsa" => o.api = Some("alsa".into()),
+            "-asio" => o.api = Some("asio".into()),
+            "-wasapi" => o.api = Some("wasapi".into()),
             "-audiodev" => o.audiodev = Some(args.next().ok_or("-audiodev needs a name")?),
             "-nomidi" => o.midi = false,
             "-midiin" => o.midiin.push(args.next().ok_or("-midiin needs a name")?),
@@ -200,7 +205,7 @@ fn parse_args() -> Result<Opts, String> {
 
 /// Search paths and the "standardpath" flag from Pd's preferences file (~/.pdsettings).
 fn pd_prefs() -> (Vec<PathBuf>, bool) {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return (vec![], true) };
+    let Some(home) = paths::home() else { return (vec![], true) };
     let Ok(text) = std::fs::read_to_string(home.join(".pdsettings")) else { return (vec![], true) };
     let mut paths: Vec<(u32, PathBuf)> = vec![];
     let mut npath = None;
@@ -242,15 +247,34 @@ fn search_paths(o: &Opts) -> Vec<PathBuf> {
 
 fn default_paths() -> Vec<PathBuf> {
     let mut v = vec![];
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        v.push(home.join("Documents/Pd/externals"));
-        v.push(home.join(".local/lib/pd/extra"));
-        v.push(home.join("pd-externals"));
+    if let Some(home) = paths::home() {
+        v.push(home.join("Documents").join("Pd").join("externals"));
+        #[cfg(not(windows))]
+        {
+            v.push(home.join(".local/lib/pd/extra"));
+            v.push(home.join("pd-externals"));
+        }
     }
-    v.push(PathBuf::from("/usr/local/lib/pd-externals"));
-    v.push(PathBuf::from("/usr/lib/pd/extra"));
-    v.push(PathBuf::from("/usr/local/lib/pd/extra"));
+    #[cfg(windows)]
+    {
+        // Pd for Windows: %APPDATA%\Pd, %CommonProgramFiles%\Pd, %ProgramFiles%\Pd\extra
+        let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
+        if let Some(d) = env("APPDATA") {
+            v.push(d.join("Pd"));
+        }
+        if let Some(d) = env("CommonProgramFiles") {
+            v.push(d.join("Pd"));
+        }
+        if let Some(d) = env("ProgramFiles") {
+            v.push(d.join("Pd").join("extra"));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        v.push(PathBuf::from("/usr/local/lib/pd-externals"));
+        v.push(PathBuf::from("/usr/lib/pd/extra"));
+        v.push(PathBuf::from("/usr/local/lib/pd/extra"));
+    }
     v
 }
 
@@ -334,10 +358,21 @@ struct Midi {
 }
 
 impl Midi {
-    fn open(o: &io::IoSettings) -> Option<Midi> {
+    /// ALSA MIDI: virtual "rpd in" / "rpd out" ports and the ports chosen in the settings.
+    /// `jack`: MIDI already runs through rpd's JACK client; then only the settings' "alsa: "
+    /// ports are opened here (no virtual ports).
+    fn open(o: &io::IoSettings, jack: bool) -> Option<Midi> {
         if !o.midi {
             return None;
         }
+        let pick = |v: &[String]| -> Vec<String> {
+            if jack {
+                v.iter().filter_map(|n| n.strip_prefix(io::ALSA).map(|s| s.to_string())).collect()
+            } else {
+                v.iter().map(|n| n.strip_prefix(io::ALSA).unwrap_or(n).to_string()).collect()
+            }
+        };
+        let (want_in, want_out) = (pick(&o.midiin), pick(&o.midiout));
         let mut names = vec![];
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
         let mut ins = vec![];
@@ -346,7 +381,7 @@ impl Midi {
             let _ = tx.send(msg.to_vec());
         };
         #[cfg(unix)]
-        {
+        if !jack {
             use midir::os::unix::{VirtualInput, VirtualOutput};
             if let Ok(mi) = midir::MidiInput::new("rpd") {
                 match mi.create_virtual("rpd in", cb(tx.clone()), ()) {
@@ -367,14 +402,14 @@ impl Midi {
                 }
             }
         }
-        for name in &o.midiin {
+        for name in &want_in {
             if let Ok(mi) = midir::MidiInput::new("rpd-in") {
                 let port = mi.ports().into_iter().find(|p| mi.port_name(p).map(|n| n.contains(name.as_str())).unwrap_or(false));
                 match port {
                     Some(p) => match mi.connect(&p, "rpd in", cb(tx.clone()), ()) {
                         Ok(c) => {
                             ins.push(c);
-                            names.push(format!("in: {}", name));
+                            names.push(format!("in: {}{}", if jack { io::ALSA } else { "" }, name));
                         }
                         Err(e) => eprintln!("midi: {}: {}", name, e),
                     },
@@ -382,14 +417,14 @@ impl Midi {
                 }
             }
         }
-        for name in &o.midiout {
+        for name in &want_out {
             if let Ok(mo) = midir::MidiOutput::new("rpd-out") {
                 let port = mo.ports().into_iter().find(|p| mo.port_name(p).map(|n| n.contains(name.as_str())).unwrap_or(false));
                 match port {
                     Some(p) => match mo.connect(&p, "rpd out") {
                         Ok(c) => {
                             outs.push(c);
-                            names.push(format!("out: {}", name));
+                            names.push(format!("out: {}{}", if jack { io::ALSA } else { "" }, name));
                         }
                         Err(e) => eprintln!("midi: {}: {}", name, e),
                     },
@@ -547,7 +582,8 @@ fn run_split(e: Engine, mut g: gui::Gui, mut step: impl FnMut(&mut Engine) -> Op
                 restart = true;
                 break;
             }
-            std::thread::sleep(Duration::from_millis(2));
+            // sleep until input (or a short while, to see engine-driven changes)
+            g.wait_input(Duration::from_millis(12));
         }
         stop.store(true, Ordering::Relaxed);
         let _ = engine.join();
@@ -589,6 +625,14 @@ fn pick_rate(dev: &cpal::Device, want: Option<f64>) -> Result<(cpal::SupportedSt
             }
         }
     }
+    // no float config at that rate (ASIO drivers mostly give 32-bit ints): any format
+    if let Ok(ranges) = dev.supported_output_configs() {
+        for r in ranges {
+            if r.min_sample_rate().0 <= want && r.max_sample_rate().0 >= want {
+                return Ok((r.with_sample_rate(cpal::SampleRate(want)), want as f64));
+            }
+        }
+    }
     let sr = def.sample_rate().0 as f64;
     Ok((def, sr))
 }
@@ -624,7 +668,7 @@ fn open_device(io: &io::IoSettings) -> Result<Device, String> {
         },
         _ => {}
     }
-    let host = cpal::default_host();
+    let host = io::pick_host(&io.api);
     let dev = find_device(&host, &io.outdev, true).ok_or("no audio output device")?;
     let (cfg, sr) = pick_rate(&dev, io.sr)?;
     if io.sr.is_some() && io.sr != Some(sr) {
@@ -665,6 +709,45 @@ struct Audio {
     status: io::IoStatus,
 }
 
+/// The output stream in the device's own sample format, pulling float samples from the ring.
+fn out_stream<T>(dev: &cpal::Device, config: &cpal::StreamConfig, mut cons: rtrb::Consumer<f32>, live: Arc<io::Live>, playing: Arc<AtomicBool>) -> Result<cpal::Stream, cpal::BuildStreamError>
+where
+    T: cpal::SizedSample + cpal::FromSample<f32>,
+{
+    dev.build_output_stream(
+        config,
+        move |out: &mut [T], _| {
+            live.period.store(out.len(), Ordering::Relaxed);
+            if cons.slots() < out.len() && playing.load(Ordering::Relaxed) {
+                live.underruns.fetch_add(1, Ordering::Relaxed);
+            }
+            for s in out.iter_mut() {
+                *s = T::from_sample(cons.pop().unwrap_or(0.0).clamp(-1.0, 1.0));
+            }
+        },
+        |err| eprintln!("audio error: {}", err),
+        None,
+    )
+}
+
+/// The input stream in the device's own sample format, pushing float samples to the ring.
+fn in_stream<T>(dev: &cpal::Device, config: &cpal::StreamConfig, mut ip: rtrb::Producer<f32>) -> Result<cpal::Stream, cpal::BuildStreamError>
+where
+    T: cpal::SizedSample,
+    f32: cpal::FromSample<T>,
+{
+    dev.build_input_stream(
+        config,
+        move |data: &[T], _| {
+            for s in data {
+                let _ = ip.push(s.to_sample::<f32>());
+            }
+        },
+        |e| eprintln!("audio input error: {}", e),
+        None,
+    )
+}
+
 fn build_audio(d: Device, io: &io::IoSettings) -> Result<Audio, String> {
     let (host, dev, cfg, sr) = match d {
         Device::Cpal { host, dev, cfg, sr } => (host, dev, cfg, sr),
@@ -691,47 +774,27 @@ fn build_audio(d: Device, io: &io::IoSettings) -> Result<Audio, String> {
     let devch = config.channels as usize;
     // the ring is large; the engine keeps it filled to `audiobuf` plus one device period
     let cap = 32768 * devch;
-    let (prod, mut cons) = rtrb::RingBuffer::<f32>::new(cap);
+    let (prod, cons) = rtrb::RingBuffer::<f32>::new(cap);
     let live = Arc::new(io::Live::default());
     // JACK calls back as soon as the stream is built; only count underruns once we've filled
     // the ring and started playing (before that the output is silence anyway)
     let playing = Arc::new(AtomicBool::new(false));
-    let (l1, p1) = (live.clone(), playing.clone());
-    let (l2, p2) = (live.clone(), playing.clone());
-    let err_fn = |err| eprintln!("audio error: {}", err);
-    let ostream = match fmt {
-        cpal::SampleFormat::F32 => dev.build_output_stream(
-            &config,
-            move |out: &mut [f32], _| {
-                l1.period.store(out.len(), Ordering::Relaxed);
-                if cons.slots() < out.len() && p1.load(Ordering::Relaxed) {
-                    l1.underruns.fetch_add(1, Ordering::Relaxed);
-                }
-                for s in out.iter_mut() {
-                    *s = cons.pop().unwrap_or(0.0);
-                }
-            },
-            err_fn,
-            None,
-        ),
-        cpal::SampleFormat::I16 => {
-            let mut cons = cons;
-            dev.build_output_stream(
-                &config,
-                move |out: &mut [i16], _| {
-                    l2.period.store(out.len(), Ordering::Relaxed);
-                    if cons.slots() < out.len() && p2.load(Ordering::Relaxed) {
-                        l2.underruns.fetch_add(1, Ordering::Relaxed);
-                    }
-                    for s in out.iter_mut() {
-                        *s = (cons.pop().unwrap_or(0.0).clamp(-1.0, 1.0) * 32767.0) as i16;
-                    }
-                },
-                err_fn,
-                None,
-            )
+    let ostream = {
+        use cpal::SampleFormat as F;
+        let (l, p) = (live.clone(), playing.clone());
+        match fmt {
+            F::F32 => out_stream::<f32>(&dev, &config, cons, l, p),
+            F::F64 => out_stream::<f64>(&dev, &config, cons, l, p),
+            F::I16 => out_stream::<i16>(&dev, &config, cons, l, p),
+            F::I32 => out_stream::<i32>(&dev, &config, cons, l, p),
+            F::I8 => out_stream::<i8>(&dev, &config, cons, l, p),
+            F::I64 => out_stream::<i64>(&dev, &config, cons, l, p),
+            F::U8 => out_stream::<u8>(&dev, &config, cons, l, p),
+            F::U16 => out_stream::<u16>(&dev, &config, cons, l, p),
+            F::U32 => out_stream::<u32>(&dev, &config, cons, l, p),
+            F::U64 => out_stream::<u64>(&dev, &config, cons, l, p),
+            f => return Err(format!("unsupported sample format {:?}", f)),
         }
-        f => return Err(format!("unsupported sample format {:?}", f)),
     }
     .map_err(|e| e.to_string())?;
 
@@ -750,28 +813,19 @@ fn build_audio(d: Device, io: &io::IoSettings) -> Result<Audio, String> {
                 }
                 in_devch = ic.channels as usize;
                 let (mut ip, ic2) = rtrb::RingBuffer::<f32>::new(cap * 2);
-                let st = if icfg.sample_format() == cpal::SampleFormat::F32 {
-                    idev.build_input_stream(
-                        &ic,
-                        move |data: &[f32], _| {
-                            for s in data {
-                                let _ = ip.push(*s);
-                            }
-                        },
-                        |e| eprintln!("audio input error: {}", e),
-                        None,
-                    )
-                } else {
-                    idev.build_input_stream(
-                        &ic,
-                        move |data: &[i16], _| {
-                            for s in data {
-                                let _ = ip.push(*s as f32 / 32768.0);
-                            }
-                        },
-                        |e| eprintln!("audio input error: {}", e),
-                        None,
-                    )
+                let st = {
+                    use cpal::SampleFormat as F;
+                    match icfg.sample_format() {
+                        F::F32 => in_stream::<f32>(&idev, &ic, ip),
+                        F::F64 => in_stream::<f64>(&idev, &ic, ip),
+                        F::I16 => in_stream::<i16>(&idev, &ic, ip),
+                        F::I32 => in_stream::<i32>(&idev, &ic, ip),
+                        F::I8 => in_stream::<i8>(&idev, &ic, ip),
+                        F::U8 => in_stream::<u8>(&idev, &ic, ip),
+                        F::U16 => in_stream::<u16>(&idev, &ic, ip),
+                        F::U32 => in_stream::<u32>(&idev, &ic, ip),
+                        f => Err(cpal::BuildStreamError::BackendSpecific { err: cpal::BackendSpecificError { description: format!("unsupported sample format {:?}", f) } }),
+                    }
                 };
                 match st {
                     Ok(s) => {
@@ -802,6 +856,7 @@ fn build_audio(d: Device, io: &io::IoSettings) -> Result<Audio, String> {
 /// wanted.  The editor can ask for new audio/MIDI settings; then the devices are reopened
 /// while the patch keeps running.
 fn run_live(o: &Opts, quit: Arc<AtomicBool>) {
+    engine::BG_LOAD.store(true, Ordering::Relaxed);
     let mut io = io_from_opts(o);
     let mut dev = None;
     let mut err = None;
@@ -871,12 +926,25 @@ fn session(o: &Opts, io: &io::IoSettings, dev: Option<Device>, err: Option<Strin
                 err = Some(x);
             }
         }
+    } else if gui.is_some() && (io.nout != e.w.nout || io.nin != e.w.nin) {
+        // no device: the editor's channel choice still sets the dac~ / adc~ channels
+        let sr = e.w.sr;
+        e.set_io(sr, io.nin, io.nout);
     }
     // MIDI: the JACK client's ports when the audio runs on JACK, else ALSA
     let jmidi = audio.as_mut().and_then(|a: &mut Audio| a.jmidi.take());
     let mut midi = match jmidi {
-        Some((i, o, names)) => Some(Midi { names, rx: mpsc::channel().1, _ins: vec![], outs: vec![], jin: Some(i), jout: Some(o) }),
-        None => Midi::open(io),
+        Some((i, o, names)) => {
+            // JACK MIDI, plus any ALSA ports chosen alongside
+            let mut m = Midi::open(io, true).unwrap_or(Midi { names: vec![], rx: mpsc::channel().1, _ins: vec![], outs: vec![], jin: None, jout: None });
+            let mut all = names;
+            all.append(&mut m.names);
+            m.names = all;
+            m.jin = Some(i);
+            m.jout = Some(o);
+            Some(m)
+        }
+        None => Midi::open(io, false),
     };
     let midi_ports = midi.as_ref().map(|m| m.names.clone()).unwrap_or_default();
     let mut status = audio.as_ref().map(|a| a.status.clone()).unwrap_or_else(|| io::IoStatus { sr: e.w.sr, error: err.clone(), ..Default::default() });
@@ -1015,7 +1083,29 @@ fn list_devices() {
     }
 }
 
+/// Panics also go to ~/.cache/rpd/crash.log (time, thread, message, backtrace): the editor is
+/// often started without a terminal to show them.
+fn crash_log() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let dir = crate::paths::cache().map(|d| d.join("rpd"));
+        if let Some(dir) = dir {
+            let _ = std::fs::create_dir_all(&dir);
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let th = std::thread::current().name().unwrap_or("?").to_string();
+            let bt = std::backtrace::Backtrace::force_capture();
+            let text = format!("--- rpd panic, unix time {}, thread '{}'\n{}\n{}\n", t, th, info, bt);
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.log")) {
+                use std::io::Write;
+                let _ = f.write_all(text.as_bytes());
+            }
+        }
+        prev(info);
+    }));
+}
+
 fn main() {
+    crash_log();
     let o = match parse_args() {
         Ok(o) => o,
         Err(e) => {

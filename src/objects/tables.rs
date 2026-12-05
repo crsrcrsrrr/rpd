@@ -361,6 +361,9 @@ struct TabReadSig {
     onset: f32,
 }
 impl Obj for TabReadSig {
+    fn mc(&self) -> Mc {
+        Mc::Wrap
+    }
     fn ninlets(&self) -> usize {
         2
     }

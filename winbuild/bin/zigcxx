@@ -1,0 +1,4 @@
+#!/usr/bin/env python3
+import sys, os
+args = [a for a in sys.argv[1:] if not a.startswith("--target=")]
+os.execvp("zig", ["zig", "c++", "-target", "x86_64-windows-gnu"] + args)

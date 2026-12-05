@@ -223,11 +223,13 @@ struct Iem {
     rcv: Option<Sym>,
     /// number of times a [bng] fired (the editor flashes on change)
     bangs: u32,
+    /// [cnv]: background set by a `color` message (0xRRGGBB), for the editor
+    bg: Option<u32>,
 }
 
 impl Iem {
     fn new(kind: IemKind, a: &[A], cx: &mut NewCx) -> Result<Box<dyn Obj>, String> {
-        let mut o = Iem { kind, val: 0.0, min: 0.0, max: 127.0, n: 8.0, nonzero: 1.0, init: false, snd: None, rcv: None, bangs: 0 };
+        let mut o = Iem { kind, val: 0.0, min: 0.0, max: 127.0, n: 8.0, nonzero: 1.0, init: false, snd: None, rcv: None, bangs: 0, bg: None };
         if !a.is_empty() {
             match kind {
                 IemKind::Bng => {
@@ -350,7 +352,27 @@ impl Obj for Iem {
     }
     fn msg(&mut self, inlet: usize, m: &Msg, cx: &mut Cx) {
         match self.kind {
-            IemKind::Cnv => return,
+            // [cnv] has no inlets: messages come through its receive name
+            IemKind::Cnv => {
+                match &*m.sel {
+                    "color" => {
+                        if let Some(c) = m.args.first().and_then(crate::gui::iem_msg_color) {
+                            self.bg = Some(c);
+                        }
+                    }
+                    "receive" => {
+                        if let Some(r) = &self.rcv {
+                            cx.unbind(r);
+                        }
+                        self.rcv = gui_name(m.args.first());
+                        if let Some(r) = &self.rcv {
+                            cx.bind(r);
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
             IemKind::Vu => {
                 if let Some(f) = m.as_float() {
                     if inlet == 0 {
@@ -415,7 +437,12 @@ impl Obj for Iem {
         }
     }
     fn gui_value(&self) -> Option<Vec<A>> {
-        Some(vec![A::F(if self.kind == IemKind::Bng { self.bangs as f32 } else { self.val })])
+        let v = A::F(if self.kind == IemKind::Bng { self.bangs as f32 } else { self.val });
+        match (self.kind, self.bg) {
+            // 24-bit colours are exact in an f32
+            (IemKind::Cnv, Some(c)) => Some(vec![v, A::F(c as f32)]),
+            _ => Some(vec![v]),
+        }
     }
     fn loadbang(&mut self, cx: &mut Cx) {
         if self.init && !matches!(self.kind, IemKind::Cnv | IemKind::Vu) {

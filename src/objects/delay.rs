@@ -160,6 +160,9 @@ struct Vd {
     line: Option<Rc<RefCell<DelLine>>>,
 }
 impl Obj for Vd {
+    fn mc(&self) -> Mc {
+        Mc::Wrap
+    }
     fn ninlets(&self) -> usize {
         1
     }

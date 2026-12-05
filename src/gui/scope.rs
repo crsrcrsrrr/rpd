@@ -17,7 +17,7 @@ impl Gui {
             return None;
         }
         let bottom = self.fb.h - self.con_h() - 8;
-        let (x, y) = (self.fb.w - SCOPE_W - 8, bottom - SCOPE_H);
+        let (x, y) = (self.area_right() - SCOPE_W - 8, bottom - SCOPE_H);
         (y > self.top() + 8).then_some((x, y, SCOPE_W, SCOPE_H))
     }
 

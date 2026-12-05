@@ -5,15 +5,26 @@ edition = "2021"
 description = "A Pure Data engine written in Rust"
 
 [dependencies]
-cpal = { version = "0.15", features = ["jack"] }
 hound = "3.5"
 rtrb = "0.3"
 ctrlc = { version = "3.4", features = ["termination"] }
 midir = "0.10"
-jack = "0.11"
 sdl2 = { version = "0.37", features = ["unsafe_textures"] }
 fontdue = "0.9"
 symphonia = { version = "0.6.1", default-features = false, features = ["all", "opt-simd"] }
+
+[target.'cfg(unix)'.dependencies]
+cpal = { version = "0.15", features = ["jack"] }
+jack = "0.11"
+
+# Windows: WASAPI, plus ASIO (built against Steinberg's ASIO SDK, used under GPLv3;
+# point CPAL_ASIO_DIR at it -- see winbuild/README)
+[target.'cfg(windows)'.dependencies]
+cpal = { version = "0.15", features = ["asio"] }
+
+# asio-sys with one change for cross-building with MinGW (see vendor/asio-sys/build.rs)
+[patch.crates-io]
+asio-sys = { path = "vendor/asio-sys" }
 
 [profile.release]
 debug = 1

@@ -100,6 +100,97 @@ pub fn decode(p: &Path) -> Result<Sound, String> {
     Ok(Sound { data, ch, sr })
 }
 
+/// What the browser shows about a file besides its samples: container, codec, bit depth,
+/// size and tags.  Read by probing the file (no decoding).
+#[derive(Default, Clone)]
+pub struct Info {
+    /// container, e.g. "WAVE", "FLAC", "OGG"
+    pub format: String,
+    /// codec, e.g. "pcm_s16le", "mp3", "vorbis"
+    pub codec: String,
+    pub bits: Option<u32>,
+    pub bytes: u64,
+    /// from the file's header (0 / None when it doesn't say)
+    pub ch: usize,
+    pub sr: u32,
+    pub frames: Option<u64>,
+    /// lossy codecs: the bit rate is worth showing, the bit depth isn't
+    pub lossy: bool,
+    /// (label, value), title / artist / album ... in that order
+    pub tags: Vec<(&'static str, String)>,
+}
+
+pub fn info(p: &Path) -> Info {
+    use symphonia::core::formats::probe::Hint;
+    use symphonia::core::formats::{FormatOptions, TrackType};
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::{MetadataOptions, StandardTag as T};
+
+    let mut inf = Info { bytes: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0), ..Default::default() };
+    let Ok(file) = std::fs::File::open(p) else { return inf };
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(e) = ext(p) {
+        hint.with_extension(&e);
+    }
+    let Ok(mut format) = symphonia::default::get_probe().probe(&hint, mss, FormatOptions::default(), MetadataOptions::default()) else {
+        inf.format = ext(p).unwrap_or_default().to_ascii_uppercase();
+        return inf;
+    };
+    inf.format = format.format_info().short_name.to_ascii_uppercase();
+    let mut tid = None;
+    if let Some(t) = format.default_track(TrackType::Audio) {
+        tid = Some(t.id as u64);
+        inf.frames = t.num_frames;
+        if let Some(a) = t.codec_params.as_ref().and_then(|c| c.audio()) {
+            inf.bits = a.bits_per_sample;
+            inf.ch = a.channels.as_ref().map(|c| c.count()).unwrap_or(0);
+            inf.sr = a.sample_rate.unwrap_or(0);
+            if let Some(d) = symphonia::default::get_codecs().get_audio_decoder(a.codec) {
+                inf.codec = d.codec.info.short_name.to_string();
+            }
+        }
+    }
+    let c = inf.codec.as_str();
+    if inf.bits.is_none() {
+        // float PCM: symphonia names the width in the codec only
+        inf.bits = [("f64", 64), ("f32", 32)].iter().find(|f| c.contains(f.0)).map(|f| f.1);
+    }
+    inf.lossy = !(c.starts_with("pcm") || c == "flac" || c == "alac" || c.is_empty());
+    let mut tags = vec![];
+    let mut meta = format.metadata();
+    if let Some(rev) = meta.skip_to_latest() {
+        tags.extend(rev.media.tags.iter().cloned());
+        for t in &rev.per_track {
+            if Some(t.track_id) == tid {
+                tags.extend(t.metadata.tags.iter().cloned());
+            }
+        }
+    }
+    const ORDER: &[&str] = &["title", "artist", "album", "date", "genre", "composer", "comment", "encoder"];
+    let mut got: Vec<(&'static str, String)> = vec![];
+    for t in &tags {
+        let (k, v): (&'static str, String) = match &t.std {
+            Some(T::TrackTitle(v)) => ("title", v.to_string()),
+            Some(T::Artist(v)) => ("artist", v.to_string()),
+            Some(T::Album(v)) => ("album", v.to_string()),
+            Some(T::RecordingDate(v)) | Some(T::ReleaseDate(v)) => ("date", v.to_string()),
+            Some(T::Genre(v)) => ("genre", v.to_string()),
+            Some(T::Composer(v)) => ("composer", v.to_string()),
+            Some(T::Comment(v)) => ("comment", v.to_string()),
+            Some(T::Encoder(v)) => ("encoder", v.to_string()),
+            _ => continue,
+        };
+        let v = v.trim().replace(['\n', '\r', '\0'], " ");
+        if !v.is_empty() && !got.iter().any(|g| g.0 == k) {
+            got.push((k, v));
+        }
+    }
+    got.sort_by_key(|g| ORDER.iter().position(|o| *o == g.0));
+    inf.tags = got;
+    inf
+}
+
 /// Where the converted file goes: next to `src`, same name (plus "-RATE" when resampled);
 /// "-1", "-2"... added if taken, so nothing is overwritten.
 pub fn out_path(src: &Path, rate: Option<u32>) -> PathBuf {
@@ -251,4 +342,29 @@ mod tests {
         let alias = level(&r, 22050.0 - 20000.0);
         assert!(alias < 0.001, "alias {}", alias);
     }
+}
+
+
+/// Per channel, `n` (min, max) pairs over equal stretches of the file: enough to draw a
+/// waveform at any width up to `n` pixels.
+pub fn peaks(s: &Sound, n: usize) -> Vec<Vec<(f32, f32)>> {
+    let (ch, frames) = (s.ch.max(1), s.frames());
+    let mut out = vec![vec![(0f32, 0f32); n]; ch];
+    if frames == 0 {
+        return out;
+    }
+    for b in 0..n {
+        let a = b * frames / n;
+        let z = ((b + 1) * frames / n).max(a + 1).min(frames);
+        for (c, lane) in out.iter_mut().enumerate() {
+            let (mut lo, mut hi) = (0f32, 0f32);
+            for f in a..z {
+                let x = s.data[f * ch + c];
+                lo = lo.min(x);
+                hi = hi.max(x);
+            }
+            lane[b] = (lo, hi);
+        }
+    }
+    out
 }

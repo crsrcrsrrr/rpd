@@ -14,6 +14,8 @@ const RATES: [f64; 6] = [22050.0, 32000.0, 44100.0, 48000.0, 88200.0, 96000.0];
 #[derive(Clone, PartialEq, Debug)]
 pub enum Row {
     Heading(&'static str),
+    /// draw at 2x for high-DPI screens (applies and saves at once)
+    HiDpi,
     AudioOn,
     Api,
     OutDev,
@@ -23,8 +25,10 @@ pub enum Row {
     OutCh,
     InCh,
     MidiOn,
-    MidiIn(String),
-    MidiOut(String),
+    /// the column titles over the MIDI ports
+    MidiHead,
+    /// one line of the MIDI port columns: an input port (left), an output port (right)
+    MidiPair(Option<String>, Option<String>),
     Status(String),
     Buttons,
 }
@@ -115,7 +119,7 @@ impl Gui {
 
     fn io_rows(&self) -> Vec<Row> {
         let d = self.io.draft.as_ref().unwrap();
-        let mut r = vec![Row::Heading("AUDIO"), Row::AudioOn];
+        let mut r = vec![Row::Heading("DISPLAY"), Row::HiDpi, Row::Heading("AUDIO"), Row::AudioOn];
         if self.io.scanning.is_some() {
             r.push(Row::Status("scanning devices and ports...".into()));
         }
@@ -137,8 +141,12 @@ impl Gui {
                     outs.push(m.clone());
                 }
             }
-            r.extend(ins.into_iter().map(Row::MidiIn));
-            r.extend(outs.into_iter().map(Row::MidiOut));
+            if !ins.is_empty() || !outs.is_empty() {
+                r.push(Row::MidiHead);
+            }
+            for k in 0..ins.len().max(outs.len()) {
+                r.push(Row::MidiPair(ins.get(k).cloned(), outs.get(k).cloned()));
+            }
         }
         r.push(Row::Heading("NOW RUNNING"));
         let st = &self.io_status;
@@ -177,6 +185,7 @@ impl Gui {
             Row::OutCh => format!("{}", d.nout),
             Row::InCh => format!("{}", d.nin),
             Row::MidiOn => if d.midi { "on" } else { "off" }.into(),
+            Row::HiDpi => format!("{}  (drawing at {}x)", if self.hidpi { "on" } else { "off" }, self.fb.s),
             _ => String::new(),
         }
     }
@@ -192,8 +201,7 @@ impl Gui {
             Row::OutCh => "out channels",
             Row::InCh => "in channels",
             Row::MidiOn => "MIDI",
-            Row::MidiIn(_) => "connect in",
-            Row::MidiOut(_) => "connect out",
+            Row::HiDpi => "high DPI",
             _ => "",
         }
     }
@@ -201,6 +209,10 @@ impl Gui {
     pub(super) fn io_click(&mut self, m: (i32, i32)) {
         self.io_commit_edit();
         let Some(row) = self.io.rows.iter().rev().find(|(y, _)| m.1 >= *y && m.1 < *y + ROW_H).map(|r| r.1.clone()) else { return };
+        if row == Row::HiDpi {
+            self.toggle_hidpi();
+            return;
+        }
         let (x0, ..) = self.io.rect;
         let vx = x0 + LABEL_W;
         // value column: left half steps back, right half forward
@@ -238,18 +250,15 @@ impl Gui {
                 let v = self.io_value(&row);
                 self.io.edit = Some((row, v));
             }
-            Row::MidiIn(p) => {
-                if let Some(i) = d.midiin.iter().position(|x| *x == p) {
-                    d.midiin.remove(i);
-                } else {
-                    d.midiin.push(p);
-                }
-            }
-            Row::MidiOut(p) => {
-                if let Some(i) = d.midiout.iter().position(|x| *x == p) {
-                    d.midiout.remove(i);
-                } else {
-                    d.midiout.push(p);
+            Row::MidiPair(pin, pout) => {
+                // left column: inputs; right column: outputs
+                let (list, port) = if m.0 < x0 + W / 2 { (&mut d.midiin, pin) } else { (&mut d.midiout, pout) };
+                if let Some(p) = port {
+                    if let Some(i) = list.iter().position(|x| *x == p) {
+                        list.remove(i);
+                    } else {
+                        list.push(p);
+                    }
                 }
             }
             Row::Buttons => {
@@ -352,7 +361,7 @@ impl Gui {
         // too many MIDI ports to fit: show a window of them, scrolled with the wheel
         let note = if self.io.note.is_some() { 1 } else { 0 };
         let fit = ((self.fb.h - y0 - 4 - 16) / ROW_H - note).max(1) as usize;
-        let is_port = |r: &Row| matches!(r, Row::MidiIn(_) | Row::MidiOut(_));
+        let is_port = |r: &Row| matches!(r, Row::MidiPair(..));
         let nports = rows.iter().filter(|r| is_port(r)).count();
         if rows.len() > fit && nports > 0 {
             // one row goes to the "ports a-b of n" line
@@ -397,20 +406,22 @@ impl Gui {
                         self.font.text(&mut self.fb, tx, ty, label, if main { BADGE_TEXT } else { FG }, 1);
                     }
                 }
-                Row::MidiIn(p) | Row::MidiOut(p) => {
+                Row::MidiHead => {
+                    self.font.text(&mut self.fb, x0 + 12, ty, "in  (MIDI from)", DIM, 1);
+                    self.font.text(&mut self.fb, x0 + W / 2 + 6, ty, "out (MIDI to)", DIM, 1);
+                }
+                Row::MidiPair(pin, pout) => {
                     let d = self.io.draft.as_ref().unwrap();
-                    let on = match &row {
-                        Row::MidiIn(_) => d.midiin.contains(p),
-                        _ => d.midiout.contains(p),
-                    };
-                    self.font.text(&mut self.fb, x0 + 12, ty, Self::io_label(&row), DIM, 1);
-                    let bx = x0 + LABEL_W;
-                    self.fb.rect(bx, y + 4, 14, 14, FG, 1);
-                    if on {
-                        self.fb.fill(bx + 3, y + 7, 8, 8, SEL);
+                    let half = ((W / 2 - 40) / CW) as usize;
+                    for (port, on, bx) in [(pin, pin.as_ref().map(|p| d.midiin.contains(p)), x0 + 12), (pout, pout.as_ref().map(|p| d.midiout.contains(p)), x0 + W / 2 + 6)] {
+                        let (Some(p), Some(on)) = (port, on) else { continue };
+                        self.fb.rect(bx, y + 4, 14, 14, FG, 1);
+                        if on {
+                            self.fb.fill(bx + 3, y + 7, 8, 8, SEL);
+                        }
+                        let t: String = if p.chars().count() > half { p.chars().take(half.saturating_sub(1)).chain(std::iter::once('…')).collect() } else { p.clone() };
+                        self.font.text(&mut self.fb, bx + 22, ty, &t, if on { FG } else { DIM }, 1);
                     }
-                    let t: String = p.chars().take(cols).collect();
-                    self.font.text(&mut self.fb, bx + 22, ty, &t, if on { FG } else { DIM }, 1);
                 }
                 _ => {
                     self.font.text(&mut self.fb, x0 + 12, ty, Self::io_label(&row), DIM, 1);
@@ -419,7 +430,7 @@ impl Gui {
                     let v: String = v.chars().take(cols).collect();
                     let vx = x0 + LABEL_W;
                     let numeric = matches!(row, Row::Buf | Row::OutCh | Row::InCh);
-                    let toggle = matches!(row, Row::AudioOn | Row::MidiOn);
+                    let toggle = matches!(row, Row::AudioOn | Row::MidiOn | Row::HiDpi);
                     if numeric {
                         self.fb.rect(vx - 4, y + 2, 80, ROW_H - 4, if editing.is_some() { SEL } else { BAR_LINE }, 1);
                         self.font.text(&mut self.fb, vx, ty, &v, if editing.is_some() { SEL } else { FG }, 1);

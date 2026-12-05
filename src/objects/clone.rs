@@ -10,22 +10,43 @@ struct CloneIn {
     n: usize,
     sig: bool,
     cur: usize,
+    /// -d / -di: channel k of a multichannel input goes to instance k (wrapping).
+    distribute: bool,
+}
+impl CloneIn {
+    fn nsig_out(&self) -> usize {
+        match (self.sig, self.distribute) {
+            (false, _) => 0,
+            (true, false) => 1,
+            (true, true) => self.n,
+        }
+    }
 }
 impl Obj for CloneIn {
     fn ninlets(&self) -> usize {
         1
     }
     fn noutlets(&self) -> usize {
-        self.n + self.sig as usize
+        self.n + self.nsig_out()
     }
     fn sig_inlets(&self) -> usize {
         self.sig as usize
     }
     fn sig_outlets(&self) -> usize {
-        self.sig as usize
+        self.nsig_out()
+    }
+    fn mc(&self) -> Mc {
+        Mc::Custom
+    }
+    fn out_chans(&self, ins: &[usize], _: &World) -> Vec<usize> {
+        if self.distribute {
+            vec![1; self.n]
+        } else {
+            vec![ins.first().copied().unwrap_or(1); self.nsig_out()]
+        }
     }
     fn msg(&mut self, _: usize, m: &Msg, cx: &mut Cx) {
-        let base = self.sig as usize;
+        let base = self.nsig_out();
         let l = m.to_list();
         match l.first() {
             Some(Atom::F(f)) => {
@@ -53,8 +74,16 @@ impl Obj for CloneIn {
             None => {}
         }
     }
-    fn perform(&mut self, ins: &[f32], outs: &mut [f32], _: &mut DspCx) {
-        outs.copy_from_slice(ins);
+    fn perform(&mut self, ins: &[f32], outs: &mut [f32], cx: &mut DspCx) {
+        if self.distribute {
+            let (n, nch) = (cx.n, cx.ich[0]);
+            for k in 0..self.n {
+                let c = k % nch;
+                outs[k * n..(k + 1) * n].copy_from_slice(&ins[c * n..(c + 1) * n]);
+            }
+        } else {
+            outs.copy_from_slice(ins);
+        }
     }
 }
 
@@ -62,6 +91,8 @@ struct CloneOut {
     n: usize,
     start: usize,
     sig: bool,
+    /// -d / -do: instance outputs packed into one multichannel signal instead of summed.
+    pack: bool,
 }
 impl Obj for CloneOut {
     fn ninlets(&self) -> usize {
@@ -71,18 +102,48 @@ impl Obj for CloneOut {
         1
     }
     fn sig_inlets(&self) -> usize {
-        self.sig as usize
+        match (self.sig, self.pack) {
+            (false, _) => 0,
+            (true, false) => 1,
+            (true, true) => self.n,
+        }
     }
     fn sig_outlets(&self) -> usize {
         self.sig as usize
+    }
+    fn mc(&self) -> Mc {
+        if self.pack {
+            Mc::Custom
+        } else {
+            Mc::Wrap
+        }
+    }
+    /// Packed: the first instance's channel count, times the number of instances.
+    fn out_chans(&self, ins: &[usize], _: &World) -> Vec<usize> {
+        vec![ins.first().copied().unwrap_or(1) * self.n]
     }
     fn msg(&mut self, inlet: usize, m: &Msg, cx: &mut Cx) {
         let mut l = vec![Atom::F((inlet + self.start) as f32)];
         l.extend(m.to_list());
         cx.outlist(0, l);
     }
-    fn perform(&mut self, ins: &[f32], outs: &mut [f32], _: &mut DspCx) {
-        outs.copy_from_slice(&ins[..outs.len()]);
+    fn perform(&mut self, ins: &[f32], outs: &mut [f32], cx: &mut DspCx) {
+        if !self.pack {
+            outs.copy_from_slice(&ins[..outs.len()]);
+            return;
+        }
+        // instance k's channels go to k*per..; extra channels dropped, missing ones silent
+        let n = cx.n;
+        let per = cx.ich[0];
+        let mut at = 0;
+        for k in 0..self.n {
+            let c = cx.ich[k];
+            let take = c.min(per) * n;
+            let o = k * per * n;
+            outs[o..o + take].copy_from_slice(&ins[at..at + take]);
+            outs[o + take..o + per * n].fill(0.0);
+            at += c * n;
+        }
     }
 }
 
@@ -90,6 +151,7 @@ pub fn create_clone(e: &mut Engine, canvas: CanvasId, args: &[Atom], paths: &[Pa
     let mut i = 0;
     let mut start = 0usize;
     let mut prepend = true;
+    let (mut distribute, mut pack) = (false, false);
     while let Some(Atom::S(s)) = args.get(i) {
         match &**s {
             "-s" => {
@@ -101,6 +163,8 @@ pub fn create_clone(e: &mut Engine, canvas: CanvasId, args: &[Atom], paths: &[Pa
                 i += 1;
             }
             "-d" | "-di" | "-do" => {
+                distribute |= &**s != "-do";
+                pack |= &**s != "-di";
                 i += 1;
             }
             _ => break,
@@ -131,13 +195,15 @@ pub fn create_clone(e: &mut Engine, canvas: CanvasId, args: &[Atom], paths: &[Pa
     let mut box_ins = vec![];
     for (j, &proto) in ins0.iter().enumerate() {
         let sig = e.name(proto) == "inlet~";
-        let id = e.add(canvas, sym("clone-in"), Box::new(CloneIn { n, sig, cur: 0 }));
+        let ci = CloneIn { n, sig, cur: 0, distribute };
+        let nsig = ci.nsig_out();
+        let id = e.add(canvas, sym("clone-in"), Box::new(ci));
         for (k, (ins, _)) in insts.iter().enumerate() {
             if let Some(&target) = ins.get(j) {
                 if sig {
-                    e.connect(id, 0, target, 0)?;
+                    e.connect(id, if distribute { k } else { 0 }, target, 0)?;
                 }
-                e.connect(id, sig as usize + k, target, 0).ok();
+                e.connect(id, nsig + k, target, 0).ok();
             }
         }
         box_ins.push(id);
@@ -145,10 +211,10 @@ pub fn create_clone(e: &mut Engine, canvas: CanvasId, args: &[Atom], paths: &[Pa
     let mut box_outs = vec![];
     for (j, &proto) in outs0.iter().enumerate() {
         let sig = e.name(proto) == "outlet~";
-        let id = e.add(canvas, sym("clone-out"), Box::new(CloneOut { n, start, sig }));
+        let id = e.add(canvas, sym("clone-out"), Box::new(CloneOut { n, start, sig, pack }));
         for (k, (_, outs)) in insts.iter().enumerate() {
             if let Some(&src) = outs.get(j) {
-                e.connect(src, 0, id, if sig { 0 } else { k })?;
+                e.connect(src, 0, id, if sig && !pack { 0 } else { k })?;
             }
         }
         box_outs.push(id);

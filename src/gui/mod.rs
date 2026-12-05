@@ -13,6 +13,10 @@ pub mod draw;
 pub mod inspector;
 pub mod minimap;
 pub mod scope;
+mod ctlmon;
+mod afile;
+mod popup;
+mod helpview;
 
 use crate::atom::*;
 use crate::engine::*;
@@ -50,6 +54,9 @@ const IOH: i32 = 3;
 const FRAME: Duration = Duration::from_millis(16);
 /// how long a cord glows after carrying a message
 const FLASH: Duration = Duration::from_millis(250);
+/// a slider's number: shown this long after a change, then fading out over SLIDER_FADE
+const SLIDER_SHOW: Duration = Duration::from_millis(1000);
+const SLIDER_FADE: Duration = Duration::from_millis(400);
 /// console popups: shown this long, fading out over the last TOAST_FADE
 const TOAST_LIFE: Duration = Duration::from_secs(10);
 const TOAST_FADE: Duration = Duration::from_secs(3);
@@ -59,7 +66,17 @@ const BG: Color = rgb(0, 0, 0);
 const FG: Color = rgb(255, 255, 255);
 // greyscale only (the user's choice): things are told apart by brightness
 const SEL: Color = rgb(185, 185, 185);
-const BROKEN: Color = rgb(150, 150, 150);
+/// boxes that couldn't create: red (the user's choice), with a lighter red when selected
+const BROKEN: Color = rgb(230, 60, 60);
+const BROKEN_SEL: Color = rgb(255, 150, 150);
+/// their dashes move around the box this many ms per pixel
+const MARCH_MS: u128 = 60;
+/// animations' frame rate (full software redraws cost ~2 ms each)
+/// Gem viewer: the v box's size and gap after the object box, the thumbnail's width
+const VBOX: i32 = 11;
+const VGAP: i32 = 3;
+const THUMB_W: i32 = 96;
+const ANIM_FPS: u128 = 30;
 const BAR: Color = rgb(24, 24, 24);
 const BAR_LINE: Color = rgb(70, 70, 70);
 const DIM: Color = rgb(125, 125, 125);
@@ -71,45 +88,6 @@ const BADGE_TEXT: Color = rgb(0, 0, 0);
 
 const IEM: &[&str] = &["bng", "tgl", "nbx", "hsl", "vsl", "hradio", "vradio", "hdl", "vdl", "vu", "cnv", "my_canvas", "knob"];
 
-const HELP: &[&str] = &[
-    "rpd patch editor",
-    "",
-    "Ctrl+E        edit mode on/off        Ctrl+click   use a box while editing",
-    "Ctrl+1        object box              Ctrl+2       message box",
-    "Ctrl+3        number box              Ctrl+4       symbol box",
-    "Ctrl+5        comment                 Ctrl+Shift+L list box",
-    "Ctrl+Shift+B  bang   T toggle   N number2   J hslider   V vslider",
-    "              I hradio   D vradio   U vu   C canvas   A array",
-    "drag outlet   make a cord             click cord   select it",
-    "double-click  edit a box's text       Enter        finish typing (Shift+Enter: newline)",
-    "Del/Backspace delete selection        arrows       nudge (Shift: 10)",
-    "Ctrl+D        duplicate               Ctrl+C/X/V   copy / cut / paste",
-    "Ctrl+A        select all              Ctrl+= / -   zoom in / out",
-    "Ctrl+/        DSP on                  Ctrl+.       DSP off",
-    "Ctrl+S        save        Ctrl+Shift+S save as     Ctrl+O open   Ctrl+N new",
-    "Ctrl+W        close subpatch / patch  Ctrl+Tab     next patch    Ctrl+Q quit",
-    "Ctrl+I / right-click  inspector: properties of the selected box (Enter applies, Tab next)",
-    "Ctrl+M        minimap on/off (click or drag on it to move the view)",
-    "Ctrl+K        dac~ scope on/off (bottom right)",
-    "              SCOPE / MAP / INSP / DSP / EDIT in the top bar are buttons too",
-    "top bar path  click a parent to go out, a subpatch chip to go in",
-    "diamond       top right: hollow = saved, filled = unsaved changes (click to save)",
-    "Ctrl+R        console history panel   wheel        scroll (Shift: sideways)",
-    "Ctrl+Z        undo     Ctrl+Shift+Z / Ctrl+Y redo   (every edit is kept in a history tree)",
-    "Ctrl+H        history panel: click a state to go there, a branch tag to switch branch",
-    "Ctrl+,        audio & MIDI settings (devices, rate, buffer, channels, MIDI ports)",
-    "triangle in the top-left corner: hide / show the top bar",
-    "Ctrl+Shift+O  object list sidebar: click to place, ? opens the help patch",
-    "Ctrl+Shift+H  help patch of the selected box (from the Pd installation)",
-    "Ctrl+Shift+F  files sidebar: browse, open patches, click a sound to hear it, WAV converts",
-    "Ctrl+G        snap boxes to a 10 px grid when moving and placing them",
-    "Ctrl+J        route cords around boxes on/off (on: blocked cords go around)",
-    "Ctrl+B        new branch at this state (editing after an undo forks a branch by itself)",
-    "              (otherwise messages pop up bottom right for 10 s)",
-    "",
-    "run mode: click messages, bangs, toggles, subpatches; drag numbers and sliders;",
-    "click a number box and type a value + Enter; drag in an array graph to draw.",
-];
 
 struct DocFile {
     path: PathBuf,
@@ -148,6 +126,23 @@ enum VKind {
     Knob,
 }
 
+#[derive(Clone, Copy)]
+enum BarBtn {
+    Dsp,
+    Split,
+    Map,
+    Scope,
+    Ctl,
+    Hist,
+    Io,
+    Grid,
+    Route,
+}
+
+/// space between top-bar groups, and the save diamond's width
+const BAR_GAP: i32 = 10;
+const SAVE_W: i32 = 9;
+
 enum Drag {
     None,
     Move { last: (i32, i32) },
@@ -158,6 +153,15 @@ enum Drag {
     Pan { last: (i32, i32) },
     /// dragging on the minimap
     Map,
+    /// a sound from the FILES sidebar: dropped on the patch as arrays (grabbed by the
+    /// row's left half) or an [afile~] player (right half); released in the sidebar it's a
+    /// click (audition)
+    File { path: std::path::PathBuf, array: bool },
+    /// selecting text in the box being edited
+    TextSel { idx: usize },
+    /// on an [afile~]'s waveform (run mode): a click plays from there; a drag sets the play
+    /// range (`grab`: 0 a new range from `x0`, 1 / 2 moving its start / end marker)
+    ARange { idx: usize, x0: i32, moved: bool, grab: u8 },
 }
 
 struct TextEdit {
@@ -165,6 +169,63 @@ struct TextEdit {
     text: Vec<char>,
     cur: usize,
     fresh: bool,
+    /// the other end of the selected text (the selection runs between it and `cur`)
+    anchor: Option<usize>,
+}
+
+impl TextEdit {
+    fn new(idx: usize, text: Vec<char>, fresh: bool) -> TextEdit {
+        let cur = text.len();
+        TextEdit { idx, text, cur, fresh, anchor: None }
+    }
+    /// The selected range, if any text is selected.
+    fn sel(&self) -> Option<(usize, usize)> {
+        let a = self.anchor?;
+        (a != self.cur).then(|| (a.min(self.cur), a.max(self.cur)))
+    }
+    fn sel_text(&self) -> String {
+        self.sel().map(|(a, b)| self.text[a..b].iter().collect()).unwrap_or_default()
+    }
+    /// Remove the selected text; true if there was some.
+    fn cut(&mut self) -> bool {
+        let Some((a, b)) = self.sel() else {
+            self.anchor = None;
+            return false;
+        };
+        self.text.drain(a..b);
+        self.cur = a;
+        self.anchor = None;
+        true
+    }
+    fn insert(&mut self, s: &str) {
+        self.cut();
+        for ch in s.chars() {
+            self.text.insert(self.cur, ch);
+            self.cur += 1;
+        }
+    }
+    /// Select the chunk at `pos`: a run of characters between spaces (and `;` `,`, which are
+    /// chunks of their own), or the run of spaces itself.
+    fn select_word(&mut self, pos: usize) {
+        let t = &self.text;
+        if t.is_empty() {
+            return;
+        }
+        let pos = pos.min(t.len() - 1);
+        let class = |c: char| if c.is_whitespace() { 0 } else if c == ';' || c == ',' { 1 } else { 2 };
+        let k = class(t[pos]);
+        let (mut a, mut b) = (pos, pos + 1);
+        if k != 1 {
+            while a > 0 && class(t[a - 1]) == k {
+                a -= 1;
+            }
+            while b < t.len() && class(t[b]) == k {
+                b += 1;
+            }
+        }
+        self.anchor = Some(a);
+        self.cur = b;
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -172,6 +233,7 @@ enum PromptKind {
     SaveAs,
     Open,
     Branch,
+    OscPort,
 }
 
 struct Geo {
@@ -219,6 +281,8 @@ pub struct Gui {
     shift: bool,
     prompt: Option<(PromptKind, String)>,
     help: bool,
+    /// F1 overlay tab: 0 shortcuts, 1 about
+    help_tab: u8,
     console: Vec<String>,
     show_console: bool,
     /// recent console lines shown as popups at the bottom right
@@ -236,10 +300,39 @@ pub struct Gui {
     /// draw at most once per refresh of the display the window is on
     frame_dt: Duration,
     bang_seen: HashMap<ObjId, (f32, Instant)>,
+    /// sliders: last value seen and when it changed (its number shows for a second, then fades)
+    slider_seen: HashMap<ObjId, (f32, Instant)>,
     msg_flash: HashMap<ObjId, Instant>,
     atom_type: Option<(usize, String)>,
     autopatch: Option<usize>,
     clipboard: String,
+    /// text copied from inside a box being edited
+    text_clip: String,
+    /// when the editor started (animations)
+    t0: Instant,
+    /// an event taken while waiting for input, handled next frame
+    waited: Vec<Event>,
+    /// the click count of the last button press (2: double click)
+    clicks: u8,
+    /// the Gem window (its drawing runs on a thread of its own)
+    gem: crate::gem::render::Renderer,
+    /// Gem viewer thumbnails by object (w, h, ARGB), and the render thread's count of them
+    thumbs: HashMap<usize, (usize, usize, Vec<u32>)>,
+    thumb_seq: u64,
+    /// [gemwin] docked: its frames show in a pane at the right (see draw_dock)
+    gem_dock: bool,
+    dock_px: Option<(usize, usize, Vec<u32>)>,
+    dock_seq: u64,
+    /// mouse button held in the dock pane (for gemmouse up / drag)
+    dock_btn: bool,
+    /// split view: the main patch on the left, a subpatch on the right.  The pane being
+    /// worked in is the document's `view` (on the right when `split_right`); the other
+    /// pane's view is `other_view`, drawn as it is until clicked
+    split: bool,
+    split_right: bool,
+    other_view: Vec<usize>,
+    /// the frame now in the texture (to upload only what changes)
+    shown: Vec<u32>,
     untitled_n: usize,
     title: String,
     quit: bool,
@@ -254,6 +347,18 @@ pub struct Gui {
     crumbs: Vec<(i32, i32, Vec<usize>)>,
     /// the x after the patch name in the top bar (closes the patch): its x range
     close_x: Option<(i32, i32)>,
+    /// the top bar's VU and channel label: x range (click: next channel count)
+    vu_x: Option<(i32, i32)>,
+    /// the right-click menu, when up
+    popup: Option<popup::Popup>,
+    /// the cord under the pointer (its message / signal card)
+    cord_hover: Option<hover::CordHover>,
+    /// the control monitor (MIDI / OSC in)
+    ctl: ctlmon::CtlMon,
+    /// high-DPI drawing (2x), the display setting
+    hidpi: bool,
+    /// while drawing an IEM box: its background as changed at run time
+    iem_bg: Option<Color>,
     /// history panel shown
     hist: bool,
     /// branch tags drawn in the history panel: (x, y, w, branch)
@@ -380,13 +485,51 @@ fn arg(a: &[f32], i: usize, def: f32) -> f32 {
     }
 }
 
-fn parse_color(s: &str) -> Option<Color> {
-    let h = s.strip_prefix('#')?;
-    let v = u32::from_str_radix(h, 16).ok()?;
-    // patch colours are shown as their grey (luma)
+/// Pd's IEM palette (iemgui_color_hex): what colour numbers 0..29 in old patches mean.
+const IEM_PALETTE: [u32; 30] = [
+    16579836, 10526880, 4210752, 16572640, 16572608, 16579784, 14220504, 14220540, 14476540, 16308476, 14737632, 8158332, 2105376, 16525352, 16559172, 15263784, 1370132, 2684148, 3952892, 16003312, 12369084, 6316128, 0, 9177096, 5779456, 7874580, 2641940, 17488, 5256, 5767248,
+];
+
+/// An IEM colour as saved in a patch, read the way Pd loads it (colfromatomload): "#rrggbb"
+/// (Pd >= 0.48), a negative number (older Pd's 6-bit-per-channel RGB), or 0..29 (and up,
+/// wrapping) from the palette.  0xRRGGBB.
+pub fn iem_color(s: &str) -> Option<u32> {
+    if let Some(h) = s.strip_prefix('#') {
+        // like strtol: the leading hex digits
+        let d: String = h.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+        return Some(if d.is_empty() { 0 } else { u32::from_str_radix(&d[d.len().saturating_sub(8)..], 16).ok()? } & 0xffffff);
+    }
+    let n: i64 = s.parse::<f64>().ok()? as i64;
+    Some(if n < 0 {
+        let c = -1 - n;
+        (((c & 0x3f000) << 6) | ((c & 0xfc0) << 4) | ((c & 0x3f) << 2)) as u32
+    } else {
+        IEM_PALETTE[(n % 30) as usize]
+    })
+}
+
+/// A colour from a `color` message at run time (Pd's iemgui_compatible_colorarg): 0..
+/// from the palette, a negative number as -1 - 0xRRGGBB, or "#rrggbb".
+pub fn iem_msg_color(a: &Atom) -> Option<u32> {
+    match a {
+        Atom::F(f) => {
+            let n = *f as i64;
+            Some(if n >= 0 { IEM_PALETTE[(n % 30) as usize] } else { ((-1 - n) & 0xffffff) as u32 })
+        }
+        Atom::S(s) if s.starts_with('#') => iem_color(s),
+        _ => None,
+    }
+}
+
+/// A patch colour for the screen: its grey (luma), the editor being greyscale.
+fn luma(v: u32) -> Color {
     let (r, g, b) = ((v >> 16) & 255, (v >> 8) & 255, v & 255);
     let y = ((r * 299 + g * 587 + b * 114) / 1000) as u8;
-    Some(rgb(y, y, y))
+    rgb(y, y, y)
+}
+
+fn parse_color(s: &str) -> Option<Color> {
+    iem_color(s).map(luma)
 }
 
 fn atom_width(b: &BoxD) -> i32 {
@@ -417,7 +560,8 @@ impl Gui {
         *CONSOLE.lock().unwrap_or_else(|p| p.into_inner()) = Some(vec![]);
         let sdl = sdl2::init()?;
         let video = sdl.video()?;
-        let window = video.window("rpd", 900, 650).resizable().position_centered().build().map_err(|e| e.to_string())?;
+        let hidpi = Self::load_hidpi(&video);
+        let window = video.window("rpd", 900, 650).resizable().allow_highdpi().position_centered().build().map_err(|e| e.to_string())?;
         let frame_dt = refresh_interval(&window);
         // light up cords as messages pass
         e.w.cord_log = Some(vec![]);
@@ -455,6 +599,7 @@ impl Gui {
             shift: false,
             prompt: None,
             help: false,
+            help_tab: 0,
             console: vec![],
             show_console: false,
             toasts: vec![],
@@ -467,10 +612,26 @@ impl Gui {
             last_draw: Instant::now() - FRAME,
             frame_dt,
             bang_seen: HashMap::new(),
+            slider_seen: HashMap::new(),
             msg_flash: HashMap::new(),
             atom_type: None,
             autopatch: None,
             clipboard: String::new(),
+            text_clip: String::new(),
+            t0: Instant::now(),
+            waited: vec![],
+            clicks: 0,
+            gem: Default::default(),
+            thumbs: HashMap::new(),
+            thumb_seq: 0,
+            gem_dock: false,
+            dock_px: None,
+            dock_seq: 0,
+            dock_btn: false,
+            split: Self::conf_get("split").as_deref() == Some("on"),
+            split_right: false,
+            other_view: vec![],
+            shown: vec![],
             untitled_n: 0,
             title: String::new(),
             quit: false,
@@ -480,6 +641,12 @@ impl Gui {
             sig: 0,
             crumbs: vec![],
             close_x: None,
+            vu_x: None,
+            popup: None,
+            ctl: ctlmon::CtlMon::new(),
+            cord_hover: None,
+            hidpi,
+            iem_bg: None,
             hist: false,
             hist_tags: vec![],
             hist_pend: false,
@@ -509,6 +676,8 @@ impl Gui {
                 last: Instant::now(),
             }),
         };
+        // high-DPI scale from the start
+        g.apply_size();
         e.w.scope_on = g.scope;
         g.font.warm(1);
         for p in patches {
@@ -575,7 +744,7 @@ impl Gui {
             d.path = p;
             d.untitled = false;
         }
-        let (w, h) = self.canvas.output_size().unwrap_or((800, 600));
+        let (w, h) = (self.fb.w, self.fb.h);
         if d.root.header.len() >= 4 {
             d.root.header[2] = TAtom::F(w as f32);
             d.root.header[3] = TAtom::F(h as f32);
@@ -655,6 +824,25 @@ impl Gui {
         self.docs[i].path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
     }
 
+    /// Does this box get a Gem viewer (v) box?
+    fn viewable(b: &BoxD) -> bool {
+        b.kind == Kind::Obj && b.inst.main.is_some() && crate::gem::objs::has_viewer(&b.class())
+    }
+
+    /// The Gem object whose v box is at patch point `p`.
+    fn viewer_hit(&self, e: &Engine, p: (i32, i32)) -> Option<usize> {
+        let c = self.cv();
+        (0..c.boxes.len()).rev().find_map(|i| {
+            let b = &c.boxes[i];
+            if !Self::viewable(b) {
+                return None;
+            }
+            let g = self.geo(c, i, e)?;
+            let x = g.x + g.w + VGAP;
+            (p.0 >= x && p.0 < x + VBOX && p.1 >= g.y && p.1 < g.y + VBOX).then_some(b.inst.main?)
+        })
+    }
+
     fn touched(&mut self, e: &mut Engine) {
         let d = &mut self.docs[self.cur];
         d.dirty = true;
@@ -729,7 +917,8 @@ impl Gui {
     }
 
     /// Screen x where the canvas starts (right of the inspector when it is open).
-    fn left(&self) -> i32 {
+    /// The canvas area's left edge (the sidebar's right edge).
+    fn base_left(&self) -> i32 {
         if self.files.open {
             browser::SIDE_W
         } else {
@@ -737,8 +926,252 @@ impl Gui {
         }
     }
 
+    /// Split view: where the panes meet.
+    fn mid(&self) -> i32 {
+        let b = self.base_left();
+        b + (self.area_right() - b) / 2
+    }
+
+    /// Width of the docked Gem pane at the right (0 when there's none).
+    fn dock_w(&self) -> i32 {
+        if self.gem_dock {
+            ((self.fb.w - self.base_left()) * 2 / 5).max(160)
+        } else {
+            0
+        }
+    }
+
+    /// The right edge of the patch area (left of the dock pane).
+    fn area_right(&self) -> i32 {
+        self.fb.w - self.dock_w()
+    }
+
+    /// The dock pane: (x, y, w, h), header included.
+    fn dock_rect(&self) -> (i32, i32, i32, i32) {
+        let top = self.top();
+        (self.area_right(), top, self.dock_w(), self.fb.h - top - self.con_h())
+    }
+
+    /// Where the docked frame is drawn: the pane below its header.
+    fn dock_img(&self) -> (i32, i32, i32, i32) {
+        let (x, y, w, h) = self.dock_rect();
+        let hh = LH + 6;
+        (x + 1, y + hh, (w - 1).max(1), (h - hh).max(1))
+    }
+
+    /// The header's "window" button (undock), as (x, y, w, h).
+    fn dock_button(&self) -> (i32, i32, i32, i32) {
+        let (x, y, w, _) = self.dock_rect();
+        let bw = 6 * CW + 8;
+        (x + w - bw - 4, y + 2, bw, LH + 2)
+    }
+
+    fn in_rect(m: (i32, i32), r: (i32, i32, i32, i32)) -> bool {
+        m.0 >= r.0 && m.0 < r.0 + r.2 && m.1 >= r.1 && m.1 < r.1 + r.3
+    }
+
+    /// Patch-window point -> docked frame pixel.
+    fn dock_px_at(&self, m: (i32, i32)) -> (i32, i32) {
+        let (x, y, ..) = self.dock_img();
+        ((m.0 - x) * self.fb.s, (m.1 - y) * self.fb.s)
+    }
+
+    /// The docked Gem pane: a header (fps, "window" to undock) and the latest frame.
+    fn draw_dock(&mut self, e: &Engine) {
+        let (x, y, w, h) = self.dock_rect();
+        self.fb.set_clip(x, y, w, h);
+        self.fb.fill(x, y, w, h, BG);
+        self.fb.fill(x, y, 1, h, BAR_LINE);
+        let fps = e.w.gem.real_fps;
+        let title = if fps > 0.0 { format!("GEM  {:.0} fps", fps) } else { "GEM".to_string() };
+        self.font.text(&mut self.fb, x + 8, y + 3, &title, DIM, 1);
+        let b = self.dock_button();
+        self.fb.rect(b.0, b.1, b.2, b.3, DIM, 1);
+        self.font.text(&mut self.fb, b.0 + 4, b.1 + 1, "window", FG, 1);
+        let (ix, iy, iw, ih) = self.dock_img();
+        match &self.dock_px {
+            Some((pw, ph, px)) => {
+                let px = px.clone();
+                let (pw, ph) = (*pw, *ph);
+                self.fb.blit(ix, iy, iw, ih, &px, pw, ph);
+            }
+            None => {
+                let t = "waiting for a frame (gemwin 1)";
+                let tw = t.chars().count() as i32 * CW;
+                self.font.text(&mut self.fb, ix + (iw - tw) / 2, iy + ih / 2, t, DIM, 1);
+            }
+        }
+        self.fb.no_clip();
+    }
+
+    /// Mouse in the dock pane: the button undocks, the frame feeds [gemmouse].  true if taken.
+    fn dock_mouse(&mut self, e: &mut Engine, m: (i32, i32), what: u8) -> bool {
+        if !self.gem_dock {
+            return false;
+        }
+        let inside = Self::in_rect(m, self.dock_rect());
+        if !inside && !(self.dock_btn && what != 0) {
+            return false;
+        }
+        let (px, py) = self.dock_px_at(m);
+        match what {
+            0 => {
+                if Self::in_rect(m, self.dock_button()) {
+                    e.w.gem.win.dock = false;
+                    e.w.gem.win_changed();
+                } else if Self::in_rect(m, self.dock_img()) {
+                    self.dock_btn = true;
+                    self.gem.push_input(crate::gem::Ev::Button(0, 1, px, py));
+                }
+            }
+            1 => self.gem.push_input(crate::gem::Ev::Motion(px, py)),
+            _ => {
+                if self.dock_btn {
+                    self.dock_btn = false;
+                    self.gem.push_input(crate::gem::Ev::Button(0, 0, px, py));
+                }
+            }
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// The [gemwin] whose d (dock) box is at patch point `p`.
+    fn dock_hit(&self, e: &Engine, p: (i32, i32)) -> bool {
+        let c = self.cv();
+        (0..c.boxes.len()).any(|i| {
+            let b = &c.boxes[i];
+            if b.kind != Kind::Obj || b.class() != "gemwin" {
+                return false;
+            }
+            let Some(g) = self.geo(c, i, e) else { return false };
+            let x = g.x + g.w + VGAP;
+            p.0 >= x && p.0 < x + VBOX && p.1 >= g.y && p.1 < g.y + VBOX
+        })
+    }
+
+    /// The left edge of the pane being worked in.
+    fn left(&self) -> i32 {
+        if self.split && self.split_right {
+            self.mid()
+        } else {
+            self.base_left()
+        }
+    }
+
+    /// The right edge of the pane being worked in.
+    fn pane_right(&self) -> i32 {
+        if self.split && !self.split_right {
+            self.mid()
+        } else {
+            self.area_right()
+        }
+    }
+
     fn in_canvas(&self, m: (i32, i32)) -> bool {
-        m.1 >= self.top() && m.1 < self.fb.h - self.con_h() && m.0 >= self.left() && !self.in_minimap(m)
+        m.1 >= self.top() && m.1 < self.fb.h - self.con_h() && m.0 >= self.left() && m.0 < self.pane_right() && !self.in_minimap(m)
+    }
+
+    /// In the split view's other pane (the one not being worked in)?
+    fn in_other_pane(&self, m: (i32, i32)) -> bool {
+        if !self.split || m.1 < self.top() || m.1 >= self.fb.h - self.con_h() || self.in_minimap(m) {
+            return false;
+        }
+        if self.split_right {
+            m.0 >= self.base_left() && m.0 < self.mid()
+        } else {
+            m.0 >= self.mid() && m.0 < self.area_right()
+        }
+    }
+
+    fn view_ok(&self, v: &[usize]) -> bool {
+        let mut c = &self.docs[self.cur].root;
+        for &i in v {
+            match c.boxes.get(i).and_then(|b| b.sub.as_deref()) {
+                Some(s) => c = s,
+                None => return false,
+            }
+        }
+        true
+    }
+
+    pub(super) fn toggle_split(&mut self) {
+        self.split = !self.split;
+        Self::conf_set("split", if self.split { "on" } else { "off" });
+        if self.split {
+            // a subpatch being shown goes right, the main patch left
+            self.split_right = !self.docs[self.cur].view.is_empty();
+            self.other_view = vec![];
+        } else if self.split_right {
+            self.split_right = false;
+        }
+        self.dirty = true;
+    }
+
+    /// Work in the other pane: its view becomes the document's.
+    fn swap_pane(&mut self, e: &mut Engine) {
+        if self.te.is_some() {
+            self.finish_edit(e);
+        }
+        let d = &mut self.docs[self.cur];
+        std::mem::swap(&mut d.view, &mut self.other_view);
+        self.split_right = !self.split_right;
+        self.sel.clear();
+        self.sel_conn = None;
+        self.drag = Drag::None;
+        self.hover = None;
+    }
+
+    /// After input: a subpatch opened from the main patch's pane shows in the right pane;
+    /// views that no longer exist (deleted, another document) fall back to the main patch.
+    fn split_fixup(&mut self) {
+        if !self.split {
+            return;
+        }
+        if !self.view_ok(&self.other_view.clone()) {
+            self.other_view = vec![];
+        }
+        if !self.split_right && !self.docs[self.cur].view.is_empty() {
+            self.other_view = vec![];
+            self.split_right = true;
+        }
+        // back up to the main patch from the right pane: it moves left, the right pane empties
+        if self.split_right && self.docs[self.cur].view.is_empty() {
+            self.other_view = vec![];
+            self.split_right = false;
+        }
+    }
+
+    /// The pane not being worked in, drawn as it stands.
+    fn draw_other_pane(&mut self, e: &Engine) {
+        let (x0, x1) = if self.split_right { (self.base_left(), self.mid()) } else { (self.mid(), self.area_right()) };
+        let (top, h) = (self.top(), self.fb.h - self.top() - self.con_h());
+        self.fb.set_clip(x0, top, x1 - x0, h);
+        if !self.split_right && self.other_view.is_empty() {
+            let t = "open a subpatch to show it here";
+            let tw = t.chars().count() as i32 * CW;
+            self.font.text(&mut self.fb, x0 + ((x1 - x0) - tw) / 2, top + h / 2, t, DIM, 1);
+        } else {
+            // draw it as if it were the pane being worked in, with nothing selected
+            let sel = std::mem::take(&mut self.sel);
+            let sel_conn = self.sel_conn.take();
+            let te = self.te.take();
+            let drag = std::mem::replace(&mut self.drag, Drag::None);
+            let hover = self.hover.take();
+            std::mem::swap(&mut self.docs[self.cur].view, &mut self.other_view);
+            self.split_right = !self.split_right;
+            self.draw_canvas(e);
+            self.split_right = !self.split_right;
+            std::mem::swap(&mut self.docs[self.cur].view, &mut self.other_view);
+            self.sel = sel;
+            self.sel_conn = sel_conn;
+            self.te = te;
+            self.drag = drag;
+            self.hover = hover;
+        }
+        self.fb.no_clip();
+        self.fb.fill_alpha(x0, top, x1 - x0, h, BG, 0.25);
+        self.fb.fill(self.mid(), top, 1, h, BAR_LINE);
     }
 
     fn cv(&self) -> &CanvasD {
@@ -771,6 +1204,7 @@ impl Gui {
                 (gp.w, gp.h)
             }
             Kind::Array | Kind::Raw => return None,
+            Kind::Obj if self.te.as_ref().map(|t| t.idx != i).unwrap_or(true) && afile::of(e, b).is_some() => afile::size(afile::of(e, b).unwrap()),
             Kind::Float | Kind::Symbol | Kind::List => (atom_width(b) * CW + 4, LH + 3),
             Kind::Sub if !b.text.starts_with("pd") => {
                 let co = b.sub.as_ref().and_then(|s| s.coords());
@@ -907,9 +1341,37 @@ impl Gui {
 
     // ------------------------------------------------------------ main loop hook
 
+    /// Sleep until input arrives or `max` passes (called without the engine lock).
+    pub fn wait_input(&mut self, max: Duration) {
+        if let Some(ev) = self.pump.wait_event_timeout(max.as_millis().max(1) as u32) {
+            self.waited.push(ev);
+        }
+    }
+
     /// Handle events and redraw when due.  false once the user has quit.
     pub fn frame(&mut self, e: &mut Engine) -> bool {
-        let evs: Vec<Event> = self.pump.poll_iter().collect();
+        let mut evs: Vec<Event> = std::mem::take(&mut self.waited);
+        evs.extend(self.pump.poll_iter());
+        evs.retain(|ev| !self.gem.take_event(ev));
+        let dock_size = self.gem_dock.then(|| {
+            let (_, _, w, h) = self.dock_img();
+            (w * self.fb.s, h * self.fb.s)
+        });
+        self.gem.sync(&self.video, &mut e.w.gem, dock_size);
+        let docked = self.gem.docked();
+        if docked != self.gem_dock {
+            self.gem_dock = docked;
+            self.dock_px = None;
+            self.dirty = true;
+        }
+        if let Some(f) = self.gem.dock_frame(&mut self.dock_seq) {
+            self.dock_px = Some(f);
+            self.dirty = true;
+        }
+        if let Some(t) = self.gem.thumbs(&mut self.thumb_seq) {
+            self.thumbs = t;
+            self.dirty = true;
+        }
         if let Some(log) = &mut e.w.cord_log {
             if !log.is_empty() {
                 let now = Instant::now();
@@ -919,6 +1381,9 @@ impl Gui {
             }
         }
         self.flashes.retain(|_, t| t.elapsed() < FLASH);
+        if self.ctl.on {
+            self.ctl_poll(e);
+        }
         if self.files.open || e.w.preview.is_some() {
             self.browser_poll(e);
         }
@@ -931,6 +1396,7 @@ impl Gui {
                 return false;
             }
         }
+        self.split_fixup();
         if e.w.quit {
             return false;
         }
@@ -982,7 +1448,13 @@ impl Gui {
         true
     }
 
-    /// A hash of what the current view shows that can change without input:
+/// Animation clock: moving things (scope, meters, flashes, playheads) redraw at most at
+    /// ANIM_FPS; input still redraws at once.
+    fn anim_tick(&self) -> u128 {
+        self.t0.elapsed().as_millis() / (1000 / ANIM_FPS)
+    }
+
+        /// A hash of what the current view shows that can change without input:
     /// GUI values, arrays, DSP state, console, flashes.
     fn signature(&self, e: &Engine) -> u64 {
         use std::hash::{Hash, Hasher};
@@ -990,6 +1462,9 @@ impl Gui {
         e.w.dsp_on.hash(&mut h);
         (self.bar, self.grid, self.routing).hash(&mut h);
         if self.mouse.1 < self.top() {
+            self.mouse.hash(&mut h);
+        }
+        if matches!(self.drag, Drag::File { .. }) || self.popup.is_some() {
             self.mouse.hash(&mut h);
         }
         if self.files.open {
@@ -1000,31 +1475,48 @@ impl Gui {
         }
         // a playing preview moves its progress bar
         if e.w.preview.is_some() || self.files.busy() {
-            Instant::now().hash(&mut h);
+            self.anim_tick().hash(&mut h);
         }
         // glowing cords fade frame by frame
         if !self.flashes.is_empty() {
-            Instant::now().hash(&mut h);
+            self.anim_tick().hash(&mut h);
+        }
+        // a playing afile~ moves its playhead
+        if self.cv().boxes.iter().any(|b| afile::of(e, b).map(|a| a.on || a.loading.is_some()).unwrap_or(false)) {
+            self.anim_tick().hash(&mut h);
+        }
+        if e.w.out_peak.iter().any(|&p| p > 1e-4) {
+            // the top bar's VU is moving
+            self.anim_tick().hash(&mut h);
         }
         if self.scope && e.w.dsp_on {
             // the scope moves while DSP runs
-            Instant::now().hash(&mut h);
+            self.anim_tick().hash(&mut h);
+        }
+        if self.ctl.on {
+            self.ctl_sig(e).hash(&mut h);
+        }
+        if self.cv().boxes.iter().any(|b| matches!(b.kind, Kind::Obj | Kind::Sub) && !b.inst.ok && !b.text.is_empty()) {
+            // broken boxes' dashes march
+            (self.t0.elapsed().as_millis() / MARCH_MS).hash(&mut h);
         }
         self.console.len().hash(&mut h);
         self.hover_ready().hash(&mut h);
+        self.cord_hover_sig(e).hash(&mut h);
         if self.io.open {
             (self.io_status.underruns(), self.io_status.period_frames(), self.io.is_scanning()).hash(&mut h);
         }
         // popups that are fading (or just expired) need a frame each
         self.toasts.len().hash(&mut h);
         if !self.show_console && self.toasts.iter().any(|t| t.1.elapsed() > TOAST_LIFE - TOAST_FADE) {
-            Instant::now().hash(&mut h);
+            self.anim_tick().hash(&mut h);
         }
         let now = Instant::now();
         let flashing = self.msg_flash.values().any(|t| now - *t < Duration::from_millis(250))
-            || self.bang_seen.values().any(|(_, t)| now - *t < Duration::from_millis(1100));
+            || self.bang_seen.values().any(|(_, t)| now - *t < Duration::from_millis(1100))
+            || self.slider_seen.values().any(|(_, t)| now - *t < SLIDER_SHOW + SLIDER_FADE + Duration::from_millis(50));
         if flashing {
-            now.hash(&mut h);
+            self.anim_tick().hash(&mut h);
         }
         let c = self.cv();
         for b in &c.boxes {
@@ -1137,6 +1629,10 @@ impl Gui {
                 self.up(e, b);
             }
             "move" => self.motion(e, (at(0), at(1))),
+            // `size W H`: resize the window (the SizeChanged event does the rest)
+            "size" => {
+                let _ = self.canvas.window_mut().set_size(at(0).max(100) as u32, at(1).max(100) as u32);
+            }
             "rclick" => self.right_click(e, (at(0), at(1))),
             "wait" => {
                 if let Some(sc) = &mut self.script {
@@ -1145,7 +1641,7 @@ impl Gui {
             }
             "snap" => {
                 self.draw(e);
-                let mut out = format!("P6 {} {} 255\n", self.fb.w, self.fb.h).into_bytes();
+                let mut out = format!("P6 {} {} 255\n", self.fb.pw, self.fb.ph).into_bytes();
                 for p in &self.fb.px {
                     out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]);
                 }
@@ -1160,21 +1656,20 @@ impl Gui {
 
     // ------------------------------------------------------------ events
 
-    fn event(&mut self, e: &mut Engine, ev: Event) {
+    fn event(&mut self, e: &mut Engine, mut ev: Event) {
+        // the pointer in logical pixels (the window reports points or pixels)
+        if let Event::MouseMotion { x, y, .. } | Event::MouseButtonDown { x, y, .. } | Event::MouseButtonUp { x, y, .. } = &mut ev {
+            let k = self.pointer_scale();
+            *x = (*x as f32 * k) as i32;
+            *y = (*y as f32 * k) as i32;
+        }
         match ev {
             Event::Quit { .. } => self.try_quit(e),
             Event::Window { win_event: WindowEvent::Moved(..), .. } => {
                 self.frame_dt = refresh_interval(self.canvas.window());
             }
             Event::Window { win_event: WindowEvent::SizeChanged(..), .. } | Event::Window { win_event: WindowEvent::Resized(..), .. } => {
-                if let Ok((w, h)) = self.canvas.output_size() {
-                    if w as i32 != self.fb.w || h as i32 != self.fb.h {
-                        self.fb.resize(w as i32, h as i32);
-                        if let Ok(t) = self.tc.create_texture_streaming(PixelFormatEnum::ARGB8888, w, h) {
-                            self.tex = t;
-                        }
-                    }
-                }
+                self.apply_size();
             }
             Event::MouseMotion { x, y, .. } => self.motion(e, (x, y)),
             Event::MouseButtonDown { mouse_btn, x, y, clicks, .. } => {
@@ -1235,6 +1730,9 @@ impl Gui {
     }
 
     fn motion(&mut self, e: &mut Engine, m: (i32, i32)) {
+        if self.dock_mouse(e, m, 1) {
+            return;
+        }
         self.mouse = m;
         let p = self.to_patch(m);
         if let Some((doc, view, last)) = self.follow.clone() {
@@ -1270,6 +1768,21 @@ impl Gui {
                 }
             }
             Drag::Rubber { a, .. } => self.drag = Drag::Rubber { a, b: p },
+            Drag::ARange { idx, x0, moved, grab } => {
+                let moved = moved || (p.0 - x0).abs() > 3;
+                if moved {
+                    self.afile_range_drag(e, idx, x0, p, grab);
+                }
+                self.drag = Drag::ARange { idx, x0, moved, grab };
+            }
+            Drag::TextSel { idx } => {
+                if let Some(pos) = self.text_pos(e, idx, p) {
+                    if let Some(t) = self.te.as_mut() {
+                        t.cur = pos;
+                    }
+                }
+                self.drag = Drag::TextSel { idx };
+            }
             Drag::Connect { src, outlet, .. } => self.drag = Drag::Connect { src, outlet, to: p },
             d @ (Drag::Value { .. } | Drag::Draw { .. }) => {
                 self.drag = d;
@@ -1279,6 +1792,7 @@ impl Gui {
                 self.minimap_jump(m);
                 self.drag = Drag::Map;
             }
+            d @ Drag::File { .. } => self.drag = d,
             Drag::Pan { last } => {
                 let z = self.z;
                 let c = cvm(&mut self.docs, self.cur);
@@ -1287,8 +1801,11 @@ impl Gui {
                 self.drag = Drag::Pan { last: (last.0 + (m.0 - last.0) / z * z, last.1 + (m.1 - last.1) / z * z) };
             }
             Drag::None => {
-                let hit = if self.in_canvas(m) && !self.in_panel(m) && !self.in_history(m) { self.hit_box(self.cv(), p, e) } else { None };
+                let over = self.in_canvas(m) && !self.in_panel(m) && !self.in_history(m) && !self.in_ctl(m);
+                let hit = if over { self.hit_box(self.cv(), p, e) } else { None };
                 self.track_hover(hit);
+                let cord = if over && hit.is_none() { self.hit_conn(self.cv(), p, e) } else { None };
+                self.track_cord_hover(e, cord);
                 // hover cursor
                 let c = self.cv();
                 let k = if !self.in_canvas(m) {
@@ -1317,17 +1834,55 @@ impl Gui {
         self.insp_commit(e);
         self.finish_edit(e);
         let p = self.to_patch(m);
-        match self.hit_box(self.cv(), p, e) {
-            Some(i) => self.sel = vec![i],
-            None => self.sel.clear(),
-        }
         self.sel_conn = None;
-        self.insp = true;
+        match self.hit_box(self.cv(), p, e) {
+            // a box: Properties / Open / Help, as in Pd
+            Some(i) => {
+                self.sel = vec![i];
+                self.popup_open(e, i, m);
+            }
+            // the canvas: its properties
+            None => {
+                self.sel.clear();
+                self.insp = true;
+            }
+        }
     }
 
     fn down(&mut self, e: &mut Engine, m: (i32, i32), clicks: u8, ctrl: bool) {
+        if self.help {
+            self.help_click(m);
+            return;
+        }
+        self.clicks = clicks;
+        if self.in_other_pane(m) && self.popup.is_none() && !(self.split_right == false && self.other_view.is_empty()) {
+            self.swap_pane(e);
+        }
+        if self.popup.is_none() && self.dock_mouse(e, m, 0) {
+            return;
+        }
+        if self.in_canvas(m) && self.popup.is_none() && self.dock_hit(e, self.to_patch(m)) {
+            let gm = &mut e.w.gem;
+            gm.win.dock = !gm.win.dock;
+            gm.win_changed();
+            self.dirty = true;
+            return;
+        }
+        if self.in_canvas(m) && self.popup.is_none() {
+            if let Some(id) = self.viewer_hit(e, self.to_patch(m)) {
+                if !e.w.gem.viewers.remove(&id) {
+                    e.w.gem.viewers.insert(id);
+                }
+                self.dirty = true;
+                return;
+            }
+        }
         self.mouse = m;
         self.hover = None;
+        if self.popup.is_some() {
+            self.popup_click(e, m);
+            return;
+        }
         // a box following the mouse: this click puts it down (typing into it carries on)
         if self.follow.take().is_some() && self.in_canvas(m) {
             self.motion(e, m);
@@ -1349,6 +1904,10 @@ impl Gui {
         }
         if self.in_history(m) && self.prompt.is_none() {
             self.history_click(e, m);
+            return;
+        }
+        if self.in_ctl(m) && self.prompt.is_none() {
+            self.ctl_click(e, m);
             return;
         }
         if self.in_browser(m) && self.prompt.is_none() {
@@ -1375,6 +1934,10 @@ impl Gui {
         }
         self.atom_type = None;
         let p = self.to_patch(m);
+        // a click away keeps a new, still empty object box (Escape removes it)
+        if let Some(t) = &mut self.te {
+            t.fresh = false;
+        }
         if !self.edit || ctrl {
             self.finish_edit(e);
             let hit = self.hit_box(self.cv(), p, e);
@@ -1398,14 +1961,24 @@ impl Gui {
         if let Some(i) = self.hit_box(c, p, e) {
             if let Some(t) = &mut self.te {
                 if t.idx == i {
-                    // place the text cursor
-                    let g = self.geo(self.cv(), i, e).unwrap();
-                    let maxc = self.cv().boxes[i].width.unwrap_or(60).max(1) as usize;
+                    let Some(pos) = self.text_pos(e, i, p) else { return };
+                    let shift = self.shift;
                     let t = self.te.as_mut().unwrap();
-                    let lines = wrap(&t.text, maxc);
-                    let li = (((p.1 - g.y - 1) / LH).max(0) as usize).min(lines.len() - 1);
-                    let col = ((p.0 - g.x - 2 + CW / 2) / CW).max(0) as usize;
-                    t.cur = (lines[li].0 + col).min(lines[li].1);
+                    match clicks {
+                        // place the cursor (shift: extend the selection); dragging selects
+                        1 => {
+                            if !shift || t.anchor.is_none() {
+                                t.anchor = if shift { Some(t.cur) } else { Some(pos) };
+                            }
+                            t.cur = pos;
+                            self.drag = Drag::TextSel { idx: i };
+                        }
+                        2 => t.select_word(pos),
+                        _ => {
+                            t.anchor = Some(0);
+                            t.cur = t.text.len();
+                        }
+                    }
                     return;
                 }
                 self.finish_edit(e);
@@ -1428,15 +2001,31 @@ impl Gui {
         self.drag = Drag::Rubber { a: p, b: p };
     }
 
-    fn down_on_box(&mut self, _e: &mut Engine, i: usize, p: (i32, i32), clicks: u8) {
+    /// The text position under patch point `p` in box `i` (being edited).
+    fn text_pos(&self, e: &Engine, i: usize, p: (i32, i32)) -> Option<usize> {
+        let t = self.te.as_ref().filter(|t| t.idx == i)?;
+        let g = self.geo(self.cv(), i, e)?;
+        let maxc = self.cv().boxes[i].width.unwrap_or(60).max(1) as usize;
+        let lines = wrap(&t.text, maxc);
+        let li = (((p.1 - g.y - 1) / LH).max(0) as usize).min(lines.len().saturating_sub(1));
+        let col = ((p.0 - g.x - 2 + CW / 2) / CW).max(0) as usize;
+        let (s, e) = lines.get(li).copied().unwrap_or((0, 0));
+        Some((s + col).min(e))
+    }
+
+    fn down_on_box(&mut self, e: &mut Engine, i: usize, p: (i32, i32), clicks: u8) {
         self.sel_conn = None;
         let kind = self.cv().boxes[i].kind;
         let editable = matches!(kind, Kind::Obj | Kind::Msg | Kind::Text) || (kind == Kind::Sub && self.cv().boxes[i].text.starts_with("pd"));
         if clicks >= 2 && editable {
             self.sel = vec![i];
             let text: Vec<char> = self.cv().boxes[i].text.chars().collect();
-            let n = text.len();
-            self.te = Some(TextEdit { idx: i, text, cur: n, fresh: false });
+            self.te = Some(TextEdit::new(i, text, false));
+            // the double click selects the chunk under the pointer
+            if let Some(pos) = self.text_pos(e, i, p) {
+                let t = self.te.as_mut().unwrap();
+                t.select_word(pos);
+            }
             return;
         }
         if self.shift {
@@ -1535,12 +2124,22 @@ impl Gui {
     }
 
     fn up(&mut self, e: &mut Engine, m: (i32, i32)) {
+        if self.dock_btn && self.dock_mouse(e, m, 2) {
+            return;
+        }
         let p = self.to_patch(m);
         if self.gop.take().is_some() {
             self.drag = Drag::None;
             return;
         }
         match std::mem::replace(&mut self.drag, Drag::None) {
+            Drag::ARange { idx, x0, moved, .. } => {
+                if moved {
+                    self.afile_save_args(e, idx);
+                } else {
+                    self.afile_play_at(e, idx, x0);
+                }
+            }
             Drag::Rubber { a, b } => {
                 let (x0, x1) = (a.0.min(b.0), a.0.max(b.0));
                 let (y0, y1) = (a.1.min(b.1), a.1.max(b.1));
@@ -1571,12 +2170,24 @@ impl Gui {
             Drag::Value { idx, moved: false, kind: VKind::Atom, .. } => {
                 self.atom_type = Some((idx, String::new()));
             }
+            Drag::File { path, array } => {
+                if self.in_browser(m) {
+                    self.audition(e, path);
+                } else if self.in_canvas(m) {
+                    self.drop_sound(e, &path, array, m);
+                }
+            }
             _ => {}
         }
     }
 
     fn bar_click(&mut self, e: &mut Engine, m: (i32, i32)) {
-        let w = self.fb.w;
+        if let Some((a, b)) = self.vu_x {
+            if m.0 >= a && m.0 < b {
+                self.vu_click(e);
+                return;
+            }
+        }
         if let Some((a, b)) = self.close_x {
             if m.0 >= a && m.0 < b {
                 self.close_doc(e);
@@ -1590,7 +2201,33 @@ impl Gui {
             }
             return;
         }
-        if m.0 >= w - 26 {
+        let (btns, _, dx) = self.bar_layout(e);
+        if Self::on_diamond(m, dx) {
+            if self.docs[self.cur].untitled {
+                self.start_prompt(PromptKind::SaveAs);
+            } else {
+                self.save(e, None);
+            }
+            return;
+        }
+        if let Some(&(.., what)) = btns.iter().find(|b| m.0 >= b.0 && m.0 < b.0 + b.1) {
+            match what {
+                BarBtn::Dsp => e.set_dsp(!e.w.dsp_on),
+                BarBtn::Split => self.toggle_split(),
+                BarBtn::Map => self.minimap = !self.minimap,
+                BarBtn::Route => self.routing = !self.routing,
+                BarBtn::Grid => self.grid = !self.grid,
+                BarBtn::Io => self.io_toggle(),
+                BarBtn::Hist => self.hist = !self.hist,
+                BarBtn::Scope => {
+                    self.scope = !self.scope;
+                    e.w.scope_on = self.scope;
+                }
+                BarBtn::Ctl => self.toggle_ctl(e),
+            }
+            return;
+        }
+        if m.0 >= dx - BAR_GAP / 2 {
             if self.docs[self.cur].untitled {
                 self.start_prompt(PromptKind::SaveAs);
             } else {
@@ -1600,26 +2237,11 @@ impl Gui {
             self.sidebar(e, browser::Tab::Files);
         } else if m.0 >= 114 && m.0 < 148 {
             self.sidebar(e, browser::Tab::Objects);
-        } else if m.0 < 60 {
-            self.set_edit(e, !self.edit);
-        } else if m.0 > w - 190 && m.0 < w - 110 {
-            e.set_dsp(!e.w.dsp_on);
-        } else if m.0 > w - 248 && m.0 < w - 198 {
+        } else if m.0 >= 152 && m.0 < 192 {
             self.insp_commit(e);
             self.insp = !self.insp;
-        } else if m.0 > w - 298 && m.0 < w - 254 {
-            self.minimap = !self.minimap;
-        } else if m.0 > w - 582 && m.0 < w - 532 {
-            self.routing = !self.routing;
-        } else if m.0 > w - 526 && m.0 < w - 476 {
-            self.grid = !self.grid;
-        } else if m.0 > w - 470 && m.0 < w - 420 {
-            self.io_toggle();
-        } else if m.0 > w - 414 && m.0 < w - 364 {
-            self.hist = !self.hist;
-        } else if m.0 > w - 358 && m.0 < w - 304 {
-            self.scope = !self.scope;
-            e.w.scope_on = self.scope;
+        } else if m.0 < 60 {
+            self.set_edit(e, !self.edit);
         }
     }
 
@@ -1675,6 +2297,9 @@ impl Gui {
                         self.reset_view_state();
                     }
                     return;
+                }
+                if afile::of(e, b).is_some() {
+                    return self.afile_click(e, i, &g, p);
                 }
                 let Some((name, a)) = iem_args(b) else { return };
                 let Some(id) = main else { return };
@@ -1811,10 +2436,7 @@ impl Gui {
             return;
         }
         if let Some(t) = &mut self.te {
-            for ch in s.chars() {
-                t.text.insert(t.cur, ch);
-                t.cur += 1;
-            }
+            t.insert(s);
             return;
         }
         if let Some((_, t)) = &mut self.atom_type {
@@ -1864,32 +2486,56 @@ impl Gui {
         if self.insp_edit.is_some() && !ctrl && self.insp_key(e, k) {
             return;
         }
+        if self.help && k == Keycode::Tab {
+            self.help_tab ^= 1;
+            self.dirty = true;
+            return;
+        }
         if self.help && k == Keycode::Escape {
             self.help = false;
             return;
+        }
+        if self.popup.is_some() {
+            // any key closes the menu; Escape does only that
+            self.popup = None;
+            if k == Keycode::Escape {
+                return;
+            }
         }
         if let Some(t) = &mut self.te {
             if !ctrl {
                 match k {
                     Keycode::Backspace => {
-                        if t.cur > 0 {
+                        if !t.cut() && t.cur > 0 {
                             t.cur -= 1;
                             t.text.remove(t.cur);
                         }
                     }
                     Keycode::Delete => {
-                        if t.cur < t.text.len() {
+                        if !t.cut() && t.cur < t.text.len() {
                             t.text.remove(t.cur);
                         }
                     }
-                    Keycode::Left => t.cur = t.cur.saturating_sub(1),
-                    Keycode::Right => t.cur = (t.cur + 1).min(t.text.len()),
-                    Keycode::Home => t.cur = 0,
-                    Keycode::End => t.cur = t.text.len(),
+                    Keycode::Left | Keycode::Right | Keycode::Home | Keycode::End => {
+                        let sel = t.sel();
+                        if shift {
+                            t.anchor.get_or_insert(t.cur);
+                        } else {
+                            t.anchor = None;
+                        }
+                        t.cur = match (k, sel, shift) {
+                            // without shift, an arrow first collapses a selection to its end
+                            (Keycode::Left, Some((a, _)), false) => a,
+                            (Keycode::Right, Some((_, b)), false) => b,
+                            (Keycode::Left, ..) => t.cur.saturating_sub(1),
+                            (Keycode::Right, ..) => (t.cur + 1).min(t.text.len()),
+                            (Keycode::Home, ..) => 0,
+                            _ => t.text.len(),
+                        };
+                    }
                     Keycode::Return | Keycode::KpEnter => {
                         if shift {
-                            t.text.insert(t.cur, '\n');
-                            t.cur += 1;
+                            t.insert("\n");
                         } else {
                             self.finish_edit(e);
                         }
@@ -1914,6 +2560,35 @@ impl Gui {
             return;
         }
         if ctrl {
+            // in the text being edited: select all / copy / cut / paste text
+            if let Some(t) = &mut self.te {
+                match k {
+                    Keycode::A => {
+                        t.anchor = Some(0);
+                        t.cur = t.text.len();
+                        return;
+                    }
+                    Keycode::C => {
+                        if t.sel().is_some() {
+                            self.text_clip = t.sel_text();
+                        }
+                        return;
+                    }
+                    Keycode::X => {
+                        if t.sel().is_some() {
+                            self.text_clip = t.sel_text();
+                            t.cut();
+                        }
+                        return;
+                    }
+                    Keycode::V if !self.text_clip.is_empty() => {
+                        let c = self.text_clip.clone();
+                        t.insert(&c);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             self.ctrl_key(e, k, shift);
             return;
         }
@@ -2084,13 +2759,17 @@ impl Gui {
         let text = match kind {
             PromptKind::SaveAs => d.path.display().to_string(),
             PromptKind::Open => format!("{}/", dir),
-            PromptKind::Branch => String::new(),
+            PromptKind::Branch | PromptKind::OscPort => String::new(),
         };
         self.prompt = Some((kind, text));
     }
 
     fn run_prompt(&mut self, e: &mut Engine, kind: PromptKind, text: &str) {
         if text.is_empty() {
+            return;
+        }
+        if kind == PromptKind::OscPort {
+            self.set_osc_port(text);
             return;
         }
         if kind == PromptKind::Branch {
@@ -2101,7 +2780,7 @@ impl Gui {
             return;
         }
         let mut p = if let Some(rest) = text.strip_prefix("~/") {
-            std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(rest)
+            crate::paths::home().unwrap_or_default().join(rest)
         } else {
             PathBuf::from(text)
         };
@@ -2116,7 +2795,7 @@ impl Gui {
                 self.save(e, Some(p));
             }
             PromptKind::Open => self.open(e, &p),
-            PromptKind::Branch => {}
+            PromptKind::Branch | PromptKind::OscPort => {}
         }
     }
 
@@ -2195,7 +2874,7 @@ impl Gui {
         self.sel_conn = None;
         let text: Vec<char> = text.chars().collect();
         let n = text.len();
-        self.te = Some(TextEdit { idx: i, text, cur: n, fresh: true });
+        self.te = Some(TextEdit { idx: i, text, cur: n, fresh: true, anchor: None });
         self.start_follow();
         if kind == Kind::Msg {
             // a message box is wired right away; an object once it has been typed
@@ -2291,7 +2970,7 @@ impl Gui {
         self.fb.no_clip();
         self.fb.clear(BG);
         let ch = self.con_h();
-        self.fb.set_clip(self.left(), self.top(), self.fb.w - self.left(), self.fb.h - self.top() - ch);
+        self.fb.set_clip(self.left(), self.top(), self.pane_right() - self.left(), self.fb.h - self.top() - ch);
         if self.grid && self.edit {
             self.draw_grid();
         }
@@ -2299,6 +2978,12 @@ impl Gui {
         self.draw_canvas(e);
         self.prof_parts[0] += t0.elapsed();
         self.fb.no_clip();
+        if self.split {
+            self.draw_other_pane(e);
+        }
+        if self.gem_dock {
+            self.draw_dock(e);
+        }
         if self.files.open {
             self.draw_browser(e);
         }
@@ -2310,6 +2995,7 @@ impl Gui {
         if self.scope {
             self.draw_scope(e);
         }
+        self.draw_ctl(e);
         if self.insp {
             self.draw_inspector(e);
         }
@@ -2317,8 +3003,11 @@ impl Gui {
             self.draw_history();
         }
         self.draw_hover(e);
+        self.draw_cord_hover(e);
+        self.draw_drop_ghost();
         self.draw_io();
         self.draw_bar(e);
+        self.draw_popup();
         if self.show_console {
             self.draw_console();
         } else {
@@ -2336,15 +3025,161 @@ impl Gui {
         if !std::mem::take(&mut self.fresh) {
             return;
         }
-        let pitch = self.fb.w as usize * 4;
+        let (w, h) = (self.fb.pw as usize, self.fb.ph as usize);
+        let pitch = w * 4;
         let t1 = Instant::now();
-        if self.tex.update(None, self.fb.bytes(), pitch).is_ok() {
+        // upload only the bands of rows that changed since the last frame (often just the
+        // scope and a cord or two), each over the columns that changed
+        let px = &self.fb.px;
+        let full = self.shown.len() != px.len();
+        let mut bands: Vec<(usize, usize, usize, usize)> = vec![];
+        if full {
+            bands.push((0, 0, w, h));
+        } else {
+            let mut cur: Option<(usize, usize, usize, usize)> = None;
+            for y in 0..h {
+                let (a, b) = (&px[y * w..(y + 1) * w], &self.shown[y * w..(y + 1) * w]);
+                if a == b {
+                    // a short gap doesn't end a band
+                    if let Some(c) = cur {
+                        if y >= c.1 + c.3 + 8 {
+                            bands.push(c);
+                            cur = None;
+                        }
+                    }
+                    continue;
+                }
+                let l = a.iter().zip(b).position(|(p, q)| p != q).unwrap_or(0);
+                let r = a.iter().zip(b).rposition(|(p, q)| p != q).map(|i| i + 1).unwrap_or(w);
+                cur = Some(match cur {
+                    None => (l, y, r - l, 1),
+                    Some((x0, y0, cw, _)) => {
+                        let (nx0, nx1) = (x0.min(l), (x0 + cw).max(r));
+                        (nx0, y0, nx1 - nx0, y + 1 - y0)
+                    }
+                });
+            }
+            if let Some(c) = cur {
+                bands.push(c);
+            }
+        }
+        if bands.is_empty() {
+            // nothing changed on screen
+            return;
+        }
+        let mut ok = true;
+        for &(x, y, rw, rh) in &bands {
+            let r = sdl2::rect::Rect::new(x as i32, y as i32, rw as u32, rh as u32);
+            let off = (y * w + x) * 4;
+            ok &= self.tex.update(Some(r), &self.fb.bytes()[off..], pitch).is_ok();
+        }
+        if ok {
+            let px = &self.fb.px;
+            if full {
+                self.shown = px.clone();
+            } else {
+                for &(x, y, rw, rh) in &bands {
+                    for yy in y..y + rh {
+                        self.shown[yy * w + x..yy * w + x + rw].copy_from_slice(&px[yy * w + x..yy * w + x + rw]);
+                    }
+                }
+            }
             self.prof_parts[1] += t1.elapsed();
             let t2 = Instant::now();
             let _ = self.canvas.copy(&self.tex, None, None);
             self.canvas.present();
             self.prof_parts[2] += t2.elapsed();
         }
+    }
+
+    /// Window pixels per point (2 on a Retina Mac, 1 elsewhere).
+    fn dpi_ratio(&self) -> f32 {
+        let (ow, _) = self.canvas.output_size().unwrap_or((1, 1));
+        let (ww, _) = self.canvas.window().size();
+        (ow as f32 / ww.max(1) as f32).max(1.0)
+    }
+
+    /// Drawing scale: the screen's own (Retina), at least 2 with the high-DPI setting on.
+    fn want_scale(&self) -> i32 {
+        let r = self.dpi_ratio().round() as i32;
+        if self.hidpi {
+            r.max(2)
+        } else {
+            r.max(1)
+        }
+    }
+
+    /// Mouse event coordinates to logical pixels.
+    fn pointer_scale(&self) -> f32 {
+        self.dpi_ratio() / self.fb.s as f32
+    }
+
+    /// Match the framebuffer and texture to the window and the scale.
+    pub(super) fn apply_size(&mut self) {
+        let Ok((w, h)) = self.canvas.output_size() else { return };
+        let s = self.want_scale();
+        if w as i32 != self.fb.pw || h as i32 != self.fb.ph || s != self.fb.s {
+            self.fb.resize(w as i32, h as i32, s);
+            self.font.warm(1);
+            if let Ok(t) = self.tc.create_texture_streaming(PixelFormatEnum::ARGB8888, w, h) {
+                self.tex = t;
+            }
+            self.shown.clear();
+            self.fresh = false;
+            self.dirty = true;
+        }
+    }
+
+    /// The display settings file (~/.config/rpd/gui.conf): "hidpi on|off".
+    fn gui_conf() -> Option<PathBuf> {
+        let base = crate::paths::config()?;
+        Some(base.join("rpd").join("gui.conf"))
+    }
+
+    /// A setting from gui.conf ("key value" lines).
+    pub(super) fn conf_get(key: &str) -> Option<String> {
+        let t = std::fs::read_to_string(Self::gui_conf()?).ok()?;
+        t.lines().find_map(|l| l.trim().strip_prefix(key).and_then(|r| r.strip_prefix(' ')).map(|v| v.trim().to_string()))
+    }
+
+    /// Set (or add) a gui.conf setting, keeping the others.
+    pub(super) fn conf_set(key: &str, val: &str) {
+        let Some(p) = Self::gui_conf() else { return };
+        let old = std::fs::read_to_string(&p).unwrap_or_else(|_| "# rpd editor settings\n".into());
+        let mut out = String::new();
+        let mut done = false;
+        for l in old.lines() {
+            if l.trim().strip_prefix(key).is_some_and(|r| r.starts_with(' ')) {
+                if !done {
+                    out.push_str(&format!("{} {}\n", key, val));
+                    done = true;
+                }
+            } else {
+                out.push_str(l);
+                out.push('\n');
+            }
+        }
+        if !done {
+            out.push_str(&format!("{} {}\n", key, val));
+        }
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let _ = std::fs::write(&p, out);
+    }
+
+    /// The saved high-DPI choice; with none saved, on when the screen is dense (> 150 dpi).
+    fn load_hidpi(video: &sdl2::VideoSubsystem) -> bool {
+        if let Some(v) = Self::conf_get("hidpi") {
+            return v == "on";
+        }
+        video.display_dpi(0).map(|(d, _, _)| d > 150.0).unwrap_or(false)
+    }
+
+    pub(super) fn toggle_hidpi(&mut self) {
+        self.hidpi = !self.hidpi;
+        Self::conf_set("hidpi", if self.hidpi { "on" } else { "off" });
+        self.apply_size();
     }
 
     fn draw_canvas(&mut self, e: &Engine) {
@@ -2391,6 +3226,55 @@ impl Gui {
                     self.draw_box(e, c, i, g, &tx, &ty);
                 }
             }
+            // [gemwin]: a d box right of it docks the Gem window into the editor
+            for i in 0..c.boxes.len() {
+                let Some(g) = &geos[i] else { continue };
+                if c.boxes[i].kind != Kind::Obj || c.boxes[i].class() != "gemwin" {
+                    continue;
+                }
+                let (vx, vy) = (tx(g.x + g.w + VGAP), ty(g.y));
+                let vs = VBOX * z;
+                let on = e.w.gem.win.dock;
+                if on {
+                    self.fb.fill(vx, vy, vs, vs, FG);
+                } else {
+                    self.fb.fill(vx, vy, vs, vs, BG);
+                    self.fb.rect(vx, vy, vs, vs, DIM, 1);
+                }
+                self.font.text(&mut self.fb, vx + (vs - CW * z) / 2, vy + (vs - LH * z) / 2, "d", if on { BG } else { DIM }, z);
+            }
+            // Gem viewers: a v box right of each Gem object; on, the object's live thumbnail
+            for i in 0..c.boxes.len() {
+                let (Some(g), Some(id)) = (&geos[i], c.boxes[i].inst.main) else { continue };
+                if !Self::viewable(&c.boxes[i]) {
+                    continue;
+                }
+                let (vx, vy) = (tx(g.x + g.w + VGAP), ty(g.y));
+                let vs = VBOX * z;
+                let on = e.w.gem.viewers.contains(&id);
+                if on {
+                    self.fb.fill(vx, vy, vs, vs, FG);
+                } else {
+                    self.fb.fill(vx, vy, vs, vs, BG);
+                    self.fb.rect(vx, vy, vs, vs, DIM, 1);
+                }
+                self.font.text(&mut self.fb, vx + (vs - CW * z) / 2, vy + (vs - LH * z) / 2, "v", if on { BG } else { DIM }, z);
+                if on {
+                    let tx0 = vx + vs + 3 * z;
+                    match self.thumbs.get(&id) {
+                        Some((w, h, px)) => {
+                            let dw = THUMB_W * z;
+                            let dh = (dw as f32 * *h as f32 / (*w).max(1) as f32).round() as i32;
+                            self.fb.blit(tx0, vy, dw, dh, px, *w, *h);
+                            self.fb.rect(tx0 - 1, vy - 1, dw + 2, dh + 2, DIM, 1);
+                        }
+                        None => {
+                            let msg = if e.w.gem.win.open { "…" } else { "no gemwin" };
+                            self.font.text(&mut self.fb, tx0, vy + (vs - LH * z) / 2, msg, DIM, z);
+                        }
+                    }
+                }
+            }
             match &self.drag {
                 Drag::Rubber { a, b } => {
                     let (x0, y0) = (a.0.min(b.0), a.1.min(b.1));
@@ -2424,10 +3308,17 @@ impl Gui {
         let val = b.inst.main.and_then(|id| e.obj_ref(id)).and_then(|o| o.gui_value());
         let mut iolets = true;
         match b.kind {
+            Kind::Obj if editing.is_none() && afile::of(e, b).is_some() => {
+                self.draw_afile(e, afile::of(e, b).unwrap(), x, y, w, h, col);
+            }
             Kind::Obj if iem_args(b).is_some() && editing.is_none() => {
                 let (name, a) = iem_args(b).unwrap();
                 let v = val.as_ref().and_then(|v| v.first()).map(|a| a.getf()).unwrap_or(0.0);
+                // a [cnv] recoloured at run time by a `color` message
+                let live_bg = val.as_ref().and_then(|v| v.get(1)).map(|a| a.getf()).filter(|f| *f >= 0.0).map(|f| luma(f as u32));
+                self.iem_bg = live_bg;
                 self.draw_iem(&name, &a, &b.text, v, b.inst.main, x, y, w, h, col);
+                self.iem_bg = None;
                 // the IEM label, at its offset from the box
                 let table = inspector::iem_table(&name);
                 let at = |l: &str| table.iter().find(|r| r.0 == l).map(|r| r.1);
@@ -2449,6 +3340,8 @@ impl Gui {
                     Some(t) => t.text.clone(),
                     None => b.text.chars().collect(),
                 };
+                let broken = matches!(b.kind, Kind::Obj | Kind::Sub) && !b.inst.ok && !b.text.is_empty();
+                let col = if broken { if selected { BROKEN_SEL } else { BROKEN } } else { col };
                 match b.kind {
                     Kind::Msg => {
                         let flash = b.inst.main.and_then(|id| self.msg_flash.get(&id)).map(|t| t.elapsed() < Duration::from_millis(200)).unwrap_or(false);
@@ -2471,12 +3364,23 @@ impl Gui {
                         if b.inst.ok || text.is_empty() {
                             self.fb.rect(x, y, w, h, col, z);
                         } else {
-                            self.fb.dashed_rect(x, y, w, h, if selected { SEL } else { BROKEN }, z);
+                            let phase = (self.t0.elapsed().as_millis() / MARCH_MS) as i32;
+                            self.fb.marching_rect(x, y, w, h, col, z, phase * z);
                         }
                     }
                 }
                 let maxc = b.width.unwrap_or(60).max(1) as usize;
                 let lines = wrap(&text, maxc);
+                if let Some((a, bb)) = editing.and_then(|t| t.sel()) {
+                    for (li, &(s, t)) in lines.iter().enumerate() {
+                        let (from, to) = (a.max(s), bb.min(t));
+                        if from < to || (from == to && a <= s && bb > t && t == s) {
+                            let x0 = x + (2 + (from - s) as i32 * CW) * z;
+                            let wpx = ((to - from) as i32 * CW).max(CW / 2) * z;
+                            self.fb.fill(x0, y + (1 + li as i32 * LH) * z, wpx, LH * z, rgb(70, 70, 70));
+                        }
+                    }
+                }
                 for (li, &(s, t)) in lines.iter().enumerate() {
                     let line: String = text[s..t].iter().collect();
                     self.font.text(&mut self.fb, x + 2 * z, y + (1 + li as i32 * LH) * z, &line, col, z);
@@ -2557,7 +3461,29 @@ impl Gui {
                             Some(TAtom::F(f)) => (*f as i32 >> 1) & 3,
                             _ => 1,
                         };
+                        if style == 0 && n > w.max(1) as usize {
+                            // points, more than one per pixel: like Pd, a bar from the lowest to
+                            // the highest value in each pixel column (a filled waveform)
+                            for c in 0..w {
+                                let i0 = (x1 + (c as f32) / w as f32 * (x2 - x1)).max(0.0) as usize;
+                                let i1 = ((x1 + (c + 1) as f32 / w as f32 * (x2 - x1)).max(0.0) as usize).max(i0 + 1).min(n);
+                                if i0 >= n {
+                                    break;
+                                }
+                                let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+                                for &v in &a[i0..i1] {
+                                    lo = lo.min(v);
+                                    hi = hi.max(v);
+                                }
+                                let (ya, yb) = (py(hi).round() as i32, py(lo).round() as i32);
+                                let (ya, yb) = (ya.min(yb), ya.max(yb));
+                                self.fb.fill(x + c, ya, 1, (yb - ya).max(z), col);
+                            }
+                        }
                         for idx in (0..n).step_by(stride) {
+                            if style == 0 && n > w.max(1) as usize {
+                                break;
+                            }
                             if style == 0 {
                                 let (xa, xb) = (px(idx as f32), px((idx + stride) as f32));
                                 let yy = py(a[idx]).round() as i32;
@@ -2647,7 +3573,7 @@ impl Gui {
         let (xf, yf, wf, hf) = (x as f32, y as f32, w as f32, h as f32);
         match name {
             "cnv" | "my_canvas" => {
-                let bg = text.split_whitespace().nth(11).and_then(parse_color).unwrap_or(rgb(224, 224, 224));
+                let bg = self.iem_bg.or_else(|| text.split_whitespace().nth(11).and_then(parse_color)).unwrap_or(rgb(224, 224, 224));
                 self.fb.fill(x, y, w, h, bg);
                 let s = arg(a, 0, 19.0) as i32 * z;
                 if col == SEL {
@@ -2706,6 +3632,19 @@ impl Gui {
                     let py = y + h - 3 * z - (t * (h - 3 * z) as f32) as i32;
                     self.fb.fill(x + z, py, w - 2 * z, 3 * z, col);
                 }
+                // the value, under the slider at its left, while it changes: a second, then fading
+                if let Some(id) = main {
+                    let now = Instant::now();
+                    let ent = self.slider_seen.entry(id).or_insert((v, now - Duration::from_secs(10)));
+                    if ent.0 != v {
+                        *ent = (v, now);
+                    }
+                    let age = ent.1.elapsed();
+                    if age < SLIDER_SHOW + SLIDER_FADE {
+                        let alpha = if age < SLIDER_SHOW { 1.0 } else { 1.0 - (age - SLIDER_SHOW).as_secs_f32() / SLIDER_FADE.as_secs_f32() };
+                        self.font.text_alpha(&mut self.fb, x, y + h + 2 * z, &fmt_g(v), FG, z, alpha.clamp(0.0, 1.0));
+                    }
+                }
             }
             "hradio" | "hdl" | "vradio" | "vdl" => {
                 let n = arg(a, 3, 8.0).max(1.0) as i32;
@@ -2749,6 +3688,7 @@ impl Gui {
                 PromptKind::SaveAs => "save as: ",
                 PromptKind::Open => "open: ",
                 PromptKind::Branch => "new branch at this state: ",
+                PromptKind::OscPort => "monitor OSC port: ",
             };
             let s = format!("{}{}_", label, text);
             self.font.text(&mut self.fb, 6, ty, &s, SEL, 1);
@@ -2759,8 +3699,12 @@ impl Gui {
         self.fb.fill(16, 3, 40, self.top() - 6, mc);
         self.font.text(&mut self.fb, 22, ty, mode, BADGE_TEXT, 1);
         // FILES / OBJ: the sidebar's tabs
-        for (x, bw, label, tab) in [(62, 48, "FILES", browser::Tab::Files), (114, 34, "OBJ", browser::Tab::Objects)] {
-            let on = self.files.open && self.files.tab == tab;
+        // FILES / OBJ: the sidebar's tabs; INSP: the inspector (it opens top left too)
+        for (x, bw, label, tab) in [(62, 48, "FILES", Some(browser::Tab::Files)), (114, 34, "OBJ", Some(browser::Tab::Objects)), (152, 40, "INSP", None)] {
+            let on = match tab {
+                Some(t) => self.files.open && self.files.tab == t,
+                None => self.insp,
+            };
             if on {
                 self.fb.fill(x, 3, bw, self.top() - 6, SEL);
             } else {
@@ -2768,36 +3712,93 @@ impl Gui {
             }
             self.font.text(&mut self.fb, x + (bw - label.len() as i32 * CW) / 2, ty, label, if on { BADGE_TEXT } else { DIM }, 1);
         }
-        // the patch path comes first: on a narrow window the CPU / MEM gauges make room for it
-        let gx = w - 586 - gauges::GAUGES_W;
+        // right to left: save diamond, zoom, DSP, toggles, gauges; the patch path gets the rest
+        let (btns, zx, dx) = self.bar_layout(e);
+        let left_end = btns.first().map(|b| b.0).unwrap_or(zx) - BAR_GAP;
+        let gx = left_end - gauges::GAUGES_W;
         if gx - 65 >= 180 {
-            self.draw_crumbs(gx - 4, ty);
-            self.draw_gauges(gx);
+            self.draw_crumbs(gx - 8, ty);
+            self.draw_gauges(gx, e);
         } else {
-            self.draw_crumbs(w - 590, ty);
+            self.vu_x = None;
+            self.draw_crumbs(left_end, ty);
         }
-        // toggles: minimap, inspector
-        for (x, bw, label, on) in [(w - 582, 50, "ROUTE", self.routing), (w - 526, 50, "GRID", self.grid), (w - 470, 50, "I/O", self.io.open), (w - 414, 50, "HIST", self.hist), (w - 358, 54, "SCOPE", self.scope), (w - 298, 44, "MAP", self.minimap), (w - 248, 50, "INSP", self.insp)] {
+        for &(x, bw, label, on, _) in &btns {
+            let fill = if label == "DSP" { ON } else { SEL };
             if on {
-                self.fb.fill(x, 3, bw, self.top() - 6, SEL);
+                self.fb.fill(x, 3, bw, self.top() - 6, fill);
             } else {
                 self.fb.rect(x, 3, bw, self.top() - 6, BAR_LINE, 1);
             }
             let tx = x + (bw - label.len() as i32 * CW) / 2;
             self.font.text(&mut self.fb, tx, ty, label, if on { BADGE_TEXT } else { DIM }, 1);
         }
-        let (ds, dc) = if e.w.dsp_on { ("DSP ON ", ON) } else { ("DSP OFF", DIM) };
-        self.fb.fill(w - 190, 3, 80, self.top() - 6, dc);
-        self.font.text(&mut self.fb, w - 186, ty, ds, BADGE_TEXT, 1);
-        let right = format!("{}x  F1", self.z);
-        self.font.text(&mut self.fb, w - 100, ty, &right, DIM, 1);
-        self.draw_save_mark(w - 22, self.docs[self.cur].dirty);
+        let zoom = format!("{}x F1", self.z);
+        self.font.text(&mut self.fb, zx, ty, &zoom, DIM, 1);
+        self.draw_save_mark(dx, self.docs[self.cur].dirty);
+        if self.mouse.1 < self.top() && Self::on_diamond(self.mouse, dx) && self.prompt.is_none() {
+            let d = &self.docs[self.cur];
+            let hint = if d.untitled {
+                "not saved yet  ·  click or Ctrl+S to save as…".to_string()
+            } else if d.dirty {
+                "unsaved changes  ·  click or Ctrl+S to save".to_string()
+            } else {
+                format!("saved: {}  ·  Ctrl+Shift+S save as", d.path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default())
+            };
+            let w = hint.chars().count() as i32 * CW + 16;
+            let x = (self.fb.w - w - 4).max(4);
+            let y = self.top() + 4;
+            self.fb.fill_alpha(x, y, w, LH + 8, rgb(20, 20, 20), 0.95);
+            self.fb.rect(x, y, w, LH + 8, BAR_LINE, 1);
+            self.font.text(&mut self.fb, x + 8, y + 4, &hint, FG, 1);
+        }
+    }
+
+    /// Is the pointer on the save diamond (at `dx`) in the top bar?
+    fn on_diamond(m: (i32, i32), dx: i32) -> bool {
+        m.0 >= dx - 5 && m.0 < dx + SAVE_W + 5
     }
 
     /// The save indicator: a 1:2 diamond, hollow when saved, filled when there are unsaved changes.
+    /// The top bar's right side, laid out right to left: the toggle / DSP buttons (x, width,
+    /// label, on, what), the zoom text's x and the save diamond's x.
+    fn bar_layout(&self, e: &Engine) -> (Vec<(i32, i32, &'static str, bool, BarBtn)>, i32, i32) {
+        let w = self.fb.w;
+        // the diamond: as far from the window edge as from the zoom text
+        let dx = w - BAR_GAP - SAVE_W;
+        let zoom = format!("{}x F1", self.z);
+        let zx = dx - BAR_GAP - zoom.len() as i32 * CW;
+        let mut x = zx - BAR_GAP;
+        let mut v = vec![];
+        let items = [
+            ("DSP", e.w.dsp_on, BarBtn::Dsp),
+            ("SPLIT", self.split, BarBtn::Split),
+            ("MAP", self.minimap, BarBtn::Map),
+            ("SCOPE", self.scope, BarBtn::Scope),
+            ("CTRL", self.ctl.on, BarBtn::Ctl),
+            ("HIST", self.hist, BarBtn::Hist),
+            ("I/O", self.io.open, BarBtn::Io),
+            ("GRID", self.grid, BarBtn::Grid),
+            ("ROUTE", self.routing, BarBtn::Route),
+        ];
+        for (k, (label, on, what)) in items.into_iter().enumerate() {
+            let bw = label.len() as i32 * CW + 10;
+            // a narrow window: drop what doesn't fit right of RUN / FILES / OBJ / INSP
+            if x - bw < 200 {
+                break;
+            }
+            x -= bw;
+            v.push((x, bw, label, on, what));
+            // DSP stands apart from the view toggles
+            x -= if k == 0 { BAR_GAP } else { 3 };
+        }
+        v.reverse();
+        (v, zx, dx)
+    }
+
     fn draw_save_mark(&mut self, x: i32, dirty: bool) {
-        let cx = x as f32 + 4.5;
-        let cy = self.top() as f32 / 2.0;
+        let cx = x as f32 + SAVE_W as f32 / 2.0;
+        let cy = (self.top() - 1) as f32 / 2.0;
         if dirty {
             self.fb.diamond(cx, cy, 4.0, 8.0, SEL, true);
         } else {
@@ -2834,7 +3835,7 @@ impl Gui {
             .collect();
         self.crumbs.clear();
         self.close_x = None;
-        let mut x = 155;
+        let mut x = 199;
         let last = parts.len() - 1;
         for (k, (name, view)) in parts.into_iter().enumerate() {
             if k > 0 {
@@ -2930,18 +3931,6 @@ impl Gui {
         }
     }
 
-    fn draw_help(&mut self) {
-        let (w, h) = (self.fb.w, self.fb.h);
-        let bw = (HELP.iter().map(|l| l.len()).max().unwrap_or(0) as i32 * CW + 24).min(w - 20);
-        let bh = HELP.len() as i32 * LH + 20;
-        let (x, y) = ((w - bw) / 2, ((h - bh) / 2).max(self.top() + 4));
-        self.fb.fill_alpha(0, self.top(), w, h - self.top(), rgb(0, 0, 0), 0.5);
-        self.fb.fill(x, y, bw, bh, rgb(20, 20, 20));
-        self.fb.rect(x, y, bw, bh, FG, 1);
-        for (k, l) in HELP.iter().enumerate() {
-            self.font.text(&mut self.fb, x + 12, y + 10 + k as i32 * LH, l, if k == 0 { SEL } else { FG }, 1);
-        }
-    }
 }
 
 /// Keep the video subsystem referenced (text input lives on it).
@@ -2953,5 +3942,20 @@ impl Drop for Gui {
             eprintln!("gui: {} frames, {:.2} ms per draw (canvas {:.2}, upload {:.2}, present {:.2})", n, ms(t), ms(self.prof_parts[0]), ms(self.prof_parts[1]), ms(self.prof_parts[2]));
         }
         *CONSOLE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
+#[cfg(test)]
+mod color_tests {
+    use super::*;
+    #[test]
+    fn iem_colors() {
+        assert_eq!(iem_color("#ff0000"), Some(0xff0000));
+        assert_eq!(iem_color("-258049"), Some(0xfc0000));
+        assert_eq!(iem_color("12"), Some(2105376));
+        assert_eq!(iem_color("42"), Some(2105376));
+        assert_eq!(iem_msg_color(&Atom::F(-8421505.0)), Some(0x808080));
+        assert_eq!(iem_msg_color(&Atom::F(22.0)), Some(0));
+        assert_eq!(luma(0x808080), rgb(128, 128, 128));
     }
 }

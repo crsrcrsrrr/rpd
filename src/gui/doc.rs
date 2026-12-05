@@ -66,11 +66,15 @@ pub struct BoxD {
     pub had_data: bool,
     pub sub: Option<Box<CanvasD>>,
     pub inst: Inst,
+    /// obj / msg boxes read from a file: the shown text and the atoms it came from.  Pd shows
+    /// floats with 6 digits ("8.4215e+06") but keeps them exact; until the box is retyped
+    /// the object is made from these, not from the (rounded) text.
+    pub exact: Option<(String, Vec<TAtom>)>,
 }
 
 impl BoxD {
     pub fn new(kind: Kind, x: i32, y: i32, text: &str) -> BoxD {
-        BoxD { kind, x, y, text: text.to_string(), width: None, width_rec: false, extra: vec![], params: vec![], data: vec![], had_data: false, sub: None, inst: Inst::default() }
+        BoxD { kind, x, y, text: text.to_string(), width: None, width_rec: false, extra: vec![], params: vec![], data: vec![], had_data: false, sub: None, inst: Inst::default(), exact: None }
     }
     /// The first word of an object box.
     pub fn class(&self) -> String {
@@ -245,6 +249,14 @@ fn width_of(raw: &str) -> Option<i32> {
     Some(n as i32)
 }
 
+/// A box's atoms: exact as read from the file while its text is unchanged, else its text.
+fn box_atoms(b: &BoxD) -> Vec<TAtom> {
+    match &b.exact {
+        Some((t, a)) if *t == b.text => a.clone(),
+        _ => parse_text(&b.text),
+    }
+}
+
 pub fn rec_atoms(raw: &str) -> Vec<TAtom> {
     parse_records(&format!("{};", raw)).into_iter().next().unwrap_or_default()
 }
@@ -278,7 +290,7 @@ pub fn atoms_text(a: &[TAtom]) -> String {
     s.trim_end_matches(['\n', '\t']).trim_start_matches(|c: char| c.is_ascii_whitespace()).to_string()
 }
 
-fn escape_sym(s: &str) -> String {
+pub fn escape_sym(s: &str) -> String {
     let mut o = String::new();
     for c in s.chars() {
         if matches!(c, ';' | ',' | '$' | ' ' | '\\') {
@@ -388,7 +400,11 @@ pub fn parse(src: &str) -> Result<CanvasD, String> {
                     "msg" => Kind::Msg,
                     _ => Kind::Text,
                 };
-                let mut b = BoxD::new(k, f(2), f(3), &atoms_text(&a[4.min(a.len())..]));
+                let body = &a[4.min(a.len())..];
+                let mut b = BoxD::new(k, f(2), f(3), &atoms_text(body));
+                if body.iter().any(|t| matches!(t, TAtom::F(_))) {
+                    b.exact = Some((b.text.clone(), body.to_vec()));
+                }
                 b.width = width_of(&raw);
                 c.boxes.push(b);
             }
@@ -687,7 +703,7 @@ fn inst_box(e: &mut Engine, ec: CanvasId, env: &[Atom], paths: &[PathBuf], b: &m
     };
     match b.kind {
         Kind::Obj => {
-            let atoms = expand(&parse_text(&b.text), env);
+            let atoms = expand(&box_atoms(b), env);
             if let Some(first) = atoms.first() {
                 let name = first.to_string();
                 let mut done = false;
@@ -733,7 +749,7 @@ fn inst_box(e: &mut Engine, ec: CanvasId, env: &[Atom], paths: &[PathBuf], b: &m
             }
         }
         Kind::Msg => {
-            let obj = og::MsgBox::new(parse_text(&b.text), d0);
+            let obj = og::MsgBox::new(box_atoms(b), d0);
             let id = e.add(ec, sym("msg"), Box::new(obj));
             single(&mut inst, e, id);
         }
@@ -1065,6 +1081,7 @@ fn box_key(b: &BoxD) -> String {
         had_data: false,
         sub: None,
         inst: Inst::default(),
+        exact: None,
     };
     let mut out = String::new();
     save_box(&light, &mut out);

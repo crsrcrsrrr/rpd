@@ -1,1 +1,10 @@
 /target
+/tests/out
+# Windows cross-build: downloads, toolchain and outputs (recreated by winbuild/setup notes)
+/winbuild/target
+/winbuild/toolchain
+/winbuild/dl
+/winbuild/venv
+/winbuild/stage
+/winbuild/dist
+/winbuild/hello

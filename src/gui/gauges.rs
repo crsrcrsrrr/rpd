@@ -1,5 +1,6 @@
-//! CPU and memory gauges in the top bar: this process's CPU use (100% = one core) and
-//! resident memory, read from /proc twice a second.
+//! CPU and memory readouts in the top bar, as plain percentages: this process's CPU use
+//! (100% = one core) and resident memory as a share of the machine's RAM, read from /proc
+//! twice a second; then the engine's sample rate.
 
 use super::*;
 
@@ -8,7 +9,11 @@ const PERIOD: Duration = Duration::from_millis(500);
 const CLK_TCK: f64 = 100.0;
 const PAGE: u64 = 4096;
 /// room the gauges take in the top bar
-pub const GAUGES_W: i32 = 212;
+pub const GAUGES_W: i32 = 26 * CW + 20 + 10 + VU_W + 6 + 4 * CW;
+/// the output VU's bar width
+const VU_W: i32 = 90;
+/// output channel counts the VU's label steps through on a click
+pub const VU_CHANNELS: [usize; 5] = [2, 4, 8, 16, 32];
 
 #[derive(Default)]
 pub struct Gauges {
@@ -18,6 +23,14 @@ pub struct Gauges {
     /// resident bytes
     pub mem: u64,
     pub cores: usize,
+    /// the machine's RAM in bytes (0: unknown)
+    pub total: u64,
+}
+
+fn mem_total() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let l = s.lines().find(|l| l.starts_with("MemTotal:"))?;
+    Some(l.split_whitespace().nth(1)?.parse::<u64>().ok()? * 1024)
 }
 
 fn cpu_ticks() -> Option<u64> {
@@ -44,6 +57,7 @@ impl Gauges {
         }
         if self.cores == 0 {
             self.cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+            self.total = mem_total().unwrap_or(0);
         }
         let Some(ticks) = cpu_ticks() else { return false };
         let (old_cpu, old_mem) = (self.cpu, self.mem);
@@ -66,27 +80,73 @@ pub fn fmt_mem(b: u64) -> String {
     }
 }
 
+fn pct(p: f64) -> String {
+    if p < 10.0 {
+        format!("{:.1}%", p)
+    } else {
+        format!("{:.0}%", p.min(999.0))
+    }
+}
+
 impl Gui {
-    /// Two small gauges at x: CPU (green, amber past 50%, red past 80% of one core) and memory
-    /// (scaled to 1 GB, the bar wraps past it).
-    pub(super) fn draw_gauges(&mut self, x: i32) {
+    /// At x: "CPU 12%  MEM 1.4%  48000 Hz", then the output VU, a bar per channel
+    /// (in columns of up to 16 rows when there are many), and its channel count.
+    pub(super) fn draw_gauges(&mut self, x: i32, e: &Engine) {
+        let sr = e.w.sr;
         let ty = (BAR_H - LH) / 2;
-        let cpu = self.gauges.cpu;
-        let mem = self.gauges.mem;
-        let bar = |g: &mut Gui, x: i32, frac: f32, col: Color| {
-            let (bw, bh) = (36, BAR_H - 12);
-            g.fb.rect(x, 6, bw, bh, BAR_LINE, 1);
-            let fw = ((bw - 2) as f32 * frac.clamp(0.0, 1.0)).round() as i32;
-            g.fb.fill(x + 1, 7, fw, bh - 2, col);
+        let mem = match self.gauges.total {
+            0 => fmt_mem(self.gauges.mem),
+            t => pct(self.gauges.mem as f64 * 100.0 / t as f64),
         };
-        let ccol = if cpu > 80.0 { rgb(255, 255, 255) } else if cpu > 50.0 { rgb(200, 200, 200) } else { rgb(150, 150, 150) };
-        self.font.text(&mut self.fb, x, ty, "CPU", DIM, 1);
-        bar(self, x + 3 * CW + 4, cpu / 100.0, ccol);
-        self.font.text(&mut self.fb, x + 3 * CW + 44, ty, &format!("{:>3.0}%", cpu.min(999.0)), DIM, 1);
-        let mx = x + 3 * CW + 44 + 4 * CW + 10;
-        let gb = (1u64 << 30) as f32;
-        self.font.text(&mut self.fb, mx, ty, "MEM", DIM, 1);
-        bar(self, mx + 3 * CW + 4, (mem as f32 % gb) / gb, SEL);
-        self.font.text(&mut self.fb, mx + 3 * CW + 44, ty, &fmt_mem(mem), DIM, 1);
+        let mut cx = x;
+        for (label, v) in [("CPU", pct(self.gauges.cpu as f64)), ("MEM", mem)] {
+            self.font.text(&mut self.fb, cx, ty, label, DIM, 1);
+            self.font.text(&mut self.fb, cx + 4 * CW, ty, &v, FG, 1);
+            cx += (4 + 5) * CW + 10;
+        }
+        let rate = format!("{} Hz", sr.round() as u64);
+        self.font.text(&mut self.fb, cx, ty, &rate, FG, 1);
+        cx += 8 * CW + 10;
+        let (top, h) = (4, BAR_H - 9);
+        self.fb.fill(cx, top, VU_W, h, rgb(10, 10, 10));
+        let peaks = &e.w.out_peak;
+        let n = peaks.len().max(1);
+        let rows = n.min(16);
+        let cols = n.div_ceil(16);
+        let cw = (VU_W - (cols as i32 - 1) * 2) / cols as i32;
+        for (c, &p) in peaks.iter().enumerate() {
+            let (col, row) = (c / rows, c % rows);
+            let y0 = top + row as i32 * h / rows as i32;
+            let y1 = top + (row as i32 + 1) * h / rows as i32;
+            let rh = (y1 - y0 - if rows <= 8 { 1 } else { 0 }).max(1);
+            // -60 .. 0 dB across the bar
+            let db = 20.0 * p.max(1e-6).log10();
+            let f = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+            let lw = (f * cw as f32).round() as i32;
+            let shade = if p >= 1.0 { FG } else if db > -6.0 { ON } else { SEL };
+            self.fb.fill(cx + col as i32 * (cw + 2), y0, lw, rh, shade);
+        }
+        self.fb.rect(cx - 1, top - 1, VU_W + 2, h + 2, BAR_LINE, 1);
+        let label = format!("{}ch", e.w.nout);
+        let lx = cx + VU_W + 6;
+        let hot = self.mouse.1 < self.top() && self.mouse.0 >= cx && self.mouse.0 < lx + label.len() as i32 * CW;
+        self.font.text(&mut self.fb, lx, ty, &label, if hot { FG } else { DIM }, 1);
+        self.vu_x = Some((cx, lx + 4 * CW));
+    }
+
+    /// The VU was clicked: the next output channel count (2, 4, 8, 16, 32), applied now and
+    /// saved as the default.
+    pub(super) fn vu_click(&mut self, e: &Engine) {
+        let cur = e.w.nout;
+        let next = VU_CHANNELS.iter().copied().find(|&c| c > cur).unwrap_or(VU_CHANNELS[0]);
+        let mut now = self.io_request.clone().unwrap_or_else(|| self.io_settings.clone());
+        now.nout = next;
+        self.io_request = Some(now);
+        let mut saved = crate::io::IoSettings::load().unwrap_or_else(|| self.io_settings.clone());
+        saved.nout = next;
+        match saved.save() {
+            Ok(_) => self.toasts.push((format!("output channels: {} (saved)", next), Instant::now())),
+            Err(x) => self.toasts.push((x, Instant::now())),
+        }
     }
 }

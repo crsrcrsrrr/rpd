@@ -33,7 +33,7 @@ impl Default for IoSettings {
 
 impl IoSettings {
     pub fn conf_path() -> Option<PathBuf> {
-        let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+        let base = crate::paths::config()?;
         Some(base.join("rpd").join("io.conf"))
     }
 
@@ -128,17 +128,29 @@ impl IoStatus {
 }
 
 /// The audio host for an API choice: JACK when asked for (or by default, if it is running),
-/// else the system default (ALSA on Linux).
+/// a host named by the choice (ASIO, WASAPI, ALSA), else the system default (ALSA on Linux,
+/// WASAPI on Windows).
 pub fn pick_host(api: &Option<String>) -> cpal::Host {
-    use cpal::traits::HostTrait;
     let want_jack = match api.as_deref() {
         Some("jack") => true,
         Some(_) => false,
         None => true,
     };
+    // any other API by name, as the settings list them: "alsa", "wasapi", "asio"...
+    if let Some(name) = api.as_deref().filter(|n| *n != "jack") {
+        if let Some(id) = cpal::available_hosts().into_iter().find(|id| format!("{:?}", id).eq_ignore_ascii_case(name)) {
+            match cpal::host_from_id(id) {
+                Ok(h) => return h,
+                Err(e) => eprintln!("warning: {}: {}, using the default audio API", name, e),
+            }
+        } else {
+            eprintln!("warning: audio API {} not available, using the default", name);
+        }
+    }
     if want_jack {
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         if let Ok(h) = cpal::host_from_id(cpal::HostId::Jack) {
+            use cpal::traits::HostTrait;
             if h.default_output_device().is_some() {
                 return h;
             }
@@ -164,22 +176,30 @@ pub fn scan(api: &Option<String>) -> Scan {
     if let Ok(d) = host.input_devices() {
         s.ins = d.filter_map(|d| d.name().ok()).collect();
     }
-    // audio on JACK: MIDI goes through rpd's JACK client, so offer JACK's MIDI ports
+    // ALSA sequencer ports, always; on JACK they are listed first, as "alsa: <port>", then
+    // JACK's own MIDI ports (rpd's JACK client takes those; ALSA ones connect through ALSA)
+    let mut alsa_in: Vec<String> = vec![];
+    let mut alsa_out: Vec<String> = vec![];
+    if let Ok(mi) = midir::MidiInput::new("rpd-scan") {
+        alsa_in = mi.ports().iter().filter_map(|p| mi.port_name(p).ok()).filter(|n| !n.contains("rpd")).map(|n| port_label(&n)).collect();
+    }
+    if let Ok(mo) = midir::MidiOutput::new("rpd-scan") {
+        alsa_out = mo.ports().iter().filter_map(|p| mo.port_name(p).ok()).filter(|n| !n.contains("rpd")).map(|n| port_label(&n)).collect();
+    }
     if matches!(api.as_deref(), None | Some("jack")) {
         if let Some((srcs, dsts)) = crate::jackio::midi_ports() {
-            s.midi_ins = srcs;
-            s.midi_outs = dsts;
+            s.midi_ins = alsa_in.iter().map(|n| format!("{}{}", ALSA, n)).chain(srcs).collect();
+            s.midi_outs = alsa_out.iter().map(|n| format!("{}{}", ALSA, n)).chain(dsts).collect();
             return s;
         }
     }
-    if let Ok(mi) = midir::MidiInput::new("rpd-scan") {
-        s.midi_ins = mi.ports().iter().filter_map(|p| mi.port_name(p).ok()).filter(|n| !n.contains("rpd")).map(|n| port_label(&n)).collect();
-    }
-    if let Ok(mo) = midir::MidiOutput::new("rpd-scan") {
-        s.midi_outs = mo.ports().iter().filter_map(|p| mo.port_name(p).ok()).filter(|n| !n.contains("rpd")).map(|n| port_label(&n)).collect();
-    }
+    s.midi_ins = alsa_in;
+    s.midi_outs = alsa_out;
     s
 }
+
+/// Marks an ALSA MIDI port in the settings when the audio (and so MIDI) runs on JACK.
+pub const ALSA: &str = "alsa: ";
 
 /// A MIDI port's name without ALSA's trailing "client:port" numbers, which can change from
 /// one boot to the next (ports are matched by substring, so the rest still finds it).

@@ -655,7 +655,12 @@ def c_new_objects():
     for sub, inp in [("splitext", "/a/b.c/d.wav"), ("splitext", "noext"), ("splitname", "/x/y/z.pd"),
                      ("splitname", "plain"), ("split", "/usr/lib/"), ("join", "a b/ c"), ("join", "list a b/ c"),
                      ("isdirectory", "/tmp"), ("isfile", "/tmp"), ("isdirectory", "/nonexistent-zz"),
-                     ("glob", "/nonexistent-zz/*")]:
+                     ("glob", "/nonexistent-zz/*"),
+                     ("normalize", "/a/b/../c/./d/"), ("normalize", "a/../../b"), ("normalize", "/../x/.."),
+                     ("normalize", "./"), ("normalize", "."), ("normalize", "a/./b//c"), ("normalize", "con/x"),
+                     ("normalize", "a/.."), ("normalize", "~/x/../y"), ("normalize", "x:y"),
+                     ("isabsolute", "/x"), ("isabsolute", "x/y"), ("isabsolute", "~/q"),
+                     ("stat", "/etc"), ("stat", "/usr/bin/pd"), ("stat", "/nonexistent-zz"), ("stat", "/dev/null")]:
         fo = p.obj("file " + sub)
         mm = p.msg(inp if sub == "join" else "symbol " + inp)
         p.c(lb, 0, mm)
@@ -664,6 +669,83 @@ def c_new_objects():
         p.c(fo, 1, p.obj("print fileinfo_" + sub))
     p.finish()
     return p, {"t_text.txt": "1 2 3;\na b c;\nfoo 4, bar 5;\n"}
+
+
+@test
+def c_textseq():
+    p = P()
+    # sort
+    srt = p.obj("text define srt")
+    p.c(srt, 0, p.obj("print srt_out"))
+    ts = p.obj("text tolist srt")
+    p.c(ts, 0, p.obj("print sorted"))
+    p.c(p.obj("r showsrt"), 0, ts)
+    # search
+    p.obj("text define sx")
+    for i, args in enumerate(["", "1", "> 1", "near 1", "0 > 1", "0 near 2", ">= 1 < 2", "-s x"][:7]):
+        se = p.obj("text search sx " + args)
+        p.c(p.obj(f"r se{i}"), 0, se)
+        p.c(se, 0, p.obj(f"print search{i}"))
+    # sequences
+    p.obj("text define sq")
+    for i, args in enumerate(["sq", "sq -w 1", "sq -w 2", "sq -w wt", "sq -g", "sq -g -w wt", "sq -w 1 -t 2 msec"]):
+        q = p.obj("text sequence " + args)
+        p.c(p.obj(f"r q{i}"), 0, q)
+        nout = 3 if ("-w" in args and "-g" not in args) else 2
+        for o in range(nout):
+            p.c(q, o, p.obj(f"print seq{i}_{o}"))
+        if i == 6:
+            p.c(q, 2, p.obj("s tstop"))
+    # 'stop' / 'line' sent back from the sequence's own output while it loops
+    q7 = p.obj("text sequence sq")
+    p.c(p.obj("r q7"), 0, q7)
+    p.c(q7, 0, p.obj("print seq7"))
+    p.c(q7, 1, p.obj("print seq7_end"))
+    rt = p.obj("route ra wt")
+    lt = p.obj("list trim")
+    p.c(q7, 0, lt)
+    p.c(lt, 0, rt)
+    stp = p.msg("stop")
+    p.c(rt, 0, stp)
+    p.c(stp, 0, q7)
+    ln = p.msg("line 6")
+    p.c(rt, 1, ln)
+    p.c(ln, 0, q7)
+    for r in ["ra", "rb", "rc"]:
+        p.c(p.obj(f"r {r}"), 0, p.obj(f"print recv_{r}"))
+    tm = p.obj("timer")
+    p.c(p.obj("r tstart"), 0, tm)
+    p.c(p.obj("r tstop"), 0, tm, 1)
+    p.c(tm, 0, p.obj("print elapsed"))
+    lb = p.obj("loadbang")
+    m = p.msg(r"\; srt read t_seq_sort.txt \; srt sort \; showsrt bang "
+              r"\; srt read t_seq_sort.txt \; srt sort -r \; showsrt bang "
+              r"\; srt read t_seq_sort.txt \; srt sort -u \; showsrt bang "
+              r"\; srt read t_seq_sort.txt \; srt sort -k 1 \; showsrt bang "
+              r"\; srt read t_seq_sort.txt \; srt sort -k 1 -r -u \; showsrt bang "
+              r"\; srt read t_seq_sort.txt \; srt sort -k 5 \; showsrt bang "
+              r"\; srt sort -z 3 \; srt bogus "
+              r"\; sx read t_seq_search.txt "
+              r"\; se0 2 \; se0 b \; se0 9 \; se1 5 \; se1 1 \; se2 1 \; se2 4 \; se3 2.6 \; se3 0 \; se3 99 "
+              r"\; se4 1 0 \; se4 3 2 \; se5 1 2 \; se5 3 2 \; se6 1 7 \; se2 b \; se0 \; se1 1 2 3 "
+              r"\; se0 range 2 3 \; se0 1 \; se0 2 \; se0 range 0 1 \; se0 3 "
+              r"\; sq read t_seq.txt "
+              r"\; q0 line 0 \; q0 bang \; q0 step \; q0 step \; q0 line 3 \; q0 step \; q0 9 \; q0 line 99 "
+              r"\; q1 line 0 \; q1 bang \; q1 bang \; q1 bang \; q1 bang \; q1 bang \; q1 bang \; q1 bang \; q1 bang "
+              r"\; q2 line 0 \; q2 step \; q2 step \; q2 step \; q2 step \; q2 step \; q2 step "
+              r"\; q3 line 0 \; q3 bang \; q3 bang \; q3 bang \; q3 bang \; q3 bang "
+              r"\; q4 args A 7 \; q4 line 0 \; q4 bang \; q4 bang \; q4 bang "
+              r"\; q5 line 0 \; q5 bang \; q5 bang \; q5 bang \; q5 bang \; q5 bang "
+              r"\; q7 line 0 \; q7 bang \; q7 bang \; q7 bang \; q7 bang "
+              r"\; q0 args Z \; q0 line 0 \; q0 auto \; q0 stop "
+              r"\; q6 line 0 \; tstart bang \; q6 auto")
+    p.c(lb, 0, m)
+    p.finish(400)
+    return p, {
+        "t_seq_sort.txt": "3 b 1;\n1 a;\nc 2;\n1 a;\n2;\nb 0 0;\n1 z 3, 1 a;\n",
+        "t_seq_search.txt": "1 a 5;\n2 b 3;\n3 c 2;\n2 d 1;\nb 4;\n1 2 9;\n",
+        "t_seq.txt": "ra 1 2;\n10 rb x;\n5;\nwt 3 4;\nrc \\$1 s-\\$2, 7 8;\n20;\nra end \\$1;\n",
+    }
 
 
 # ---------------------------------------------------------------- DSP
@@ -848,6 +930,43 @@ def d_misc():
 
 
 @dsp
+def d_expr():
+    def b(p, w, lb):
+        o = p.obj("osc~ 220")
+        ph = p.obj("phasor~ 50")
+        # control inlet, functions, int ops
+        e1 = p.obj("expr~ $v1 * $f2 + floor($v1 * 4) / 4 + (int($v1 * 8) % 3) * 0.1")
+        p.c(o, 0, e1, 0)
+        m = p.msg("0.7")
+        p.c(lb, 0, m)
+        p.c(m, 0, e1, 1)
+        p.c(e1, 0, w, 0)
+        # two signal inputs, two outputs
+        e2 = p.obj("expr~ max($v1 \\, $v2) \\; if($v1 > 0 \\, sqrt($v1) \\, -pow(-$v1 \\, 1.5))")
+        p.c(o, 0, e2, 0)
+        p.c(ph, 0, e2, 1)
+        p.c(e2, 0, w, 1)
+        p.c(e2, 1, w, 2)
+        # fexpr~: deeper history, its own output and another output's past
+        fx = p.obj("fexpr~ 0.5 * $x1[0] + 0.25 * $x1[-3] + 0.2 * $y1[-1] - 0.1 * $y2[-2] \\; $y1[-1] * 0.5 + $x2 * 0.5")
+        p.c(o, 0, fx, 0)
+        p.c(ph, 0, fx, 1)
+        p.c(fx, 0, w, 3)
+        p.c(fx, 1, w, 4)
+        # table lookup and a signal-mode math function
+        t = p.obj("table etab 16")
+        mt = p.msg("\\; etab 0 0 0.1 0.2 0.3 0.4 0.5 0.6 0.7 0.8 0.9 1 0.9 0.8 0.7 0.6 0.5")
+        p.c(lb, 0, mt)
+        e3 = p.obj("expr~ etab[$f2] + tanh($v1 * 3) * 0.1 + mtof(60) / 1000")
+        m3 = p.msg("5")
+        p.c(lb, 0, m3)
+        p.c(m3, 0, e3, 1)
+        p.c(ph, 0, e3, 0)
+        p.c(e3, 0, w, 5)
+    return dsp_patch("d_expr", b, nch=6)
+
+
+@dsp
 def d_clone():
     def b(p, w, lb):
         cl = p.obj("clone t_voice 3")
@@ -862,6 +981,64 @@ def d_clone():
     out = v.obj("outlet~")
     v.chain(i, o, g, out)
     return dsp_patch("d_clone", b), {"t_voice.pd": v}
+
+
+@dsp
+def d_mc():
+    v = P()
+    i = v.obj("inlet~")
+    m = v.obj("*~ \\$1")
+    o = v.obj("outlet~")
+    v.chain(i, m, o)
+    def b(p, w, lb):
+        s3 = p.obj("sig~ 1 2 3")
+        h = p.obj("*~ 0.5")
+        p.c(s3, 0, h)
+        so = p.obj("snake~ out 3")
+        p.c(h, 0, so)
+        for k in range(3):
+            p.c(so, k, w, k)
+        si = p.obj("snake~ in 2")
+        p.c(p.obj("osc~ 100"), 0, si, 0)
+        p.c(p.obj("osc~ 230"), 0, si, 1)
+        m = p.obj("*~")
+        p.c(si, 0, m, 0)
+        p.c(p.obj("sig~ 0.5 0.25"), 0, m, 1)
+        cl = p.obj("clip~ -0.3 0.3")
+        p.c(m, 0, cl)
+        p.c(cl, 0, p.obj("s~ mcx 2"))
+        so2 = p.obj("snake~ out 2")
+        p.c(p.obj("r~ mcx"), 0, so2)
+        p.c(so2, 0, w, 3)
+        p.c(so2, 1, w, 4)
+        p.c(si, 0, p.obj("throw~ mcc"))
+        p.c(s3, 0, p.obj("throw~ mcc"))
+        so3 = p.obj("snake~ out 2")
+        p.c(p.obj("catch~ mcc 2"), 0, so3)
+        p.c(so3, 1, w, 5)
+        snap = p.obj("snapshot~")
+        p.c(s3, 0, snap)
+        d = p.obj("del 50")
+        p.c(lb, 0, d)
+        p.c(d, 0, snap)
+        p.c(snap, 0, p.obj("print snap"))
+        lp = p.obj("lop~ 100")
+        p.c(si, 0, lp)
+        sub = p.obj("snake~ 3")
+        p.c(p.obj("sig~ 4"), 0, sub, 2)
+        sn2 = p.obj("snapshot~")
+        p.c(sub, 0, sn2)
+        p.c(d, 0, sn2)
+        p.c(sn2, 0, p.obj("print snap2"))
+        s2 = p.obj("sig~ 1 2")
+        for k, cl in enumerate(["clone -d 3 t_mcv", "clone -di 3 t_mcv", "clone 2 t_mcv", "clone -do 2 t_mcv"]):
+            c = p.obj(cl)
+            p.c(s2, 0, c)
+            sn = p.obj("snapshot~")
+            p.c(c, 0, sn)
+            p.c(d, 0, sn)
+            p.c(sn, 0, p.obj(f"print clone{k}"))
+    return dsp_patch("d_mc", b, nch=6), {"t_mcv.pd": v}
 
 
 @dsp

@@ -316,7 +316,8 @@ impl Obj for OscFormat {
 }
 
 struct OscParse;
-fn parse_osc(b: &[u8], out: &mut Vec<Vec<Atom>>) {
+/// OSC packets (bundles unpacked) as (address, arguments).
+pub fn parse_osc(b: &[u8], out: &mut Vec<(String, Vec<Atom>)>) {
     fn get_str(b: &[u8], pos: &mut usize) -> Option<String> {
         let start = *pos;
         let end = start + b.get(start..)?.iter().position(|&c| c == 0)?;
@@ -341,14 +342,7 @@ fn parse_osc(b: &[u8], out: &mut Vec<Vec<Atom>>) {
         return;
     }
     let Some(path) = get_str(b, &mut pos) else { return };
-    let mut msg: Vec<Atom> = path
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .map(|s| match s.parse::<f32>() {
-            Ok(f) if !s.contains(|c: char| c.is_alphabetic()) => Atom::F(f),
-            _ => Atom::S(sym(s)),
-        })
-        .collect();
+    let mut msg: Vec<Atom> = vec![];
     let types = if pos < b.len() { get_str(b, &mut pos).unwrap_or_default() } else { String::new() };
     for t in types.chars().skip(1) {
         match t {
@@ -392,7 +386,31 @@ fn parse_osc(b: &[u8], out: &mut Vec<Vec<Atom>>) {
             _ => {}
         }
     }
-    out.push(msg);
+    out.push((path, msg));
+}
+
+/// [oscparse]'s output: the address split at '/', numeric parts as floats, then the arguments.
+fn osc_atoms(path: &str, args: Vec<Atom>) -> Vec<Atom> {
+    let mut msg: Vec<Atom> = path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| match s.parse::<f32>() {
+            Ok(f) if !s.contains(|c: char| c.is_alphabetic()) => Atom::F(f),
+            _ => Atom::S(sym(s)),
+        })
+        .collect();
+    msg.extend(args);
+    msg
+}
+
+/// One OSC message as monitor text: "/addr arg arg".
+pub fn osc_line(path: &str, args: &[Atom]) -> String {
+    let mut t = path.to_string();
+    for a in args {
+        t.push(' ');
+        t.push_str(&a.to_string());
+    }
+    t
 }
 impl Obj for OscParse {
     fn ninlets(&self) -> usize {
@@ -405,8 +423,11 @@ impl Obj for OscParse {
         let bytes: Vec<u8> = m.to_list().iter().map(|a| a.getf() as i64 as u8).collect();
         let mut msgs = vec![];
         parse_osc(&bytes, &mut msgs);
-        for v in msgs {
-            cx.outlist(0, v);
+        for (path, args) in msgs {
+            if cx.w.ctl_log.is_some() {
+                cx.w.ctl_push("OSC", osc_line(&path, &args));
+            }
+            cx.outlist(0, osc_atoms(&path, args));
         }
     }
 }
@@ -537,6 +558,9 @@ struct LrShift {
     n: i64,
 }
 impl Obj for LrShift {
+    fn mc(&self) -> Mc {
+        Mc::Wrap
+    }
     fn ninlets(&self) -> usize {
         1
     }
