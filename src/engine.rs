@@ -77,8 +77,8 @@ pub trait Obj {
     fn perform(&mut self, _ins: &[f32], _outs: &mut [f32], _cx: &mut DspCx) {}
     /// Called before the object is deleted.
     fn free(&mut self, _w: &mut World) {}
-    /// If this object is a [switch~]: Some(on).
-    fn switch_state(&self) -> Option<bool> {
+    /// [block~] / [switch~]: its block size, overlap, resampling and on/off.
+    fn block_state(&self) -> Option<Rc<RefCell<BlockState>>> {
         None
     }
     /// Needs `perform` every block even without signal inlets/outlets (e.g. [bang~]).
@@ -96,6 +96,10 @@ pub trait Obj {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         None
     }
+    /// The text buffer of [text define], [qlist] and [textfile] (for the editor's text dock).
+    fn text_buf(&self) -> Option<crate::objects::text::Text> {
+        None
+    }
 }
 
 /// When Some, post/error lines are also collected here (for the editor's console).  Global,
@@ -109,11 +113,12 @@ pub fn bg_load() -> bool {
     BG_LOAD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-pub static CONSOLE: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+/// Console lines, each with the object it came from (errors raised by an object).
+pub static CONSOLE: std::sync::Mutex<Option<Vec<(String, Option<ObjId>)>>> = std::sync::Mutex::new(None);
 
-fn console_push(s: String) {
+fn console_push(s: String, src: Option<ObjId>) {
     if let Some(v) = CONSOLE.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
-        v.push(s);
+        v.push((s, src));
     }
 }
 
@@ -176,6 +181,28 @@ pub struct World {
     pub nout: usize,
     pub nin: usize,
     pub paths: Vec<PathBuf>,
+    /// `pd compatibility` level (Pd's pd_compatibilitylevel: 43 for 0.43; default "latest")
+    pub compat: i32,
+    /// the object being run (its errors point to it)
+    pub err_src: Option<ObjId>,
+    /// DSP ticks so far (Pd's u_phase: where reblocked subpatches are in their period)
+    pub dsp_phase: u64,
+    /// [switch~] objects banged: run their subpatch's DSP once
+    pub switch_bang: Vec<ObjId>,
+    /// ms the scheduler still runs ahead of real time (`pd fast-forward`)
+    pub fast_forward: f64,
+    /// `pd set-tracing` state
+    pub tracing: bool,
+    /// how many "file format newer" warnings `pd version` has posted
+    pub version_warned: u32,
+    /// something the editor should open (`pd audio-properties` -> "io")
+    pub gui_request: Option<String>,
+    /// the editor is running (it opens patches asked for by `pd open` / `pd menunew`)
+    pub gui: bool,
+    /// patches for the editor to open: (path, new and empty)
+    pub gui_open: Vec<(PathBuf, bool)>,
+    /// a text object asked for its editor (`click`: true) or to close it (`close`: false)
+    pub text_edit: Vec<(ObjId, bool)>,
     pub pending: Vec<Cmd>,
     pub verbose: bool,
     pub next_dollar0: u32,
@@ -251,6 +278,17 @@ impl World {
             nout,
             nin,
             paths: vec![],
+            compat: 100000,
+            err_src: None,
+            dsp_phase: 0,
+            switch_bang: vec![],
+            fast_forward: 0.0,
+            tracing: false,
+            version_warned: 0,
+            gui_request: None,
+            gui: false,
+            gui_open: vec![],
+            text_edit: vec![],
             pending: vec![],
             verbose: false,
             next_dollar0: 1000,
@@ -320,11 +358,11 @@ impl World {
     }
     pub fn post(&self, s: &str) {
         eprintln!("{}", s);
-        console_push(s.to_string());
+        console_push(s.to_string(), None);
     }
     pub fn error(&self, s: &str) {
         eprintln!("error: {}", s);
-        console_push(format!("error: {}", s));
+        console_push(format!("error: {}", s), self.err_src);
     }
     pub fn dollar0(&mut self) -> f32 {
         self.next_dollar0 += 1;
@@ -385,6 +423,70 @@ impl<'a> Cx<'a> {
     }
     pub fn error(&mut self, s: &str) {
         self.out.push(Out::Error(s.to_string()));
+    }
+}
+
+/// A [block~] / [switch~]'s settings and run state (Pd's t_block).
+#[derive(Default)]
+pub struct BlockState {
+    pub calcsize: i64,
+    pub overlap: i64,
+    pub up: i64,
+    pub down: i64,
+    pub offset: i64,
+    /// a switch~ (off until switched on; bang runs it once)
+    pub switched: bool,
+    pub on: bool,
+    // set when the DSP chain is built, stepped as it runs
+    pub period: i64,
+    pub frequency: i64,
+    pub phase: i64,
+    pub count: i64,
+    pub reblock: bool,
+}
+
+impl BlockState {
+    /// Pd's block_set: block size (0: the parent's), overlap, up/downsampling, offset.
+    pub fn set(&mut self, calcsize: f32, overlap: f32, up: f32, offset: f32, w: &mut World) {
+        let mut calcsize = calcsize as i64;
+        let mut overlap = overlap as i64;
+        let mut offset = offset as i64;
+        if overlap < 1 {
+            overlap = 1;
+        }
+        if calcsize < 0 {
+            calcsize = 0;
+        }
+        let (mut upsample, mut downsample) = if up <= 0.0 {
+            (1, 1)
+        } else if up >= 1.0 {
+            (up as i64, 1)
+        } else {
+            (1, (1.0 / up) as i64)
+        };
+        let pow2 = |x: i64| x > 0 && x & (x - 1) == 0;
+        if !pow2(overlap) {
+            w.error("block~: overlap not a power of 2");
+            overlap = 1;
+        }
+        if !pow2(downsample) {
+            w.error("block~: downsampling not a power of 2");
+            downsample = 1;
+        }
+        if !pow2(upsample) {
+            w.error("block~: upsampling not a power of 2");
+            upsample = 1;
+        }
+        if offset > calcsize {
+            offset = if calcsize > 0 { offset % calcsize } else { 0 };
+        } else if offset < 0 {
+            offset = 0;
+        }
+        self.calcsize = calcsize;
+        self.overlap = overlap;
+        self.up = upsample;
+        self.down = downsample;
+        self.offset = offset;
     }
 }
 
@@ -452,8 +554,128 @@ enum InSrc {
     Bufs(Vec<usize>),
 }
 
+/// What running a step does: perform the object, or (inlet~ / outlet~ of a reblocked
+/// subpatch) read from / overlap-add into its ring buffer.
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    Normal,
+    VinRead(usize),
+    VoutWrite(usize),
+}
+
+/// The DSP program (Pd's DSP chain): steps, and the code around reblocked / switched
+/// subpatches.
+#[derive(Clone, Copy)]
+enum Op {
+    Run(usize),
+    /// inlet~ of a reblocked subpatch: copy the parent's signal into its buffer
+    VinProlog(usize),
+    /// block~ / switch~: skip the subpatch (off, or not its turn) or start its period
+    Prolog(usize),
+    /// back to the body while the subpatch runs more than once per parent block
+    Epilog(usize),
+    /// outlet~ of a reblocked subpatch: its buffer out to the parent
+    VoutEpilog(usize),
+    /// outlet~ of a switched-off (not reblocked) subpatch: silence
+    Zero(usize),
+}
+
+/// The DSP order with subpatch boundaries.
+#[derive(Clone, Copy, PartialEq)]
+enum Ent {
+    Obj(ObjId),
+    Enter(CanvasId),
+    Leave(CanvasId),
+}
+
+struct BlockCtx {
+    st: Rc<RefCell<BlockState>>,
+    reblock: bool,
+    /// the op after the prolog, after the epilog, after the outlet epilogs
+    body: usize,
+    blockend: usize,
+    after: usize,
+}
+
+/// The buffer of an inlet~ / outlet~ in a reblocked subpatch (Pd's reblocker).
+struct Ring {
+    step: usize,
+    ctx: usize,
+    bufs: Vec<Vec<f32>>,
+    len: usize,
+    hop: usize,
+    write: usize,
+    read: usize,
+    /// the subpatch's block; the parent's; the parent's at the subpatch's rate
+    n: usize,
+    parent_n: usize,
+    re_n: usize,
+    method: i32,
+    /// linear upsampling's last sample, per channel
+    lin: Vec<f32>,
+    tmp: Vec<f32>,
+}
+
+/// Resample `inp` to `out`'s length (Pd's d_resample.c): down by taking every nth sample,
+/// up by `method` 0 zero padding, 1 sample and hold, 2 linear interpolation.
+fn resample(inp: &[f32], out: &mut [f32], method: i32, lin_a: &mut f32) {
+    let (ni, no) = (inp.len(), out.len());
+    if ni == 0 || no == 0 {
+        return;
+    }
+    if ni == no {
+        out.copy_from_slice(inp);
+    } else if ni > no {
+        let d = ni / no;
+        for k in 0..no {
+            out[k] = inp[k * d];
+        }
+    } else {
+        let up = no / ni;
+        match method {
+            1 => {
+                for k in 0..ni {
+                    out[k * up..(k + 1) * up].fill(inp[k]);
+                }
+            }
+            2 => {
+                let (mut a, mut b) = (*lin_a, inp[0]);
+                for (n, o) in out.iter_mut().enumerate() {
+                    let findex = (n + 1) as f32 / up as f32;
+                    let index = findex as usize;
+                    let mut frac = findex - index as f32;
+                    if frac == 0.0 {
+                        frac = 1.0;
+                    }
+                    *o = frac * b + (1.0 - frac) * a;
+                    if index < ni {
+                        b = inp[index];
+                    }
+                    if index > 0 {
+                        a = inp[(index - 1).min(ni - 1)];
+                    }
+                }
+                *lin_a = a;
+            }
+            _ => {
+                out.fill(0.0);
+                for k in 0..ni {
+                    out[k * up] = inp[k];
+                }
+            }
+        }
+    }
+}
+
 struct Step {
     id: ObjId,
+    /// samples per channel coming in, going out (they differ only for the iolets of a
+    /// reblocked subpatch); the block size and rate the object runs at
+    n_in: usize,
+    n_out: usize,
+    n: usize,
+    sr: f64,
+    role: Role,
     ins: Vec<InSrc>,
     ich: Vec<usize>,
     och: Vec<usize>,
@@ -468,8 +690,8 @@ struct Step {
 }
 impl Step {
     /// Sample offset of outlet `k` in `outbufs`.
-    fn out_off(&self, k: usize, n: usize) -> usize {
-        self.out_base + self.och[..k].iter().sum::<usize>() * n
+    fn out_off(&self, k: usize) -> usize {
+        self.out_base + self.och[..k].iter().sum::<usize>() * self.n_out
     }
 }
 
@@ -480,7 +702,9 @@ struct Chain {
     scratch: Vec<f32>,
     wrap_in: Vec<f32>,
     wrap_out: Vec<f32>,
-    switches: Vec<(ObjId, CanvasId)>,
+    ops: Vec<Op>,
+    ctxs: Vec<BlockCtx>,
+    rings: Vec<Ring>,
 }
 
 pub struct Engine {
@@ -745,13 +969,20 @@ impl Engine {
             None => return,
         };
         let mut outs = Vec::new();
+        let prev = self.w.err_src.replace(id);
         {
             let mut cx = Cx { w: &mut self.w, me: id, out: &mut outs };
             f(&mut *obj, &mut cx);
         }
+        self.w.err_src = prev;
         self.objs[id] = Some(obj);
         if !self.w.pending.is_empty() {
             self.process_pending();
+        }
+        if !self.w.switch_bang.is_empty() {
+            for b in std::mem::take(&mut self.w.switch_bang) {
+                self.switch_bang(b);
+            }
         }
         self.depth += 1;
         self.flush(id, outs);
@@ -785,7 +1016,11 @@ impl Engine {
                         }
                     }
                     Out::Send(name, m) => self.send(&name, m),
-                    Out::Error(s) => self.w.error(&s),
+                    Out::Error(s) => {
+                        let prev = self.w.err_src.replace(id);
+                        self.w.error(&s);
+                        self.w.err_src = prev;
+                    }
                     Out::Deliver(t, i, m) => self.deliver(t, i, m),
                     Out::Repeat => {
                         repeat = true;
@@ -834,7 +1069,8 @@ impl Engine {
     /// Send a message to a receive name (like `; name msg` in a message box).
     pub fn send(&mut self, name: &str, m: Msg) {
         let m = m.normalize();
-        if name == "pd" {
+        // Pd's own receiver; "rpd" is the same thing under rpd's name
+        if name == "pd" || name == "rpd" {
             self.pd_message(&m);
             return;
         }
@@ -861,31 +1097,133 @@ impl Engine {
         }
     }
 
+    /// A message to Pd itself (`; pd ...` or `; rpd ...`): Pd 0.57's methods of its "pd"
+    /// object (m_glob.c).  Methods that only drive Pd's Tk GUI are accepted and do nothing.
     fn pd_message(&mut self, m: &Msg) {
         match &*m.sel {
             "dsp" => self.set_dsp(m.arg_f(0) != 0.0),
-            "quit" | "verifyquit" => self.w.quit = true,
+            "quit" | "exit" | "verifyquit" => self.w.quit = true,
             "open" => {
                 if let (Some(f), Some(d)) = (m.arg_s(0), m.arg_s(1)) {
                     let p = Path::new(&*d).join(&*f);
-                    if let Err(e) = crate::patch::open_patch(self, &p, &[]) {
+                    if self.w.gui {
+                        // the editor opens it (so it shows and can be edited)
+                        self.w.gui_open.push((p, false));
+                    } else if let Err(e) = crate::patch::open_patch(self, &p, &[]) {
                         self.w.error(&e);
                     }
                 }
             }
-            "fast-forward" => {
-                let ms = m.arg_f(0) as f64;
-                let end = self.w.time + ms;
-                while self.w.time < end && !self.w.quit {
-                    self.tick();
+            "menunew" => {
+                // a new, empty patch named `name` in `dir` (Pd: "Untitled-1" from File/New)
+                let name = m.arg_s(0).map(|s| s.to_string()).unwrap_or_else(|| "Untitled".into());
+                let dir = m.arg_s(1).map(|s| PathBuf::from(&*s)).unwrap_or_else(|| PathBuf::from("."));
+                let name = if name.ends_with(".pd") { name } else { format!("{}.pd", name) };
+                let p = dir.join(&name);
+                if self.w.gui {
+                    self.w.gui_open.push((p, true));
+                } else if let Err(e) = crate::patch::open_text(self, &p, "#N canvas 0 50 450 300 12;\n", &[]) {
+                    self.w.error(&e);
                 }
             }
+            // as in Pd, the scheduler then runs that many ms without waiting for real time
+            // (time doesn't move within this message)
+            "fast-forward" => self.w.fast_forward = m.arg_f(0) as f64,
+            "set-tracing" => {
+                let on = m.arg_f(0) != 0.0;
+                if on == self.w.tracing {
+                    self.w.post(if on { "pd: tracing already enabled" } else { "pd: tracing already disabled" });
+                }
+                self.w.tracing = on;
+            }
+            // Pd's GUI sends this once at startup; from a patch Pd complains
+            "init" => self.w.error("consistency check failed: glob_initfromgui"),
+            "key" => self.pd_key(&m.args),
+            "version" => {
+                // the patch file's format version: warn when it is newer than ours (0.57)
+                let f = m.arg_f(0);
+                if f > 0.57 + 0.001 {
+                    if self.w.version_warned < 1 {
+                        self.w.post(&format!("warning: file format ({}) newer than this version ({}) of Pd", crate::atom::fmt_g(f), 0.57));
+                    } else if self.w.version_warned < 2 {
+                        self.w.post("(... more file format messages suppressed)");
+                    }
+                    self.w.version_warned += 1;
+                }
+            }
+            "compatibility" => self.w.compat = (0.5 + 100.0 * m.arg_f(0) as f64) as i32,
             "verbose" => self.w.verbose = m.arg_f(0) != 0.0,
-            _ => {
-                if self.w.verbose {
-                    self.w.post(&format!("pd: ignoring '{}'", m));
+            "audiostatus" => {
+                let s = format!("audio: {} Hz, {} in, {} out, DSP {}", self.w.sr, self.w.nin, self.w.nout, if self.w.dsp_on { "on" } else { "off" });
+                self.w.post(&s);
+            }
+            "audio-properties" | "midi-properties" | "start-preference-dialog" => self.w.gui_request = Some("io".into()),
+            "add-to-path" => {
+                if let Some(d) = m.arg_s(0) {
+                    let p = PathBuf::from(&*d);
+                    if !self.w.paths.contains(&p) {
+                        self.w.paths.push(p);
+                    }
                 }
             }
+            // Tk-GUI and system-level methods: nothing to do in rpd
+            "ping" | "perf" | "watchdog" | "vis" | "close-subwindows" | "colors" | "zoom-open" | "foo" | "findinstance" | "finderror" | "help-intro" | "plugin-dispatch" | "rescan-audio" | "audio-dialog" | "audio-setapi" | "midi-setapi" | "midi-dialog" | "start-path-dialog" | "path-dialog" | "start-startup-dialog" | "startup-dialog" | "load-preferences" | "save-preferences" | "forget-preferences" => {}
+            _ => {
+                // Pd's max_default wording (a post, not an error)
+                let mut t = format!("pd: unknown message {} ", m.sel);
+                for a in &m.args {
+                    t.push(' ');
+                    t.push_str(&a.to_string());
+                }
+                self.w.post(&t);
+            }
+        }
+    }
+
+    /// `pd key <down> <key> <shift>` (Pd's canvas_key with no canvas): feeds [key], [keyup]
+    /// and [keyname].  The key is a number (character code) or a key name.
+    pub fn pd_key(&mut self, av: &[Atom]) {
+        if av.len() < 3 {
+            return;
+        }
+        let down = av[0].getf() != 0.0;
+        let sym = |s: &str| Atom::S(crate::atom::sym(s));
+        let (mut keynum, mut name) = match &av[1] {
+            Atom::F(f) => {
+                let k = *f as i64;
+                let name = match k {
+                    8 => "BackSpace".to_string(),
+                    9 => "Tab".to_string(),
+                    10 => "Return".to_string(),
+                    27 => "Escape".to_string(),
+                    32 => "Space".to_string(),
+                    127 => "Delete".to_string(),
+                    _ => char::from_u32(k.max(0) as u32).map(|c| c.to_string()).unwrap_or_default(),
+                };
+                (k, name)
+            }
+            Atom::S(s) => (0, s.to_string()),
+        };
+        if keynum == '\r' as i64 || name == "Return" {
+            keynum = '\n' as i64;
+        }
+        // Apple key numbers become names
+        let apple: &[(i64, &str)] = &[(30, "Up"), (63232, "Up"), (31, "Down"), (63233, "Down"), (28, "Left"), (63234, "Left"), (29, "Right"), (63235, "Right"), (63273, "Home"), (63275, "End"), (63276, "Prior"), (63277, "Next")];
+        if let Some((_, n)) = apple.iter().find(|(k, _)| *k == keynum) {
+            keynum = 0;
+            name = n.to_string();
+        } else if (63236..=63247).contains(&keynum) {
+            name = format!("F{}", keynum - 63235);
+            keynum = 0;
+        }
+        if down && self.w.receivers.contains_key("#key") {
+            self.send("#key", Msg::float(keynum as f32));
+        }
+        if !down && self.w.receivers.contains_key("#keyup") {
+            self.send("#keyup", Msg::float(keynum as f32));
+        }
+        if self.w.receivers.contains_key("#keyname") {
+            self.send("#keyname", Msg::list(vec![Atom::F(if down { 1.0 } else { 0.0 }), sym(&name)]));
         }
     }
 
@@ -1060,10 +1398,12 @@ impl Engine {
         let Some((id, k)) = self.w.tap else { return };
         let n = self.w.n;
         let Some(step) = self.chain.steps.iter().find(|s| s.id == id && k < s.nout) else { return };
-        let base = step.out_off(k, n);
+        let base = step.out_off(k);
+        // a reblocked subpatch's outlet holds its own block size
+        let sn = step.n_out.max(1);
         let len = self.w.tap_buf.len();
         for i in 0..n {
-            let v = self.chain.outbufs.get(base + i).copied().unwrap_or(0.0);
+            let v = self.chain.outbufs.get(base + i % sn).copied().unwrap_or(0.0);
             self.w.tap_buf[(self.w.tap_pos + i) % len] = v;
         }
         self.w.tap_pos = (self.w.tap_pos + n) % len;
@@ -1084,27 +1424,14 @@ impl Engine {
         self.w.scope_pos = (pos + n) % len;
     }
 
-    fn canvas_on(&self, mut c: CanvasId, off: &[CanvasId]) -> bool {
-        loop {
-            if off.contains(&c) {
-                return false;
-            }
-            match self.canvases[c].parent {
-                Some(p) => c = p,
-                None => return true,
-            }
-        }
-    }
-
     fn build_chain(&mut self) {
         self.w.dsp_dirty = false;
-        let n = self.w.n;
+        let (sys_n, sys_sr) = (self.w.n, self.w.sr);
         let nobj = self.objs.len();
         let is_node: Vec<bool> = (0..nobj)
             .map(|i| self.objs[i].is_some() && self.info[i].dsp)
             .collect();
-        // count incoming signal connections per node
-        let mut nin = vec![0usize; nobj];
+        // incoming signal connections per node
         let mut sources: Vec<Vec<Vec<(ObjId, usize)>>> = (0..nobj).map(|i| vec![vec![]; self.info[i].sig_in]).collect();
         for src in 0..nobj {
             if !is_node[src] {
@@ -1113,7 +1440,6 @@ impl Engine {
             for k in 0..self.info[src].sig_out.min(self.conns[src].len()) {
                 for &(dst, inlet) in &self.conns[src][k] {
                     if is_node[dst] && inlet < self.info[dst].sig_in {
-                        nin[dst] += 1;
                         sources[dst][inlet].push((src, k));
                     }
                 }
@@ -1121,17 +1447,141 @@ impl Engine {
         }
         // Pd's sort: every canvas is a DSP context, sorted depth-first starting from the
         // input-less ugens in reverse creation order; a subcanvas is one ugen in its parent.
-        let mut order = Vec::new();
+        let mut ents = Vec::new();
         let mut done = vec![false; nobj];
         let roots: Vec<CanvasId> = (0..self.canvases.len()).filter(|&c| self.canvases[c].parent.is_none() && self.canvases[c].alive).collect();
         for r in roots {
-            self.sort_context(r, &is_node, &mut order, &mut done);
+            ents.push(Ent::Enter(r));
+            self.sort_context(r, &is_node, &mut ents, &mut done);
+            ents.push(Ent::Leave(r));
         }
         let looped: Vec<ObjId> = (0..nobj).filter(|&i| is_node[i] && !done[i]).collect();
         if !looped.is_empty() {
             let names: Vec<&str> = looped.iter().map(|&i| &*self.info[i].name).collect();
+            self.w.err_src = looped.first().copied();
             self.w.error(&format!("DSP loop detected (some tilde objects not scheduled): {}", names.join(", ")));
+            self.w.err_src = None;
         }
+        let order: Vec<ObjId> = ents.iter().filter_map(|e| if let Ent::Obj(u) = e { Some(*u) } else { None }).collect();
+
+        // each canvas's block size and rate, from its [block~] / [switch~] (Pd's
+        // ugen_done_graph); a canvas without one runs as its parent does
+        struct Frame {
+            n: usize,
+            sr: f64,
+            ctx: Option<usize>,
+            skip: bool,
+        }
+        struct CtxInfo {
+            canvas: CanvasId,
+            st: Rc<RefCell<BlockState>>,
+            n: usize,
+            parent_n: usize,
+            has_parent: bool,
+            period: i64,
+            frequency: i64,
+            phase: i64,
+            reblock: bool,
+            up: usize,
+            down: usize,
+        }
+        let mut cinfo: Vec<CtxInfo> = vec![];
+        let mut ctx_of: HashMap<CanvasId, usize> = HashMap::new();
+        let mut obj_n = vec![sys_n; nobj];
+        let mut obj_sr = vec![sys_sr; nobj];
+        let mut obj_skip = vec![false; nobj];
+        let mut stack: Vec<Frame> = vec![];
+        for ent in &ents {
+            match *ent {
+                Ent::Enter(c) => {
+                    let (pn, psr, pskip, has_parent) = stack.last().map(|f| (f.n, f.sr, f.skip, true)).unwrap_or((sys_n, sys_sr, false, false));
+                    let blks: Vec<ObjId> = self.canvases[c].objs.iter().copied().filter(|&o| self.objs[o].as_ref().is_some_and(|x| x.block_state().is_some())).collect();
+                    if blks.len() > 1 {
+                        self.w.err_src = Some(blks[1]);
+                        self.w.error("conflicting block~ and/or switch~ objects in same window");
+                        self.w.err_src = None;
+                    }
+                    let mut fr = Frame { n: pn, sr: psr, ctx: None, skip: pskip };
+                    if let Some(&b) = blks.first() {
+                        let st = self.objs[b].as_ref().unwrap().block_state().unwrap();
+                        let (calcsize, overlap, up, down, offset, switched) = {
+                            let s = st.borrow();
+                            (s.calcsize, s.overlap, s.up.max(1), s.down.max(1), s.offset, s.switched)
+                        };
+                        let pn_i = pn as i64;
+                        let calcsize = if calcsize == 0 { pn_i } else { calcsize };
+                        let realoverlap = overlap.min(calcsize).max(1);
+                        let down = down.min(pn_i);
+                        let period = ((calcsize * down) / (pn_i * realoverlap * up)).max(1);
+                        let frequency = ((pn_i * realoverlap * up) / (calcsize * down)).max(1);
+                        let sr = psr * (realoverlap * up) as f64 / down as f64;
+                        // one full period added to keep the phase positive
+                        let offset = if offset != 0 { period - (((offset * down) / (pn_i * realoverlap * up)) % period) } else { 0 };
+                        let reblock = !has_parent || realoverlap != 1 || calcsize != pn_i || down != 1 || up != 1;
+                        let phase = self.w.dsp_phase as i64 + offset;
+                        {
+                            let mut s = st.borrow_mut();
+                            s.frequency = frequency;
+                            s.period = period;
+                            s.phase = phase & (period - 1);
+                            s.reblock = reblock;
+                        }
+                        let cs = calcsize as usize;
+                        let iolets = self.canvases[c].objs.iter().any(|&o| is_node[o] && matches!(&*self.info[o].name, "inlet~" | "outlet~"));
+                        let bad = iolets && (if pn > cs { pn % cs } else { cs % pn }) != 0;
+                        if bad {
+                            self.w.err_src = Some(b);
+                            self.w.error(&format!("{}: invalid reblocking from {} to {} detected (canvas was not scheduled)", if switched { "switch~" } else { "block~" }, pn, cs));
+                            fr.skip = true;
+                        }
+                        fr.n = cs;
+                        fr.sr = sr;
+                        if !bad && (reblock || switched) {
+                            ctx_of.insert(c, cinfo.len());
+                            fr.ctx = Some(cinfo.len());
+                            cinfo.push(CtxInfo { canvas: c, st, n: cs, parent_n: pn, has_parent, period, frequency, phase, reblock, up: up as usize, down: down as usize });
+                        }
+                    }
+                    stack.push(fr);
+                }
+                Ent::Leave(_) => {
+                    stack.pop();
+                }
+                Ent::Obj(u) => {
+                    let f = stack.last().unwrap();
+                    obj_n[u] = f.n;
+                    obj_sr[u] = f.sr;
+                    obj_skip[u] = f.skip;
+                }
+            }
+        }
+        // the iolets of a reblocked subpatch take / give the parent's block size
+        let mut in_n = obj_n.clone();
+        let mut out_n = obj_n.clone();
+        let mut iolet_ctx: Vec<Option<usize>> = vec![None; nobj];
+        for (ci, c) in cinfo.iter().enumerate() {
+            if !c.reblock || !c.has_parent {
+                continue;
+            }
+            for &o in &self.canvases[c.canvas].objs {
+                if !is_node[o] {
+                    continue;
+                }
+                match &*self.info[o].name {
+                    "inlet~" => {
+                        in_n[o] = c.parent_n;
+                        iolet_ctx[o] = Some(ci);
+                    }
+                    "outlet~" => {
+                        out_n[o] = c.parent_n;
+                        iolet_ctx[o] = Some(ci);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let resolve_method = |m: i32, w: &World| if m < 0 { if w.compat < 44 { 0 } else { 1 } } else { m };
+
         // channel counts and output buffers, in schedule order (sources come first)
         let mut pos = vec![usize::MAX; nobj];
         for (i, &u) in order.iter().enumerate() {
@@ -1140,6 +1590,8 @@ impl Engine {
         let mut out_at: Vec<Vec<(usize, usize)>> = vec![vec![]; nobj]; // (offset, nchans) per outlet
         let mut total = 0usize;
         let mut steps = Vec::new();
+        let mut rings: Vec<Ring> = vec![];
+        let mut step_of = vec![usize::MAX; nobj];
         let (mut max_in, mut max_win, mut max_wout) = (0usize, 0usize, 0usize);
         for &u in &order {
             let mut ins = vec![];
@@ -1150,8 +1602,13 @@ impl Engine {
                 let mut nch = 1;
                 for &(src, k) in srcs.iter() {
                     let Some(&(off, c)) = out_at[src].get(k) else { continue };
+                    self.w.err_src = Some(u);
+                    if out_n[src] != in_n[u] {
+                        self.w.error(&format!("{}: signal block size mismatch ({} vs. {})", self.info[u].name, out_n[src], in_n[u]));
+                        continue;
+                    }
                     if !acc.is_empty() && c != nch {
-                        self.w.error(&format!("{}: incompatible signal inputs ({}x{} vs. {}x{})", self.info[src].name, c, n, nch, n));
+                        self.w.error(&format!("{}: incompatible signal inputs ({}x{} vs. {}x{})", self.info[src].name, c, in_n[u], nch, in_n[u]));
                         acc.clear();
                     }
                     acc.push(off);
@@ -1165,51 +1622,136 @@ impl Engine {
             let mode = obj.mc();
             let multi = ich.iter().any(|&c| c != 1);
             let skip = mode == Mc::No && multi;
+            self.w.err_src = Some(u);
             if skip {
                 self.w.error(&format!("object {} can't take multichannel inputs", self.info[u].name));
             }
+            let saved = (self.w.n, self.w.sr);
+            self.w.n = obj_n[u];
+            self.w.sr = obj_sr[u];
             let mut och = match mode {
                 Mc::Custom => obj.out_chans(&ich, &self.w),
                 Mc::Wrap => vec![ich.iter().copied().max().unwrap_or(1); nout],
                 Mc::No => vec![1; nout],
             };
+            (self.w.n, self.w.sr) = saved;
             och.resize(nout, 1);
             och.iter_mut().for_each(|c| *c = (*c).max(1));
             let base = total;
             let mut off = base;
             for &c in &och {
                 out_at[u].push((off, c));
-                off += c * n;
+                off += c * out_n[u];
             }
             total = off;
-            max_in = max_in.max(ich.iter().sum::<usize>());
+            max_in = max_in.max(ich.iter().sum::<usize>() * in_n[u]);
             if mode == Mc::Wrap {
-                max_win = max_win.max(ich.len());
-                max_wout = max_wout.max(nout);
+                max_win = max_win.max(ich.len() * in_n[u]);
+                max_wout = max_wout.max(nout * out_n[u]);
             }
-            steps.push(Step { id: u, ins, ich, och, out_base: base, out_len: off - base, nout, mode, skip, canvas: self.info[u].canvas });
+            let si = steps.len();
+            let mut role = Role::Normal;
+            if let Some(ci) = iolet_ctx[u] {
+                let c = &cinfo[ci];
+                let nch = ich.first().copied().unwrap_or(1);
+                let re_n = c.parent_n * c.up / c.down;
+                let len = re_n.max(c.n);
+                let o = self.objs[u].as_ref().unwrap();
+                let any = o.as_any();
+                let ph = c.phase;
+                let period = c.period;
+                if &*self.info[u].name == "inlet~" {
+                    let m = any.and_then(|a| a.downcast_ref::<crate::objects::control::InletSig>()).map(|x| x.method).unwrap_or(-1);
+                    // the prolog counts 0..period-1, one behind, so that after it runs the
+                    // write position is in step with the read position
+                    let pphase = ((ph + period - 1) % period) as usize;
+                    let hop = period as usize * re_n;
+                    let write = if pphase != 0 { len.saturating_sub(hop - pphase * re_n) } else { len };
+                    role = Role::VinRead(rings.len());
+                    rings.push(Ring { step: si, ctx: ci, bufs: vec![vec![0.0; len]; nch], len, hop, write, read: 0, n: c.n, parent_n: c.parent_n, re_n, method: resolve_method(m, &self.w), lin: vec![0.0; nch], tmp: vec![0.0; re_n.max(c.parent_n)] });
+                } else {
+                    let m = any.and_then(|a| a.downcast_ref::<crate::objects::control::OutletSig>()).map(|x| x.method).unwrap_or(-1);
+                    let bigperiod = (c.n / re_n.max(1)).max(1) as i64;
+                    let epilogphase = (ph & (bigperiod - 1)) as usize;
+                    let blockphase = ((ph + period - 1) & (bigperiod - 1) & (-period)) as usize;
+                    let mut write = re_n * blockphase;
+                    if write == len {
+                        write = 0;
+                    }
+                    let hop = if period == 1 && c.frequency > 1 { re_n / c.frequency as usize } else { period as usize * re_n };
+                    role = Role::VoutWrite(rings.len());
+                    rings.push(Ring { step: si, ctx: ci, bufs: vec![vec![0.0; len]; nch], len, hop, write, read: re_n * epilogphase, n: c.n, parent_n: c.parent_n, re_n, method: resolve_method(m, &self.w), lin: vec![0.0; nch], tmp: vec![0.0; re_n.max(c.parent_n)] });
+                }
+            }
+            step_of[u] = si;
+            steps.push(Step { id: u, n_in: in_n[u], n_out: out_n[u], n: obj_n[u], sr: obj_sr[u], role, ins, ich, och, out_base: base, out_len: off - base, nout, mode, skip, canvas: self.info[u].canvas });
         }
-        let mut switches = Vec::new();
-        for i in 0..nobj {
-            if let Some(o) = &self.objs[i] {
-                if o.switch_state().is_some() {
-                    switches.push((i, self.info[i].canvas));
+
+        // the program: steps, wrapped in prolog / epilog code for block~ / switch~ subpatches
+        let mut ops = vec![];
+        let mut ctxs: Vec<BlockCtx> = cinfo.iter().map(|c| BlockCtx { st: c.st.clone(), reblock: c.reblock, body: 0, blockend: 0, after: 0 }).collect();
+        for ent in &ents {
+            match *ent {
+                Ent::Enter(c) => {
+                    if let Some(&ci) = ctx_of.get(&c) {
+                        for (ri, r) in rings.iter().enumerate() {
+                            if r.ctx == ci && matches!(steps[r.step].role, Role::VinRead(_)) {
+                                ops.push(Op::VinProlog(ri));
+                            }
+                        }
+                        ops.push(Op::Prolog(ci));
+                        ctxs[ci].body = ops.len();
+                    }
+                }
+                Ent::Obj(u) => {
+                    if !obj_skip[u] && step_of[u] != usize::MAX {
+                        ops.push(Op::Run(step_of[u]));
+                    }
+                }
+                Ent::Leave(c) => {
+                    if let Some(&ci) = ctx_of.get(&c) {
+                        ops.push(Op::Epilog(ci));
+                        ctxs[ci].blockend = ops.len();
+                        if cinfo[ci].reblock {
+                            for (ri, r) in rings.iter().enumerate() {
+                                if r.ctx == ci && matches!(steps[r.step].role, Role::VoutWrite(_)) {
+                                    ops.push(Op::VoutEpilog(ri));
+                                }
+                            }
+                        } else {
+                            for &o in &self.canvases[c].objs {
+                                if is_node[o] && &*self.info[o].name == "outlet~" && step_of[o] != usize::MAX {
+                                    ops.push(Op::Zero(step_of[o]));
+                                }
+                            }
+                        }
+                        ctxs[ci].after = ops.len();
+                    }
                 }
             }
         }
+        let max_ring = rings.iter().map(|r| r.parent_n.max(r.n)).max().unwrap_or(0);
         self.chain = Chain {
             steps,
             outbufs: vec![0.0; total],
-            scratch: vec![0.0; max_in * n],
-            wrap_in: vec![0.0; max_win * n],
-            wrap_out: vec![0.0; max_wout * n],
-            switches,
+            scratch: vec![0.0; max_in.max(max_ring * 64)],
+            wrap_in: vec![0.0; max_win],
+            wrap_out: vec![0.0; max_wout],
+            ops,
+            ctxs,
+            rings,
         };
         for &u in &order {
+            let saved = (self.w.n, self.w.sr);
+            self.w.n = obj_n[u];
+            self.w.sr = obj_sr[u];
+            self.w.err_src = Some(u);
             if let Some(o) = self.objs[u].as_mut() {
                 o.dsp_start(&mut self.w);
             }
+            (self.w.n, self.w.sr) = saved;
         }
+        self.w.err_src = None;
     }
 
     /// Which item of canvas `c` contains object `id` (None if it is outside `c`).
@@ -1254,7 +1796,7 @@ impl Engine {
         v
     }
 
-    fn sort_context(&self, c: CanvasId, is_node: &[bool], order: &mut Vec<ObjId>, done: &mut Vec<bool>) {
+    fn sort_context(&self, c: CanvasId, is_node: &[bool], order: &mut Vec<Ent>, done: &mut Vec<bool>) {
         let items: Vec<Item> = self.canvases[c]
             .items
             .iter()
@@ -1287,16 +1829,20 @@ impl Engine {
             ngot: &mut [usize],
             idone: &mut [bool],
             is_node: &[bool],
-            order: &mut Vec<ObjId>,
+            order: &mut Vec<Ent>,
             done: &mut Vec<bool>,
         ) {
             idone[i] = true;
             match items[i] {
                 Item::Obj(id) => {
                     done[id] = true;
-                    order.push(id);
+                    order.push(Ent::Obj(id));
                 }
-                Item::Canvas(cc) => e.sort_context(cc, is_node, order, done),
+                Item::Canvas(cc) => {
+                    order.push(Ent::Enter(cc));
+                    e.sort_context(cc, is_node, order, done);
+                    order.push(Ent::Leave(cc));
+                }
             }
             for t in &edges[i] {
                 if let Some(j) = items.iter().position(|x| x == t) {
@@ -1316,74 +1862,251 @@ impl Engine {
     }
 
     fn run_chain(&mut self) {
-        let n = self.w.n;
         self.w.dac.iter_mut().for_each(|x| *x = 0.0);
-        let off: Vec<CanvasId> = self
-            .chain
-            .switches
-            .iter()
-            .filter(|(id, _)| self.objs[*id].as_ref().and_then(|o| o.switch_state()) == Some(false))
-            .map(|&(_, c)| c)
-            .collect();
+        self.run_ops(0, None);
+        self.w.dsp_phase += 1;
+    }
+
+    /// Run the DSP program from op `start`.  `once`: a banged switch~'s subpatch, run once
+    /// (it stops at that subpatch's epilog).
+    fn run_ops(&mut self, start: usize, once: Option<usize>) {
+        let saved = (self.w.n, self.w.sr);
+        let prev_src = self.w.err_src;
         let mut msgs = std::mem::take(&mut self.dsp_msgs);
-        let nsteps = self.chain.steps.len();
-        for si in 0..nsteps {
-            let step = &self.chain.steps[si];
-            let id = step.id;
-            if (!off.is_empty() && !self.canvas_on(step.canvas, &off)) || step.skip {
-                let (base, len) = (step.out_base, step.out_len);
-                self.chain.outbufs[base..base + len].iter_mut().for_each(|x| *x = 0.0);
-                continue;
-            }
-            let Chain { steps, outbufs, scratch, wrap_in, wrap_out, .. } = &mut self.chain;
-            let step = &steps[si];
-            let mut at = 0;
-            for (i, src) in step.ins.iter().enumerate() {
-                let len = step.ich[i] * n;
-                let dst = &mut scratch[at..at + len];
-                at += len;
-                match src {
-                    InSrc::Scalar => dst.fill(self.info[id].scalars[i]),
-                    InSrc::Bufs(b) => {
-                        dst.copy_from_slice(&outbufs[b[0]..b[0] + len]);
-                        for &bi in &b[1..] {
-                            for (d, s) in dst.iter_mut().zip(&outbufs[bi..bi + len]) {
-                                *d += *s;
-                            }
+        let mut pc = start;
+        while pc < self.chain.ops.len() {
+            match self.chain.ops[pc] {
+                Op::Run(si) => {
+                    self.run_step(si, &mut msgs);
+                    pc += 1;
+                }
+                Op::Prolog(ci) => {
+                    let c = &self.chain.ctxs[ci];
+                    let mut s = c.st.borrow_mut();
+                    if !s.on {
+                        pc = c.blockend;
+                    } else if s.phase != 0 {
+                        // not this block's turn
+                        s.phase += 1;
+                        if s.phase == s.period {
+                            s.phase = 0;
                         }
+                        pc = c.blockend;
+                    } else {
+                        s.count = s.frequency;
+                        s.phase = if s.period > 1 { 1 } else { 0 };
+                        pc += 1;
                     }
                 }
-            }
-            let (base, len) = (step.out_base, step.out_len);
-            let Some(obj) = self.objs[id].as_mut() else { continue };
-            let nch = step.och.first().copied().unwrap_or(1);
-            if step.mode == Mc::Wrap && step.ich.iter().any(|&c| c > 1) {
-                // run once per channel; inlet i's channel c is c % ich[i]
-                let (nin, nout) = (step.ich.len(), step.nout);
-                let ones = [1usize; 16];
-                for c in 0..nch {
-                    let mut at = 0;
-                    for i in 0..nin {
-                        let ci = c % step.ich[i];
-                        wrap_in[i * n..(i + 1) * n].copy_from_slice(&scratch[at + ci * n..at + (ci + 1) * n]);
-                        at += step.ich[i] * n;
+                Op::Epilog(ci) => {
+                    if once == Some(ci) {
+                        break;
                     }
-                    let mut dcx = DspCx { w: &mut self.w, me: id, n, msgs: &mut msgs, ich: &ones[..nin.min(16)], och: &ones[..nout.min(16)] };
-                    obj.perform(&wrap_in[..nin * n], &mut wrap_out[..nout * n], &mut dcx);
-                    for k in 0..nout {
-                        let o = base + (k * nch + c) * n;
-                        outbufs[o..o + n].copy_from_slice(&wrap_out[k * n..(k + 1) * n]);
+                    let c = &self.chain.ctxs[ci];
+                    if !c.reblock {
+                        pc = c.after;
+                    } else {
+                        let mut s = c.st.borrow_mut();
+                        s.count -= 1;
+                        pc = if s.count > 0 { c.body } else { pc + 1 };
                     }
                 }
-            } else {
-                let mut dcx = DspCx { w: &mut self.w, me: id, n, msgs: &mut msgs, ich: &step.ich, och: &step.och };
-                obj.perform(&scratch[..at], &mut outbufs[base..base + len], &mut dcx);
+                Op::VinProlog(ri) => {
+                    self.vin_prolog(ri);
+                    pc += 1;
+                }
+                Op::VoutEpilog(ri) => {
+                    self.vout_epilog(ri);
+                    pc += 1;
+                }
+                Op::Zero(si) => {
+                    let st = &self.chain.steps[si];
+                    let (b, l) = (st.out_base, st.out_len);
+                    self.chain.outbufs[b..b + l].fill(0.0);
+                    pc += 1;
+                }
             }
         }
+        (self.w.n, self.w.sr) = saved;
+        self.w.err_src = prev_src;
         for (id, o) in msgs.drain(..) {
             self.flush(id, vec![o]);
         }
         self.dsp_msgs = msgs;
+    }
+
+    /// Sum a step's signal inputs into `scratch` (n_in samples a channel).  Returns the length.
+    fn gather(&mut self, si: usize) -> usize {
+        let Chain { steps, outbufs, scratch, .. } = &mut self.chain;
+        let step = &steps[si];
+        let n = step.n_in;
+        let mut at = 0;
+        for (i, src) in step.ins.iter().enumerate() {
+            let len = step.ich[i] * n;
+            let dst = &mut scratch[at..at + len];
+            at += len;
+            match src {
+                InSrc::Scalar => dst.fill(self.info[step.id].scalars[i]),
+                InSrc::Bufs(b) => {
+                    dst.copy_from_slice(&outbufs[b[0]..b[0] + len]);
+                    for &bi in &b[1..] {
+                        for (d, s) in dst.iter_mut().zip(&outbufs[bi..bi + len]) {
+                            *d += *s;
+                        }
+                    }
+                }
+            }
+        }
+        at
+    }
+
+    fn run_step(&mut self, si: usize, msgs: &mut Vec<(ObjId, Out)>) {
+        let step = &self.chain.steps[si];
+        let id = step.id;
+        if step.skip {
+            let (base, len) = (step.out_base, step.out_len);
+            self.chain.outbufs[base..base + len].fill(0.0);
+            return;
+        }
+        // objects see their own subpatch's block size and sample rate
+        self.w.n = step.n;
+        self.w.sr = step.sr;
+        self.w.err_src = Some(id);
+        match step.role {
+            Role::VinRead(ri) => {
+                let Chain { steps, outbufs, rings, .. } = &mut self.chain;
+                let step = &steps[si];
+                let r = &mut rings[ri];
+                let n = r.n;
+                for (ch, buf) in r.bufs.iter().enumerate() {
+                    let o = step.out_base + ch * n;
+                    if o + n > outbufs.len() {
+                        break;
+                    }
+                    for k in 0..n {
+                        outbufs[o + k] = buf[(r.read + k) % r.len];
+                    }
+                }
+                r.read += n;
+                if r.read >= r.len {
+                    r.read = 0;
+                }
+                return;
+            }
+            Role::VoutWrite(ri) => {
+                self.gather(si);
+                let Chain { scratch, rings, .. } = &mut self.chain;
+                let r = &mut rings[ri];
+                let n = r.n;
+                let w0 = r.write;
+                for (ch, buf) in r.bufs.iter_mut().enumerate() {
+                    for k in 0..n {
+                        buf[(w0 + k) % r.len] += scratch[ch * n + k];
+                    }
+                }
+                r.write += r.hop;
+                if r.write >= r.len {
+                    r.write = 0;
+                }
+                return;
+            }
+            Role::Normal => {}
+        }
+        let at = self.gather(si);
+        let Chain { steps, outbufs, scratch, wrap_in, wrap_out, .. } = &mut self.chain;
+        let step = &steps[si];
+        let n = step.n;
+        let (base, len) = (step.out_base, step.out_len);
+        let Some(obj) = self.objs[id].as_mut() else { return };
+        let nch = step.och.first().copied().unwrap_or(1);
+        if step.mode == Mc::Wrap && step.ich.iter().any(|&c| c > 1) {
+            // run once per channel; inlet i's channel c is c % ich[i]
+            let (nin, nout) = (step.ich.len(), step.nout);
+            let ones = [1usize; 16];
+            for c in 0..nch {
+                let mut at = 0;
+                for i in 0..nin {
+                    let ci = c % step.ich[i];
+                    wrap_in[i * n..(i + 1) * n].copy_from_slice(&scratch[at + ci * n..at + (ci + 1) * n]);
+                    at += step.ich[i] * n;
+                }
+                let mut dcx = DspCx { w: &mut self.w, me: id, n, msgs, ich: &ones[..nin.min(16)], och: &ones[..nout.min(16)] };
+                obj.perform(&wrap_in[..nin * n], &mut wrap_out[..nout * n], &mut dcx);
+                for k in 0..nout {
+                    let o = base + (k * nch + c) * n;
+                    outbufs[o..o + n].copy_from_slice(&wrap_out[k * n..(k + 1) * n]);
+                }
+            }
+        } else {
+            let mut dcx = DspCx { w: &mut self.w, me: id, n, msgs, ich: &step.ich, och: &step.och };
+            obj.perform(&scratch[..at], &mut outbufs[base..base + len], &mut dcx);
+        }
+    }
+
+    /// inlet~ of a reblocked subpatch, at the parent's rate: the parent's block (resampled to
+    /// the subpatch's rate) into the buffer (Pd's vinlet_doprolog).
+    fn vin_prolog(&mut self, ri: usize) {
+        let si = self.chain.rings[ri].step;
+        self.gather(si);
+        let Chain { scratch, rings, .. } = &mut self.chain;
+        let r = &mut rings[ri];
+        let (pn, re_n) = (r.parent_n, r.re_n);
+        let mut w0 = r.write;
+        if w0 >= r.len {
+            let hop = r.hop.min(r.len);
+            for buf in r.bufs.iter_mut() {
+                buf.copy_within(hop..r.len, 0);
+            }
+            w0 = r.len - hop;
+        }
+        for (ch, buf) in r.bufs.iter_mut().enumerate() {
+            let src = &scratch[ch * pn..(ch + 1) * pn];
+            let tmp = &mut r.tmp[..re_n];
+            resample(src, tmp, r.method, &mut r.lin[ch]);
+            for k in 0..re_n {
+                if w0 + k < r.len {
+                    buf[w0 + k] = tmp[k];
+                }
+            }
+        }
+        r.write = w0 + re_n;
+    }
+
+    /// outlet~ of a reblocked subpatch, at the parent's rate: a block out of the buffer
+    /// (zeroing what it takes), resampled to the parent's rate (Pd's voutlet_doepilog).
+    fn vout_epilog(&mut self, ri: usize) {
+        let Chain { steps, outbufs, rings, .. } = &mut self.chain;
+        let r = &mut rings[ri];
+        let step = &steps[r.step];
+        let (pn, re_n) = (r.parent_n, r.re_n);
+        if r.read >= r.len {
+            r.read = 0;
+        }
+        let r0 = r.read;
+        for (ch, buf) in r.bufs.iter_mut().enumerate() {
+            let tmp = &mut r.tmp[..re_n];
+            for k in 0..re_n {
+                let i = (r0 + k) % r.len;
+                tmp[k] = buf[i];
+                buf[i] = 0.0;
+            }
+            let o = step.out_base + ch * pn;
+            if o + pn <= outbufs.len() {
+                resample(tmp, &mut outbufs[o..o + pn], r.method, &mut r.lin[ch]);
+            }
+        }
+        r.read = r0 + re_n;
+    }
+
+    /// A [switch~] that is off was banged: run its subpatch's DSP once (Pd's block_bang).
+    fn switch_bang(&mut self, id: ObjId) {
+        if self.w.dsp_dirty && self.w.dsp_on {
+            self.build_chain();
+        }
+        let Some(st) = self.objs[id].as_ref().and_then(|o| o.block_state()) else { return };
+        let Some(ci) = self.chain.ctxs.iter().position(|c| Rc::ptr_eq(&c.st, &st)) else { return };
+        let body = self.chain.ctxs[ci].body;
+        self.run_ops(body, Some(ci));
     }
 
     // ---------------------------------------------------------------- savestate

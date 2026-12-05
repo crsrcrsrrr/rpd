@@ -145,8 +145,8 @@ impl Gui {
         let mut saved = crate::io::IoSettings::load().unwrap_or_else(|| self.io_settings.clone());
         saved.nout = next;
         match saved.save() {
-            Ok(_) => self.toasts.push((format!("output channels: {} (saved)", next), Instant::now())),
-            Err(x) => self.toasts.push((x, Instant::now())),
+            Ok(_) => self.toasts.push((format!("output channels: {} (saved)", next), Instant::now(), None)),
+            Err(x) => self.toasts.push((x, Instant::now(), None)),
         }
     }
 }

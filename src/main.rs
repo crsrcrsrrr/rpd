@@ -299,12 +299,15 @@ fn setup_gui(o: &Opts, sr: f64, gui: bool) -> (Engine, Option<gui::Gui>) {
     }
     let mut g = None;
     if gui {
+        // set before the patches load, so a loadbang's `pd open` goes to the editor
+        e.w.gui = true;
         match gui::Gui::new(&mut e, &o.patches) {
             Ok(x) => g = Some(x),
             Err(err) => eprintln!("gui: {} -- running without it", err),
         }
     }
     if g.is_none() {
+        e.w.gui = false;
         // RPD_DOCLOAD=1: load through the editor's document model (to test it against Pd)
         let docload = std::env::var_os("RPD_DOCLOAD").is_some();
         for p in &o.patches {
@@ -979,6 +982,12 @@ fn session(o: &Opts, io: &io::IoSettings, dev: Option<Device>, err: Option<Strin
             let (nin, nout, block) = (io.nin, io.nout, 64usize);
             let target_base = ((io.audiobuf / 1000.0) * e.w.sr) as usize * devch;
             let mut inbuf = vec![0.0f32; block * in_devch.max(1)];
+            if in_cons.is_some() {
+                // blocks wait for input, so the output latency is queued up front as silence
+                while prod.slots() > 0 && cap - prod.slots() < target_base + block * devch {
+                    let _ = prod.push(0.0);
+                }
+            }
             let live2 = live.clone();
             let block_ms = block as f64 * 1000.0 / e.w.sr;
             let mut step = move |e: &mut Engine| -> Nap {
@@ -986,11 +995,29 @@ fn session(o: &Opts, io: &io::IoSettings, dev: Option<Device>, err: Option<Strin
                 if e.w.quit || quit.load(Ordering::Relaxed) || limit.map(|l| e.w.time >= l).unwrap_or(false) {
                     return None;
                 }
+                // `pd fast-forward`: compute without transferring audio, as Pd does
+                if e.w.fast_forward > 0.0 {
+                    Midi::pump(&mut midi, e);
+                    e.tick();
+                    e.w.fast_forward -= block_ms;
+                    return Some(Duration::ZERO);
+                }
                 let mut did = false;
-                let target = (target_base + live2.period.load(Ordering::Relaxed)).min(cap - block * devch);
+                let period = live2.period.load(Ordering::Relaxed);
+                let target = (target_base + period).min(cap - block * devch);
+                // with input, a block is computed only once its input has arrived (as Pd's
+                // scheduler does): computing ahead with silence for the missing input, then
+                // dropping what piles up, glitched input passing through (e.g. Tidal over JACK)
+                let in_block = block * in_devch;
+                // more input waiting than the output latency can account for means the two
+                // sides drifted apart (separate devices): drop the surplus then, never otherwise
+                let in_limit = (target / devch.max(1) + 2 * period / devch.max(1) + 4 * block) * in_devch;
                 while cap - prod.slots() < target && prod.slots() >= block * devch {
                     if let Some(ic) = &mut in_cons {
-                        if ic.slots() >= block * in_devch {
+                        while ic.slots() > in_limit {
+                            let _ = ic.pop();
+                        }
+                        if ic.slots() >= in_block {
                             for x in inbuf.iter_mut() {
                                 *x = ic.pop().unwrap_or(0.0);
                             }
@@ -999,12 +1026,12 @@ fn session(o: &Opts, io: &io::IoSettings, dev: Option<Device>, err: Option<Strin
                                     e.w.adc[c * block + i] = inbuf[i * in_devch + c];
                                 }
                             }
+                        } else if cap - prod.slots() >= period.max(block * devch) + block * devch {
+                            // enough output queued: wait for the input rather than invent it
+                            break;
                         } else {
+                            // the output is about to run dry and no input came: silence in
                             e.w.adc.iter_mut().for_each(|x| *x = 0.0);
-                        }
-                        // drop excess input to keep latency bounded
-                        while ic.slots() > block * in_devch * 8 {
-                            let _ = ic.pop();
                         }
                     }
                     Midi::pump(&mut midi, e);
@@ -1026,7 +1053,8 @@ fn session(o: &Opts, io: &io::IoSettings, dev: Option<Device>, err: Option<Strin
                 // the ring is full: come back after about half a block has been played
                 Some(nap_ms(block_ms / 2.0))
             };
-            // fill the ring before the device starts pulling from it (no underruns at startup)
+            // fill the ring before the device starts pulling from it (no underruns at startup);
+            // with input, the rest of the latency is silence, since blocks wait for input
             if step(&mut e).is_none() {
                 return None;
             }
@@ -1055,6 +1083,15 @@ fn session(o: &Opts, io: &io::IoSettings, dev: Option<Device>, err: Option<Strin
                 drain(e, &rx.lock().unwrap_or_else(|p| p.into_inner()));
                 if e.w.quit || quit.load(Ordering::Relaxed) || limit.map(|l| e.w.time >= l).unwrap_or(false) {
                     return None;
+                }
+                if e.w.fast_forward > 0.0 {
+                    // `pd fast-forward`: run ahead, then keep time from here
+                    Midi::pump(&mut midi, e);
+                    e.tick();
+                    e.w.fast_forward -= e.w.block_ms();
+                    start = Instant::now();
+                    t0 = e.w.time;
+                    return Some(Duration::ZERO);
                 }
                 let mut due = t0 + start.elapsed().as_secs_f64() * 1000.0;
                 // more than a second behind (the patch is too heavy for real time): forget the

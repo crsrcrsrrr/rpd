@@ -30,13 +30,20 @@ struct Frame {
 pub fn open_patch(e: &mut Engine, path: &Path, args: &[Atom]) -> Result<CanvasId, String> {
     let path = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(path) };
     let text = std::fs::read_to_string(&path).map_err(|err| format!("{}: {}", path.display(), err))?;
+    open_text(e, &path, &text, args)
+}
+
+/// Load patch `text` as a top-level patch named after `path` (which need not exist yet:
+/// `pd menunew` makes an empty one this way).
+pub fn open_text(e: &mut Engine, path: &Path, text: &str, args: &[Atom]) -> Result<CanvasId, String> {
+    let path = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(path) };
     let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let d0 = e.w.dollar0();
     let canvas = e.new_canvas(None, dir.clone(), &name, d0, false);
     let mut a = vec![Atom::F(d0)];
     a.extend_from_slice(args);
-    load(e, canvas, &text, a, vec![], 0)?;
+    load(e, canvas, text, a, vec![], 0)?;
     if !e.w.no_loadbang {
         e.loadbang(canvas);
     }

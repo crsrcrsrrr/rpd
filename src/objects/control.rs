@@ -1,7 +1,7 @@
 //! Basic control objects.
 
 use super::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 pub fn register(r: &mut HashMap<&'static str, Ctor>) {
@@ -36,13 +36,13 @@ pub fn register(r: &mut HashMap<&'static str, Ctor>) {
     r.insert("random", |a, _| ok(Random { range: argf(a, 0, 1.0), state: 0 }));
     r.insert("inlet", |_, _| ok(Inlet));
     r.insert("outlet", |_, _| ok(Outlet));
-    r.insert("inlet~", |_, _| ok(InletSig));
-    r.insert("outlet~", |_, _| ok(OutletSig));
+    r.insert("inlet~", |a, _| ok(InletSig { method: resample_method(a) }));
+    r.insert("outlet~", |a, _| ok(OutletSig { method: resample_method(a) }));
     r.insert("declare", |_, _| ok(Nop(0, 0)));
     r.insert("namecanvas", |_, _| ok(Nop(0, 0)));
     r.insert("pdcontrol", |_, cx| ok(PdControl { dir: cx.dir.to_string_lossy().to_string(), args: vec![] }));
-    r.insert("block~", |_, _| ok(Switch { on: true, is_switch: false }));
-    r.insert("switch~", |_, _| ok(Switch { on: false, is_switch: true }));
+    r.insert("block~", |a, cx| ok(Switch::new(a, false, cx.w)));
+    r.insert("switch~", |a, cx| ok(Switch::new(a, true, cx.w)));
     r.insert("realtime", |_, _| ok(Realtime { start: std::time::Instant::now() }));
     r.insert("cputime", |_, _| ok(Realtime { start: std::time::Instant::now() }));
     r.insert("makenote", MakeNote::new);
@@ -931,8 +931,30 @@ impl Obj for Outlet {
     }
 }
 /// [inlet~]: signal passes through; non-float messages go out the right outlet.
-pub struct InletSig;
+/// Up/downsampling method of an inlet~ / outlet~ in a resampled subpatch (Pd's
+/// symbol2resamplemethod): 0 pad, 1 hold, 2 linear; -1 the default.
+fn resample_method(a: &[Atom]) -> i32 {
+    let mut m = -1;
+    for x in a {
+        if let Atom::S(s) = x {
+            match &**s {
+                "hold" => m = 1,
+                "lin" | "linear" => m = 2,
+                "pad" => m = 0,
+                _ => {}
+            }
+        }
+    }
+    m
+}
+
+pub struct InletSig {
+    pub method: i32,
+}
 impl Obj for InletSig {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
     fn mc(&self) -> Mc {
         Mc::Wrap
     }
@@ -955,8 +977,13 @@ impl Obj for InletSig {
         outs.copy_from_slice(ins);
     }
 }
-pub struct OutletSig;
+pub struct OutletSig {
+    pub method: i32,
+}
 impl Obj for OutletSig {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
     fn mc(&self) -> Mc {
         Mc::Wrap
     }
@@ -1002,9 +1029,17 @@ impl Obj for PdControl {
 }
 
 /// [switch~] / [block~].  Only on/off switching is supported; block sizes other than 64 are not.
+/// [block~] / [switch~]: the block size, overlap, resampling and on/off of its canvas.
+/// The engine reads and steps the shared state (Pd's t_block) as it runs the canvas.
 struct Switch {
-    on: bool,
-    is_switch: bool,
+    st: Rc<RefCell<BlockState>>,
+}
+impl Switch {
+    fn new(a: &[Atom], switched: bool, w: &mut World) -> Switch {
+        let mut st = BlockState { switched, on: !switched, period: 1, frequency: 1, ..Default::default() };
+        st.set(argf(a, 0, 0.0), argf(a, 1, 0.0), argf(a, 2, 0.0), argf(a, 3, 0.0), w);
+        Switch { st: Rc::new(RefCell::new(st)) }
+    }
 }
 impl Obj for Switch {
     fn ninlets(&self) -> usize {
@@ -1013,19 +1048,37 @@ impl Obj for Switch {
     fn noutlets(&self) -> usize {
         0
     }
-    fn msg(&mut self, _: usize, m: &Msg, _: &mut Cx) {
-        if self.is_switch {
-            if let Some(f) = m.as_float() {
-                self.on = f != 0.0;
+    fn msg(&mut self, _: usize, m: &Msg, cx: &mut Cx) {
+        let mut st = self.st.borrow_mut();
+        if m.is("set") {
+            st.set(m.arg_f(0), m.arg_f(1), m.arg_f(2), m.arg_f(3), cx.w);
+            cx.w.dsp_dirty = true;
+        } else if m.is_bang() {
+            // switch~ off: run the subpatch's DSP once now
+            if st.switched && !st.on && cx.w.dsp_on {
+                cx.w.switch_bang.push(cx.me);
+            } else if !st.switched {
+                cx.error("[block~]: bang has no effect");
+            } else if st.on {
+                cx.error("[switch~]: bang has no effect at on-state");
+            } else {
+                cx.error("[switch~]: bang has no effect if DSP is off");
             }
+        } else if let Some(f) = m.as_float() {
+            if st.switched {
+                let was = st.on;
+                st.on = f != 0.0;
+                // back in step with the inlet prolog and outlet epilog
+                if !was && st.reblock {
+                    st.phase = (cx.w.dsp_phase as i64) & (st.period - 1);
+                }
+            }
+        } else {
+            cx.error(&format!("{}: no method for '{}'", if st.switched { "switch~" } else { "block~" }, m.sel));
         }
     }
-    fn switch_state(&self) -> Option<bool> {
-        if self.is_switch {
-            Some(self.on)
-        } else {
-            None
-        }
+    fn block_state(&self) -> Option<Rc<RefCell<BlockState>>> {
+        Some(self.st.clone())
     }
 }
 

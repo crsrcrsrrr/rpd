@@ -56,8 +56,14 @@ const COLUMNS: [&[Section]; 3] = [
         (
             "VIEW",
             &[
+                ("Ctrl+Shift+\\", "focus [term] (again: the next)"),
+                ("Shift+Up / Down", "page up / down in a [term]"),
+                ("Ctrl+Shift+= / -", "[term] font size"),
+                ("t box / click [text]", "edit contents in the text dock"),
+                ("Ctrl+S in text dock", "apply edits (Esc closes)"),
                 ("Ctrl+= / -", "zoom in / out"),
                 ("wheel", "scroll (Shift: sideways)"),
+                ("Ctrl+drag / middle drag", "move the view (on empty canvas)"),
                 ("Ctrl+M", "minimap"),
                 ("Ctrl+K", "dac~ scope"),
                 ("Ctrl+R", "console"),
@@ -91,7 +97,7 @@ const COLUMNS: [&[Section]; 3] = [
         ("GEM", &[("v box", "live view of a Gem object"), ("d box", "dock [gemwin] in the editor"), ("window", "(in the pane) undock it")]),
         (
             "RUN MODE",
-            &[("click", "messages, bangs, toggles"), ("drag", "numbers and sliders"), ("click a number", "type a value + Enter"), ("drag an array", "draw into it")],
+            &[("click", "messages, bangs, toggles"), ("drag", "numbers and sliders (relative; Shift: fine)"), ("Ctrl over a slider", "arrow at its value"), ("click a number", "type a value + Enter"), ("drag an array", "draw into it"), ("click a red error", "go to the object it came from")],
         ),
     ],
 ];

@@ -334,7 +334,10 @@ impl Gui {
 
     /// After an input event: record the patch if it changed since the head node.
     pub(super) fn hist_check(&mut self) {
-        if self.te.is_some() || self.atom_type.is_some() || !matches!(self.drag, Drag::None) {
+        // a box whose text is active but not typed into yet doesn't hold anything back
+        // (one click activates it, as in Pd, and a move just before must still be recorded)
+        let typing = self.te.as_ref().is_some_and(|t| self.cv().boxes.get(t.idx).map_or(true, |b| t.text.iter().collect::<String>() != b.text));
+        if typing || self.atom_type.as_ref().is_some_and(|t| t.active || !t.buf.is_empty()) || !matches!(self.drag, Drag::None) {
             return;
         }
         let text = self.snapshot();

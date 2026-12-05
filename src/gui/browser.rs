@@ -600,7 +600,7 @@ impl Gui {
                     }
                     Err(x) => {
                         self.files.playing = None;
-                        self.toasts.push((x, Instant::now()));
+                        self.toasts.push((x, Instant::now(), None));
                     }
                 }
             }
@@ -617,11 +617,11 @@ impl Gui {
             self.files.jobs.remove(k);
             match r {
                 Ok(p) => {
-                    self.toasts.push((format!("converted: {}", p.display()), Instant::now()));
+                    self.toasts.push((format!("converted: {}", p.display()), Instant::now(), None));
                     self.files.made = Some(p);
                     self.files.refresh();
                 }
-                Err(x) => self.toasts.push((x, Instant::now())),
+                Err(x) => self.toasts.push((x, Instant::now(), None)),
             }
         }
     }
@@ -630,7 +630,7 @@ impl Gui {
     fn play_wave(&mut self, e: &mut Engine, frac: f64) {
         let Some(w) = &self.files.wave else { return };
         if !self.io_status.audio {
-            self.toasts.push(("no audio running: nothing to play on".into(), Instant::now()));
+            self.toasts.push(("no audio running: nothing to play on".into(), Instant::now(), None));
         }
         let step = w.sr as f64 / e.w.sr;
         let pos = (frac.clamp(0.0, 1.0) * w.frames as f64).floor();
@@ -780,7 +780,7 @@ impl Gui {
         let local = self.docs[self.cur].path.parent().map(|p| p.to_path_buf());
         match super::help::find(name, local.as_deref()) {
             Some(p) => self.open(e, &p),
-            None => self.toasts.push((format!("no help for '{}' (is Pd installed? set RPD_PD_DIR)", name), Instant::now())),
+            None => self.toasts.push((format!("no help for '{}' (is Pd installed? set RPD_PD_DIR)", name), Instant::now(), None)),
         }
     }
 

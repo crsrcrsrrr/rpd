@@ -71,11 +71,39 @@ fn resolve(dir: &Path, f: &str) -> PathBuf {
     }
 }
 
-fn read_file(path: &Path, cr: bool) -> Result<Vec<Atom>, String> {
-    let s = std::fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
-    let s = if cr { s.lines().map(|l| format!("{};", l)).collect::<Vec<_>>().join("\n") } else { s };
-    Ok(parse_text(&s)
-        .into_iter()
+/// A text's contents as Pd's text window shows them: one `;`-terminated message per line,
+/// atoms separated by spaces, `,` and `;` right after the atom before them.
+pub fn buf_lines(t: &[Atom]) -> Vec<String> {
+    let mut lines = vec![];
+    let mut cur = String::new();
+    for a in t {
+        match a {
+            Atom::S(s) if &**s == ";" => {
+                cur.push(';');
+                lines.push(std::mem::take(&mut cur));
+            }
+            Atom::S(s) if &**s == "," => cur.push(','),
+            _ => {
+                if !cur.is_empty() {
+                    cur.push(' ');
+                }
+                cur.push_str(&a.to_string());
+            }
+        }
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+/// Text typed in the editor -> a text's atoms (newlines are just spaces, as in Pd).
+pub fn parse_buf(s: &str) -> Vec<Atom> {
+    to_atoms(parse_text(s))
+}
+
+fn to_atoms(v: Vec<TAtom>) -> Vec<Atom> {
+    v.into_iter()
         .map(|a| match a {
             TAtom::F(f) => Atom::F(f),
             TAtom::S(s) => Atom::S(s),
@@ -84,7 +112,13 @@ fn read_file(path: &Path, cr: bool) -> Result<Vec<Atom>, String> {
             TAtom::Dollar(n) => Atom::S(sym(&format!("${}", n))),
             TAtom::DollSym(s) => Atom::S(s),
         })
-        .collect())
+        .collect()
+}
+
+fn read_file(path: &Path, cr: bool) -> Result<Vec<Atom>, String> {
+    let s = std::fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+    let s = if cr { s.lines().map(|l| format!("{};", l)).collect::<Vec<_>>().join("\n") } else { s };
+    Ok(to_atoms(parse_text(&s)))
 }
 
 fn write_file(path: &Path, t: &[Atom], cr: bool) -> Result<(), String> {
@@ -133,7 +167,9 @@ fn text_method(t: &Text, dir: &Path, m: &Msg, cx: &mut Cx) -> bool {
                 }
             }
         }
-        "click" | "close" => {}
+        // Pd opens / closes its text editor window; rpd's editor shows it in the text dock
+        "click" => cx.w.text_edit.push((cx.me, true)),
+        "close" => cx.w.text_edit.push((cx.me, false)),
         _ => return false,
     }
     true
@@ -144,6 +180,9 @@ struct TextDefine {
     dir: PathBuf,
 }
 impl Obj for TextDefine {
+    fn text_buf(&self) -> Option<Text> {
+        Some(self.t.clone())
+    }
     fn ninlets(&self) -> usize {
         1
     }
@@ -408,6 +447,9 @@ impl QList {
     }
 }
 impl Obj for QList {
+    fn text_buf(&self) -> Option<Text> {
+        Some(self.t.clone())
+    }
     fn ninlets(&self) -> usize {
         1
     }
@@ -465,6 +507,9 @@ struct TextFile {
     dir: PathBuf,
 }
 impl Obj for TextFile {
+    fn text_buf(&self) -> Option<Text> {
+        Some(self.t.clone())
+    }
     fn ninlets(&self) -> usize {
         1
     }

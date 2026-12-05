@@ -396,6 +396,11 @@ impl Obj for Iem {
             _ => {}
         }
         match &*m.sel {
+            // the editor: a number typed into [nbx] (Pd doesn't clip it, compatibility >= 0.53)
+            "__typed" => {
+                self.val = m.arg_f(0);
+                self.output(cx);
+            }
             "bang" => {
                 if self.kind == IemKind::Tgl {
                     self.val = if self.val != 0.0 { 0.0 } else { self.nonzero };

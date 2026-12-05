@@ -18,6 +18,8 @@ mod afile;
 mod popup;
 mod patching;
 mod term;
+mod textdock;
+mod clock;
 mod helpview;
 
 use crate::atom::*;
@@ -57,7 +59,7 @@ const IOH: i32 = 3;
 const SNAP_R: i32 = 28;
 const FRAME: Duration = Duration::from_millis(16);
 /// how long a cord glows after carrying a message
-const FLASH: Duration = Duration::from_millis(250);
+const FLASH: Duration = Duration::from_millis(100);
 /// a slider's number: shown this long after a change, then fading out over SLIDER_FADE
 const SLIDER_SHOW: Duration = Duration::from_millis(1000);
 const SLIDER_FADE: Duration = Duration::from_millis(400);
@@ -159,7 +161,7 @@ enum Drag {
     Move { last: (i32, i32) },
     Rubber { a: (i32, i32), b: (i32, i32) },
     Connect { src: usize, outlet: usize, to: (i32, i32) },
-    Value { idx: usize, y0: i32, v0: f32, moved: bool, kind: VKind },
+    Value { idx: usize, y0: i32, v0: f32, kind: VKind },
     Draw { idx: usize, last: (i32, i32) },
     Pan { last: (i32, i32) },
     /// dragging on the minimap
@@ -280,7 +282,9 @@ pub struct Gui {
     tc: TextureCreator<WindowContext>,
     tex: Texture,
     pump: sdl2::EventPump,
-    cursors: Vec<Cursor>,
+    cursors: Vec<Option<Cursor>>,
+    /// the cursor last asked for (the script's `cursor` prints it; offscreen has no cursors)
+    cursor_want: usize,
     cursor: usize,
     fb: Fb,
     font: Font,
@@ -298,10 +302,15 @@ pub struct Gui {
     help: bool,
     /// F1 overlay tab: 0 shortcuts, 1 about
     help_tab: u8,
-    console: Vec<String>,
+    /// console lines, with the object an error came from
+    console: Vec<(String, Option<ObjId>)>,
+    /// objects that raised an error, and when (their outline flashes red)
+    err_seen: HashMap<ObjId, Instant>,
+    /// where each popup was drawn, and its object (a click goes to it)
+    toast_hits: Vec<((i32, i32, i32, i32), ObjId)>,
     show_console: bool,
     /// recent console lines shown as popups at the bottom right
-    toasts: Vec<(String, Instant)>,
+    toasts: Vec<(String, Instant, Option<ObjId>)>,
     /// inspector panel open; the field being edited (row, text)
     insp: bool,
     insp_edit: Option<(usize, String)>,
@@ -318,13 +327,24 @@ pub struct Gui {
     /// sliders: last value seen and when it changed (its number shows for a second, then fades)
     slider_seen: HashMap<ObjId, (f32, Instant)>,
     msg_flash: HashMap<ObjId, Instant>,
-    atom_type: Option<(usize, String)>,
+    /// the atom / [nbx] that has the keys after a run-mode click (Pd's glist_grab)
+    atom_type: Option<AtomType>,
+    /// the grab the current click took away (an [nbx] clicked again leaves typing mode)
+    prev_grab: Option<AtomType>,
+    /// the canvas draw_canvas is drawing (only compared with, never dereferenced)
+    drawn_canvas: *const CanvasD,
     autopatch: Option<usize>,
     /// [term] shells, by object; the one keys go to; the one shown in the split pane
     terms: HashMap<ObjId, term::TermView>,
+    /// the terminals' font size in px (Ctrl+Shift+= / -; gui.conf "termfont")
+    term_px: f32,
+    /// [term]s already started once (an exited shell waits for a click; a failed start isn't retried)
+    term_started: std::collections::HashSet<ObjId>,
     term_focus: Option<ObjId>,
     /// the focus came from the pointer resting on the terminal (it leaves with it)
-    term_hovered: bool,
+    /// the terminal the pointer was last over (Some(None): none); focus is given only on
+    /// entering one
+    term_hovered: Option<Option<ObjId>>,
     split_term: Option<ObjId>,
     /// where the split panes meet, as a fraction of the patch area; gui.conf "splitfrac"
     split_frac: f32,
@@ -348,6 +368,20 @@ pub struct Gui {
     thumb_seq: u64,
     /// [gemwin] docked: its frames show in a pane at the right (see draw_dock)
     gem_dock: bool,
+    /// the slider under the pointer while Ctrl is held: it shows an arrow at its mark
+    ctrl_slider: Option<ObjId>,
+    /// the pointer is the faded arrow (Ctrl over a slider)
+    cursor_hidden: bool,
+    /// the text dock (editor for a [text define] / [qlist] / [textfile])
+    tdock: Option<textdock::TextDock>,
+    /// the calendar under the date / time
+    cal: clock::Cal,
+    battery: Option<clock::Battery>,
+    bat_polled: Option<Instant>,
+    /// low-battery warnings given (1 low, 2 critical) while on battery
+    bat_warned: u8,
+    /// the top bar's battery / date / time region (x0, x1)
+    info_x: Option<(i32, i32)>,
     dock_px: Option<(usize, usize, Vec<u32>)>,
     dock_seq: u64,
     /// mouse button held in the dock pane (for gemmouse up / drag)
@@ -609,11 +643,25 @@ impl Gui {
         let tex = tc.create_texture_streaming(PixelFormatEnum::ARGB8888, w, h).map_err(|e| e.to_string())?;
         let pump = sdl.event_pump()?;
         video.text_input().start();
-        let cursors = [SystemCursor::Arrow, SystemCursor::Hand, SystemCursor::Crosshair, SystemCursor::SizeAll]
+        // by index (see CUR_*); a cursor the system can't make is None and leaves the last one
+        let mut cursors: Vec<Option<Cursor>> = [SystemCursor::Arrow, SystemCursor::Hand, SystemCursor::Crosshair, SystemCursor::SizeAll, SystemCursor::SizeWE]
             .iter()
-            .filter_map(|c| Cursor::from_system(*c).ok())
+            .map(|c| Cursor::from_system(*c).ok())
             .collect();
-        let font = Font::load()?;
+        cursors.push(bitmap_cursor(|x, y| {
+            // CUR_CIRCLE: a ring (Pd's "circle" over inlets and outlets)
+            let d = (((x - 7.5) * (x - 7.5) + (y - 7.5) * (y - 7.5)) as f32).sqrt();
+            (3.6..=5.6).contains(&d)
+        }));
+        cursors.push(bitmap_cursor(|x, y| {
+            // CUR_X: an X (Pd's "X_cursor" over cords)
+            ((x - y).abs() <= 0.8 || (x + y - 15.0).abs() <= 0.8) && (2.0..=13.0).contains(&x)
+        }));
+        // CUR_DIAG: resizing from a bottom-right corner ([term]'s grip)
+        cursors.push(Cursor::from_system(SystemCursor::SizeNWSE).ok());
+        // CUR_GHOST: a half-transparent arrow (Ctrl over a slider, which shows its own arrow)
+        cursors.push(ghost_arrow());
+        let font = Font::load(Self::conf_get("font").as_deref() == Some("dejavu"))?;
         let mut g = Gui {
             _sdl: sdl,
             video,
@@ -622,6 +670,7 @@ impl Gui {
             tex,
             pump,
             cursors,
+            cursor_want: 0,
             cursor: 0,
             fb: Fb::new(w as i32, h as i32),
             font,
@@ -639,6 +688,8 @@ impl Gui {
             help: false,
             help_tab: 0,
             console: vec![],
+            err_seen: HashMap::new(),
+            toast_hits: vec![],
             show_console: false,
             toasts: vec![],
             insp: false,
@@ -653,11 +704,15 @@ impl Gui {
             slider_seen: HashMap::new(),
             msg_flash: HashMap::new(),
             atom_type: None,
+            prev_grab: None,
+            drawn_canvas: std::ptr::null(),
             autopatch: None,
             insert_into: None,
             terms: HashMap::new(),
+            term_px: Self::conf_get("termfont").and_then(|v| v.parse().ok()).filter(|v: &f32| (6.0..=40.0).contains(v)).unwrap_or(term::TERM_PX),
+            term_started: Default::default(),
             term_focus: None,
-            term_hovered: false,
+            term_hovered: None,
             split_term: None,
             split_frac: Self::conf_get("splitfrac").and_then(|v| v.parse().ok()).filter(|f: &f32| (0.1..=0.9).contains(f)).unwrap_or(0.5),
             insert_hover: None,
@@ -670,6 +725,14 @@ impl Gui {
             thumbs: HashMap::new(),
             thumb_seq: 0,
             gem_dock: false,
+            ctrl_slider: None,
+            cursor_hidden: false,
+            tdock: None,
+            cal: Default::default(),
+            battery: None,
+            bat_polled: None,
+            bat_warned: 0,
+            info_x: None,
             dock_px: None,
             dock_seq: 0,
             dock_btn: false,
@@ -756,6 +819,11 @@ impl Gui {
     fn new_doc(&mut self, e: &mut Engine) {
         self.untitled_n += 1;
         let path = std::env::current_dir().unwrap_or_default().join(format!("Untitled-{}.pd", self.untitled_n));
+        self.new_doc_at(e, path);
+    }
+
+    /// A new, empty patch to be saved as `path`.
+    fn new_doc_at(&mut self, e: &mut Engine, path: PathBuf) {
         let mut root = CanvasD::new_root();
         start_root(e, &mut root, &path);
         instantiate(e, &mut root, 0);
@@ -990,7 +1058,7 @@ impl Gui {
 
     /// Width of the docked Gem pane at the right (0 when there's none).
     fn dock_w(&self) -> i32 {
-        if self.gem_dock {
+        if self.gem_dock || self.tdock.is_some() {
             ((self.fb.w - self.base_left()) * 2 / 5).max(160)
         } else {
             0
@@ -1005,7 +1073,10 @@ impl Gui {
     /// The dock pane: (x, y, w, h), header included.
     fn dock_rect(&self) -> (i32, i32, i32, i32) {
         let top = self.top();
-        (self.area_right(), top, self.dock_w(), self.fb.h - top - self.con_h())
+        let h = self.fb.h - top - self.con_h();
+        // the text dock takes the lower half when both are there
+        let h = if self.tdock.is_some() { h / 2 } else { h };
+        (self.area_right(), top, self.dock_w(), h)
     }
 
     /// Where the docked frame is drawn: the pane below its header.
@@ -1218,6 +1289,7 @@ impl Gui {
             let sel = std::mem::take(&mut self.sel);
             let sel_conn = self.sel_conn.take();
             let te = self.te.take();
+            let grab = self.atom_type.take();
             let drag = std::mem::replace(&mut self.drag, Drag::None);
             let hover = self.hover.take();
             std::mem::swap(&mut self.docs[self.cur].view, &mut self.other_view);
@@ -1228,6 +1300,7 @@ impl Gui {
             self.sel = sel;
             self.sel_conn = sel_conn;
             self.te = te;
+            self.atom_type = grab;
             self.drag = drag;
             self.hover = hover;
         }
@@ -1267,7 +1340,8 @@ impl Gui {
             }
             Kind::Array | Kind::Raw => return None,
             Kind::Obj if self.te.as_ref().map(|t| t.idx != i).unwrap_or(true) && afile::of(e, b).is_some() => afile::size(afile::of(e, b).unwrap()),
-            Kind::Obj if self.te.as_ref().map(|t| t.idx != i).unwrap_or(true) && term::is_term(b) && b.inst.ok => term::size(b),
+            // a [term] shown in the split pane is an ordinary object box in the patch
+            Kind::Obj if self.te.as_ref().map(|t| t.idx != i).unwrap_or(true) && term::is_term(b) && b.inst.ok && !self.term_in_pane(b) => term::size(b, self.term_px),
             Kind::Float | Kind::Symbol | Kind::List => (atom_width(b) * CW + 4, LH + 3),
             Kind::Sub if !b.text.starts_with("pd") => {
                 let co = b.sub.as_ref().and_then(|s| s.coords());
@@ -1382,6 +1456,30 @@ impl Gui {
         None
     }
 
+    /// The inlet under `p` (on a box's top edge, a few pixels either way), for the cursor.
+    fn hit_inlet(&self, c: &CanvasD, p: (i32, i32), e: &Engine) -> Option<(usize, usize)> {
+        const IN_DOWN: i32 = 4;
+        const IN_ABOVE: i32 = 2;
+        const IN_SIDE: i32 = 2;
+        for i in (0..c.boxes.len()).rev() {
+            let Some(g) = self.geo(c, i, e) else { continue };
+            if g.nin == 0 || p.0 < g.x - IN_SIDE || p.0 >= g.x + g.w + IN_SIDE || p.1 < g.y - IN_ABOVE || p.1 >= g.y + IN_DOWN.min(g.h / 2) {
+                if g.contains(p) {
+                    return None;
+                }
+                continue;
+            }
+            let k = (0..g.nin).min_by_key(|&k| (g.io_x(k, g.nin) + IOW / 2 - p.0).abs())?;
+            if (g.io_x(k, g.nin) + IOW / 2 - p.0).abs() <= IOW / 2 + IN_SIDE {
+                return Some((i, k));
+            }
+            if g.contains(p) {
+                return None;
+            }
+        }
+        None
+    }
+
     fn cord_pts(&self, c: &CanvasD, cn: Conn, e: &Engine) -> Option<((i32, i32), (i32, i32))> {
         let ga = self.geo(c, cn.0, e)?;
         let gb = self.geo(c, cn.2, e)?;
@@ -1471,6 +1569,19 @@ impl Gui {
 
     /// Handle events and redraw when due.  false once the user has quit.
     pub fn frame(&mut self, e: &mut Engine) -> bool {
+        // `pd open` / `pd menunew` / `pd audio-properties` from the patch
+        for (p, new) in std::mem::take(&mut e.w.gui_open) {
+            if new {
+                self.new_doc_at(e, p);
+            } else {
+                self.open(e, &p);
+            }
+        }
+        if e.w.gui_request.take().as_deref() == Some("io") && !self.io.open {
+            self.io_toggle();
+        }
+        self.tdock_poll(e);
+        self.clock_poll();
         let mut evs: Vec<Event> = std::mem::take(&mut self.waited);
         evs.extend(self.pump.poll_iter());
         evs.retain(|ev| !self.gem.take_event(ev));
@@ -1533,7 +1644,12 @@ impl Gui {
         if !fresh.is_empty() {
             let now = Instant::now();
             let skip = fresh.len().saturating_sub(TOAST_MAX);
-            self.toasts.extend(fresh.iter().skip(skip).map(|l| (l.clone(), now)));
+            self.toasts.extend(fresh.iter().skip(skip).map(|l| (l.0.clone(), now, l.1)));
+            for (l, src) in &fresh {
+                if let (Some(id), true) = (src, l.starts_with("error")) {
+                    self.err_seen.insert(*id, now);
+                }
+            }
             let n = self.toasts.len();
             if n > TOAST_MAX {
                 self.toasts.drain(..n - TOAST_MAX);
@@ -1541,6 +1657,7 @@ impl Gui {
             self.console.append(&mut fresh);
         }
         self.toasts.retain(|t| t.1.elapsed() < TOAST_LIFE);
+        self.err_seen.retain(|_, t| t.elapsed() < ERR_FLASH);
         if self.console.len() > 1000 {
             self.console.drain(..self.console.len() - 1000);
         }
@@ -1586,7 +1703,7 @@ impl Gui {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         e.w.dsp_on.hash(&mut h);
-        (self.bar, self.grid, self.routing).hash(&mut h);
+        (self.bar, self.grid, self.routing, self.term_px.to_bits()).hash(&mut h);
         if self.mouse.1 < self.top() {
             self.mouse.hash(&mut h);
         }
@@ -1604,6 +1721,8 @@ impl Gui {
         if e.w.preview.is_some() || self.files.busy() {
             self.anim_tick().hash(&mut h);
         }
+        // the box with the keys and what's typed into it
+        self.atom_type.hash(&mut h);
         // glowing cords fade frame by frame
         if !self.flashes.is_empty() {
             self.anim_tick().hash(&mut h);
@@ -1623,11 +1742,17 @@ impl Gui {
         if self.ctl.on {
             self.ctl_sig(e).hash(&mut h);
         }
-        if self.cv().boxes.iter().any(|b| matches!(b.kind, Kind::Obj | Kind::Sub) && !b.inst.ok && !b.text.is_empty()) {
+        if self.cv().boxes.iter().any(|b| matches!(b.kind, Kind::Obj | Kind::Sub) && (!b.inst.ok || b.text.trim().is_empty())) {
             // broken boxes' dashes march
             (self.t0.elapsed().as_millis() / MARCH_MS).hash(&mut h);
         }
         self.console.len().hash(&mut h);
+        self.tdock_hash(&mut h);
+        self.clock_sig().hash(&mut h);
+        self.ctrl_slider.hash(&mut h);
+        if !self.err_seen.is_empty() {
+            self.anim_tick().hash(&mut h);
+        }
         self.hover_ready().hash(&mut h);
         self.cord_hover_sig(e).hash(&mut h);
         if self.io.open {
@@ -1711,6 +1836,8 @@ impl Gui {
                 self.shift = false;
             }
             "type" => self.text_input(e, rest),
+            // which pointer cursor is showing (0 arrow, 1 hand, 2 crosshair, 3 move, 4 left-right)
+            "cursor" => eprintln!("cursor {}", self.cursor_want),
             // `sdl ctrl+1`: push the events a real keypress makes (KeyDown + TextInput)
             // through SDL's queue with the modifier held; `sdlmods` releases it
             "sdl" => {
@@ -1739,6 +1866,12 @@ impl Gui {
                 }
             }
             "sdlmods" => unsafe { sdl2::sys::SDL_SetModState(sdl2::sys::SDL_Keymod::KMOD_NONE) },
+            // `ctrl on|off`: hold Ctrl (for hover effects)
+            "ctrl" => {
+                let m = if rest.trim() == "on" { sdl2::sys::SDL_Keymod::KMOD_LCTRL } else { sdl2::sys::SDL_Keymod::KMOD_NONE };
+                unsafe { sdl2::sys::SDL_SetModState(m) };
+                self.update_ctrl_slider(e);
+            }
             "click" | "ctrlclick" | "dclick" | "shiftclick" => {
                 let p = (at(0), at(1));
                 self.motion(e, p);
@@ -1747,10 +1880,10 @@ impl Gui {
                 self.up(e, p);
                 self.shift = false;
             }
-            "drag" => {
+            "drag" | "ctrldrag" => {
                 let (a, b) = ((at(0), at(1)), (at(2), at(3)));
                 self.motion(e, a);
-                self.down(e, a, 1, false);
+                self.down(e, a, 1, cmd == "ctrldrag");
                 self.motion(e, ((a.0 + b.0) / 2, (a.1 + b.1) / 2));
                 self.motion(e, b);
                 self.up(e, b);
@@ -1837,6 +1970,8 @@ impl Gui {
                 self.hist_pend = true;
             }
             Event::MouseWheel { y, .. } if self.in_io(self.mouse) => self.io.wheel(-y),
+            Event::MouseWheel { y, .. } if self.in_tdock(self.mouse) => self.tdock_wheel(-y),
+            Event::MouseWheel { y, .. } if self.cal.open && Self::in_rect(self.mouse, self.cal.rect) => self.cal_wheel(-y),
             Event::MouseWheel { y, .. } if self.in_history(self.mouse) => self.history_wheel(-y),
             Event::MouseWheel { y, .. } if self.in_browser(self.mouse) => self.browser_wheel(-y),
             Event::MouseWheel { y, .. } if self.term_under(e, self.mouse).is_some() => {
@@ -1860,6 +1995,9 @@ impl Gui {
                     self.text_input(e, &text);
                 }
             }
+            Event::KeyDown { keycode: Some(Keycode::LCtrl | Keycode::RCtrl), .. } | Event::KeyUp { keycode: Some(Keycode::LCtrl | Keycode::RCtrl), .. } => {
+                self.update_ctrl_slider(e);
+            }
             Event::KeyDown { keycode: Some(k), keymod, .. } => {
                 self.key(e, k, keymod);
                 self.hist_pend = true;
@@ -1868,15 +2006,101 @@ impl Gui {
         }
     }
 
+    /// Ctrl held over a [hsl] / [vsl]: the pointer becomes an arrow drawn at the slider's
+    /// mark (left of a vertical slider, above a horizontal one).  The arrow stays on that
+    /// slider until Ctrl is released; the pointer is faded to half opacity while over it.
+    fn update_ctrl_slider(&mut self, e: &Engine) {
+        let km = Mod::from_bits_truncate(self.mod_state());
+        let ctrl = km.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD | Mod::LGUIMOD | Mod::RGUIMOD);
+        let mut over = None;
+        if ctrl && self.in_canvas(self.mouse) {
+            let p = self.to_patch(self.mouse);
+            let c = self.cv();
+            if let Some(i) = self.hit_box(c, p, e) {
+                let b = &c.boxes[i];
+                if iem_args(b).is_some_and(|(n, _)| n == "hsl" || n == "vsl") {
+                    over = b.inst.main;
+                }
+            }
+        }
+        let want = if !ctrl { None } else { self.ctrl_slider.or(over) };
+        let hide = want.is_some() && (over == want || matches!(self.drag, Drag::Value { .. }));
+        if want != self.ctrl_slider {
+            self.ctrl_slider = want;
+            self.dirty = true;
+        }
+        if hide != self.cursor_hidden {
+            // over the slider the pointer fades to half opacity (the arrow at the mark leads)
+            self.cursor_hidden = hide;
+            self.set_cursor(CUR_ARROW);
+        }
+    }
+
+    /// The object of the error line / popup at window point `m`.
+    fn error_at(&self, m: (i32, i32)) -> Option<ObjId> {
+        if self.show_console {
+            let ch = self.con_h();
+            let h = self.fb.h;
+            if m.1 >= h - ch + 4 {
+                let k = ((m.1 - (h - ch + 4)) / LH) as usize;
+                let first = self.console.len().saturating_sub(CON_LINES as usize);
+                let (l, src) = self.console.get(first + k)?;
+                return src.filter(|_| l.starts_with("error"));
+            }
+            return None;
+        }
+        self.toast_hits.iter().find(|(r, _)| Self::in_rect(m, *r)).map(|x| x.1)
+    }
+
+    /// Show object `id`: open its patch and subpatch, scroll it into view, select it.
+    pub(super) fn reveal_obj(&mut self, e: &mut Engine, id: ObjId) {
+        let mut found = None;
+        for (d, doc) in self.docs.iter().enumerate() {
+            let mut path = vec![];
+            if let Some(i) = find_obj(&doc.root, id, &mut path) {
+                found = Some((d, path, i));
+                break;
+            }
+        }
+        let Some((d, path, i)) = found else {
+            self.toasts.push(("that object is gone".into(), Instant::now(), None));
+            return;
+        };
+        if d != self.cur {
+            self.switch(d);
+        }
+        self.finish_edit(e);
+        self.docs[d].view = path;
+        self.reset_view_state();
+        self.sel = vec![i];
+        self.err_seen.insert(id, Instant::now());
+        // scroll so the box is in the middle, unless it is in view already
+        let Some(g) = self.geo(self.cv(), i, e) else { return };
+        let vw = (self.pane_right() - self.left()) / self.z;
+        let vh = (self.fb.h - self.top() - self.con_h()) / self.z;
+        let c = cvm(&mut self.docs, self.cur);
+        let (sx, sy) = c.scroll;
+        let inside = g.x >= sx && g.y >= sy && g.x + g.w <= sx + vw && g.y + g.h <= sy + vh;
+        if !inside {
+            c.scroll = (g.x + g.w / 2 - vw / 2, g.y + g.h / 2 - vh / 2);
+        }
+        self.dirty = true;
+    }
+
     fn mod_state(&self) -> u16 {
         // SAFETY: plain query of SDL's keyboard state
         unsafe { sdl2::sys::SDL_GetModState() as u16 }
     }
 
     fn set_cursor(&mut self, k: usize) {
-        if k != self.cursor && k < self.cursors.len() {
-            self.cursors[k].set();
-            self.cursor = k;
+        // the Ctrl slider arrow is showing: keep the faded pointer
+        let k = if self.cursor_hidden { CUR_GHOST } else { k };
+        self.cursor_want = k;
+        if k != self.cursor {
+            if let Some(Some(c)) = self.cursors.get(k) {
+                c.set();
+                self.cursor = k;
+            }
         }
     }
 
@@ -1885,6 +2109,7 @@ impl Gui {
             return;
         }
         self.mouse = m;
+        self.update_ctrl_slider(e);
         if matches!(self.drag, Drag::None) && (!self.terms.is_empty() || self.term_focus.is_some() || self.split_term.is_some() || self.cv().boxes.iter().any(term::is_term)) {
             self.term_hover(e, m);
         }
@@ -1976,18 +2201,26 @@ impl Gui {
                 self.track_cord_hover(e, cord);
                 // hover cursor
                 let c = self.cv();
-                let k = if !self.in_canvas(m) {
-                    0
+                let k = if self.on_split_bar(m) {
+                    // the split view's divider: a left-right arrow (it drags)
+                    CUR_LR
+                } else if !self.in_canvas(m) {
+                    CUR_ARROW
                 } else if self.edit {
-                    if self.hit_outlet(c, p, e).is_some() {
-                        2
+                    // as in Pd: a circle over an outlet or inlet, an X over a cord
+                    if self.term_at(e, p).is_some_and(|t| t.1) {
+                        CUR_DIAG
+                    } else if self.hit_outlet(c, p, e).is_some() || self.hit_inlet(c, p, e).is_some() {
+                        CUR_CIRCLE
+                    } else if cord.is_some() {
+                        CUR_X
                     } else {
-                        0
+                        CUR_ARROW
                     }
                 } else if self.hit_box(c, p, e).map(|i| c.boxes[i].kind != Kind::Text).unwrap_or(false) {
-                    1
+                    CUR_HAND
                 } else {
-                    0
+                    CUR_ARROW
                 };
                 self.set_cursor(k);
             }
@@ -2031,15 +2264,30 @@ impl Gui {
             self.help_click(m);
             return;
         }
+        if self.cal_click(m) {
+            return;
+        }
+        // an error line in the console or an error popup: go to the object it came from
+        if let Some(id) = self.error_at(m) {
+            self.reveal_obj(e, id);
+            return;
+        }
         self.clicks = clicks;
         // a cord kept on the pointer (Shift): this click lets it go here
         if matches!(self.drag, Drag::Connect { .. }) {
             self.up(e, m);
             return;
         }
-        // a click anywhere takes the keys from a terminal (a click on one gives them back)
-        self.term_focus = None;
-        self.term_hovered = false;
+        // a terminal keeps the keys until a click outside it (a click on one gives it them)
+        let under = self.term_under(e, m);
+        if under.is_none() {
+            self.term_focus = None;
+        } else if self.term_focus != under && under.is_some_and(|id| self.terms.contains_key(&id)) {
+            self.term_focus = under;
+        }
+        if self.popup.is_none() && self.tdock_down(e, m) {
+            return;
+        }
         if self.popup.is_none() && self.on_split_bar(m) {
             self.drag = Drag::SplitBar;
             return;
@@ -2070,6 +2318,12 @@ impl Gui {
         }
         if self.popup.is_none() && self.dock_mouse(e, m, 0) {
             return;
+        }
+        if self.in_canvas(m) && self.popup.is_none() {
+            if let Some(id) = self.tbox_hit(e, self.to_patch(m)) {
+                self.tdock_open(e, id, true);
+                return;
+            }
         }
         if self.in_canvas(m) && self.popup.is_none() && self.dock_hit(e, self.to_patch(m)) {
             let gm = &mut e.w.gem;
@@ -2145,7 +2399,7 @@ impl Gui {
             self.help = false;
             return;
         }
-        self.atom_type = None;
+        self.prev_grab = self.atom_type.take();
         let p = self.to_patch(m);
         // a click away keeps a new, still empty object box (Escape removes it)
         if let Some(t) = &mut self.te {
@@ -2160,6 +2414,9 @@ impl Gui {
                 } else {
                     self.run_click(e, i, p);
                 }
+            } else if ctrl {
+                // Ctrl+drag on empty canvas moves the view (as the middle button does)
+                self.drag = Drag::Pan { last: m };
             }
             return;
         }
@@ -2227,6 +2484,18 @@ impl Gui {
         Some((s + col).min(e))
     }
 
+    /// Does box `i` have text Pd edits in place (objects, messages, comments, subpatch
+    /// boxes; not GUIs, graphs or rpd's own box views)?
+    fn text_box(&self, e: &Engine, i: usize) -> bool {
+        let Some(b) = self.cv().boxes.get(i) else { return false };
+        match b.kind {
+            Kind::Msg | Kind::Text => true,
+            Kind::Sub => b.text.starts_with("pd") && b.gop().is_none(),
+            Kind::Obj => iem_args(b).is_none() && afile::of(e, b).is_none() && !term::is_term(b) && b.gop().is_none(),
+            _ => false,
+        }
+    }
+
     fn down_on_box(&mut self, e: &mut Engine, i: usize, p: (i32, i32), clicks: u8) {
         self.sel_conn = None;
         let kind = self.cv().boxes[i].kind;
@@ -2261,7 +2530,7 @@ impl Gui {
         match std::mem::replace(&mut self.drag, Drag::None) {
             Drag::Value { idx, y0, v0, kind, .. } => {
                 self.value_drag(e, idx, y0, v0, kind, p);
-                self.drag = Drag::Value { idx, y0, v0, moved: true, kind };
+                self.drag = Drag::Value { idx, y0, v0, kind };
             }
             Drag::Draw { idx, last } => {
                 // fill in between mouse events, like Pd
@@ -2391,9 +2660,16 @@ impl Gui {
                         self.insert_on_cord(e, b, cn);
                     }
                 }
-            }
-            Drag::Value { idx, moved: false, kind: VKind::Atom, .. } => {
-                self.atom_type = Some((idx, String::new()));
+                // as in Pd (canvas_mouseup): after a click or a move, a box selected on its
+                // own has its text activated, all of it selected (typing replaces it)
+                if let &[i] = self.sel.as_slice() {
+                    if self.te.is_none() && self.text_box(e, i) {
+                        let text: Vec<char> = self.cv().boxes[i].text.chars().collect();
+                        let mut t = TextEdit::new(i, text, false);
+                        t.anchor = Some(0);
+                        self.te = Some(t);
+                    }
+                }
             }
             Drag::File { path, array } => {
                 if self.in_browser(m) {
@@ -2424,6 +2700,10 @@ impl Gui {
                 self.docs[self.cur].view = v;
                 self.reset_view_state();
             }
+            return;
+        }
+        if self.on_info(m) {
+            self.cal_toggle();
             return;
         }
         let (btns, _, dx) = self.bar_layout(e);
@@ -2501,11 +2781,27 @@ impl Gui {
                     e.deliver(id, 0, Msg::bang());
                 }
             }
-            Kind::Float | Kind::List => {
-                let v0 = self.gui_float(e, i);
-                self.drag = Drag::Value { idx: i, y0: p.1, v0, moved: false, kind: VKind::Atom };
+            Kind::Float | Kind::Symbol | Kind::List => {
+                // as in Pd (gatom_doclick): the box takes the keys until the next click; a
+                // double click edits its whole text; a float atom one wide toggles
+                let dbl = self.clicks >= 2;
+                let mut t = AtomType { idx: i, buf: String::new(), active: false, replace: false, sel_all: false, nbx: false, change: false };
+                if dbl {
+                    t.active = true;
+                    t.replace = true;
+                    t.sel_all = true;
+                    t.buf = self.atom_text(e, i);
+                } else if b.kind == Kind::Float && atom_width(b) == 1 {
+                    let v = self.gui_float(e, i);
+                    if let Some(id) = main {
+                        e.deliver(id, 0, Msg::float(if v == 0.0 { 1.0 } else { 0.0 }));
+                    }
+                } else if b.kind != Kind::Symbol {
+                    let v0 = self.gui_float(e, i);
+                    self.drag = Drag::Value { idx: i, y0: p.1, v0, kind: VKind::Atom };
+                }
+                self.atom_type = Some(t);
             }
-            Kind::Symbol => self.atom_type = Some((i, String::new())),
             Kind::Sub => {
                 if b.text.starts_with("pd") {
                     self.docs[self.cur].view.push(i);
@@ -2527,6 +2823,11 @@ impl Gui {
                 if afile::of(e, b).is_some() {
                     return self.afile_click(e, i, &g, p);
                 }
+                if let Some(id) = Self::has_text_buf(e, b) {
+                    // as in Pd: a run-mode click opens the text (here in the text dock)
+                    e.deliver(id, 0, Msg::anything("click", vec![]));
+                    return;
+                }
                 let Some((name, a)) = iem_args(b) else { return };
                 let Some(id) = main else { return };
                 match name.as_str() {
@@ -2538,13 +2839,20 @@ impl Gui {
                     }
                     "hsl" | "vsl" => {
                         let kind = if name == "hsl" { VKind::HSlider } else { VKind::VSlider };
-                        self.value_drag(e, i, p.1, 0.0, kind, p);
-                        self.drag = Drag::Value { idx: i, y0: p.1, v0: 0.0, moved: false, kind };
+                        let v0 = self.gui_float(e, i);
+                        let start = if name == "hsl" { p.0 } else { p.1 };
+                        self.drag = Drag::Value { idx: i, y0: start, v0, kind };
                     }
                     "nbx" | "knob" => {
+                        if name == "nbx" {
+                            // Pd's my_numbox_newclick: a click starts typing mode, a click
+                            // on the box while typing leaves it; the box has the keys either way
+                            let was = self.prev_grab.as_ref().filter(|t| t.idx == i && t.nbx).map(|t| t.change);
+                            self.atom_type = Some(AtomType { idx: i, buf: String::new(), active: false, replace: false, sel_all: false, nbx: true, change: !was.unwrap_or(false) });
+                        }
                         let v0 = self.gui_float(e, i);
                         let kind = if name == "nbx" { VKind::Nbx } else { VKind::Knob };
-                        self.drag = Drag::Value { idx: i, y0: p.1, v0, moved: false, kind };
+                        self.drag = Drag::Value { idx: i, y0: p.1, v0, kind };
                     }
                     _ => {}
                 }
@@ -2578,13 +2886,17 @@ impl Gui {
                 v0 + (y0 - p.1) as f32 * (hi - lo) / 100.0 * step
             }
             VKind::HSlider | VKind::VSlider => {
+                // relative: the drag moves the value from where it was (a slider's length is
+                // the whole range; Shift: 1/100 of that), the click itself doesn't jump
                 let (lo, hi) = (arg(&a, 2, 0.0), arg(&a, 3, 127.0));
-                let t = if kind == VKind::HSlider {
-                    (p.0 - g.x) as f32 / (g.w - 1).max(1) as f32
+                let d = if kind == VKind::HSlider {
+                    (p.0 - y0) as f32 / (g.w - 1).max(1) as f32
                 } else {
-                    (g.y + g.h - 1 - p.1) as f32 / (g.h - 1).max(1) as f32
+                    (y0 - p.1) as f32 / (g.h - 1).max(1) as f32
                 };
-                lo + (hi - lo) * t.clamp(0.0, 1.0)
+                let d = if self.shift { d * 0.01 } else { d };
+                let (a0, a1) = (lo.min(hi), lo.max(hi));
+                (v0 + (hi - lo) * d).clamp(a0, a1)
             }
         };
         let v = if kind == VKind::Atom && step == 1.0 { v.round() } else { v };
@@ -2631,7 +2943,8 @@ impl Gui {
             return;
         }
         let was_sub = kind == Kind::Sub;
-        if c.boxes[i].text != text || !c.boxes[i].inst.ok {
+        // unchanged text leaves the box alone (Pd only re-creates a box that was typed into)
+        if c.boxes[i].text != text || (!c.boxes[i].inst.ok && t.fresh) {
             c.retext(e, i, &text);
             if let Some(cn) = self.insert_into.take() {
                 self.insert_on_cord(e, i, cn);
@@ -2655,6 +2968,12 @@ impl Gui {
     }
 
     fn text_input(&mut self, _e: &mut Engine, s: &str) {
+        if self.cal_text(s) {
+            return;
+        }
+        if self.tdock_text(s) {
+            return;
+        }
         if self.io_text(s) {
             return;
         }
@@ -2680,22 +2999,63 @@ impl Gui {
             }
             return;
         }
-        if let Some((_, t)) = &mut self.atom_type {
-            t.push_str(s);
+        let float = self.atom_type.as_ref().map(|t| t.nbx || self.cv().boxes.get(t.idx).map(|b| b.kind == Kind::Float).unwrap_or(false));
+        if let (Some(t), Some(float)) = (&mut self.atom_type, float) {
+            for c in s.chars() {
+                t.key(c, float);
+            }
         }
     }
 
-    fn commit_atom(&mut self, e: &mut Engine) {
-        let Some((i, t)) = self.atom_type.take() else { return };
+    /// The keys' grab if it is box `i` of canvas `c` (the shown canvas; not a GOP's insides).
+    fn grab_of(&self, c: &CanvasD, i: usize) -> Option<AtomType> {
+        // (the documents are borrowed out of self while drawing: draw_canvas notes the canvas)
+        self.atom_type.clone().filter(|t| t.idx == i && std::ptr::eq(c, self.drawn_canvas))
+    }
+
+    /// The text an atom box shows (what a double click edits).
+    fn atom_text(&self, e: &Engine, i: usize) -> String {
         let b = &self.cv().boxes[i];
-        let Some(id) = b.inst.main else { return };
-        let m = match b.kind {
-            Kind::Float => {
-                let Ok(v) = t.trim().parse::<f32>() else { return };
-                Msg::float(v)
+        let v = b.inst.main.and_then(|id| e.obj_ref(id)).and_then(|o| o.gui_value()).unwrap_or_default();
+        match b.kind {
+            Kind::Float => v.first().map(|a| fmt_g(a.getf())).unwrap_or_default(),
+            _ => v.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(" "),
+        }
+    }
+
+    /// Return on the box that has the keys (Pd's gatom_key / my_numbox_key with '\n'):
+    /// typed text sets the value; either way the value goes out.  The box keeps the keys.
+    fn commit_atom(&mut self, e: &mut Engine) {
+        let Some(i) = self.atom_type.as_ref().map(|t| t.idx) else { return };
+        let Some(b) = self.cv().boxes.get(i) else { return };
+        let (Some(id), kind) = (b.inst.main, b.kind) else { return };
+        let Some(t) = &mut self.atom_type else { return };
+        if t.nbx {
+            let m = if t.buf.is_empty() { Msg::bang() } else { Msg::new(sym("__typed"), vec![Atom::F(c_atof(&t.buf))]) };
+            t.buf.clear();
+            e.deliver(id, 0, m);
+            return;
+        }
+        if !t.active {
+            e.deliver(id, 0, Msg::bang());
+            return;
+        }
+        // the shown text minus up to three trailing dots (Pd strips its "..." this way)
+        let mut text = if t.replace { t.buf.clone() } else { format!("{}...", t.buf) };
+        for _ in 0..3 {
+            if text.ends_with('.') {
+                text.pop();
+            } else {
+                break;
             }
-            Kind::Symbol => Msg::symbol(sym(t.trim())),
-            _ => Msg::list(expand(&parse_text(&t), &[])),
+        }
+        t.buf.clear();
+        t.active = false;
+        t.replace = false;
+        let m = match kind {
+            Kind::Float => Msg::float(c_atof(&text)),
+            Kind::Symbol => Msg::symbol(sym(&text)),
+            _ => Msg::list(expand(&parse_text(&text), &[])),
         };
         e.deliver(id, 0, m);
     }
@@ -2706,6 +3066,12 @@ impl Gui {
         let ctrl = km.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD | Mod::LGUIMOD | Mod::RGUIMOD);
         let shift = km.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD);
         self.shift = shift;
+        if self.cal_key(k, ctrl) {
+            return;
+        }
+        if self.tdock_key(e, k, ctrl) {
+            return;
+        }
         if self.term_key(k, ctrl, shift) {
             return;
         }
@@ -2797,9 +3163,10 @@ impl Gui {
             match k {
                 Keycode::Return | Keycode::KpEnter => self.commit_atom(e),
                 Keycode::Escape => self.atom_type = None,
-                Keycode::Backspace => {
-                    if let Some((_, t)) = &mut self.atom_type {
-                        t.pop();
+                Keycode::Backspace | Keycode::Delete => {
+                    let float = self.atom_type.as_ref().map(|t| t.nbx || self.cv().boxes.get(t.idx).map(|b| b.kind == Kind::Float).unwrap_or(false)).unwrap_or(false);
+                    if let Some(t) = &mut self.atom_type {
+                        t.key('\u{8}', float);
                     }
                 }
                 _ => {}
@@ -2875,6 +3242,7 @@ impl Gui {
             return;
         }
         match (k, shift) {
+            (Keycode::Backslash, true) => self.term_cycle(e),
             (Keycode::E, false) => self.set_edit(e, !self.edit),
             (Keycode::Comma, false) => self.io_toggle(),
             (Keycode::G, false) => self.grid = !self.grid,
@@ -2958,6 +3326,9 @@ impl Gui {
             }
             (Keycode::Slash, _) => e.set_dsp(true),
             (Keycode::Period, _) => e.set_dsp(false),
+            // Ctrl+Shift+= / -: the terminals' font size (saved in gui.conf)
+            (Keycode::Equals, true) | (Keycode::Plus, true) | (Keycode::KpPlus, true) => self.term_font(1.0),
+            (Keycode::Minus, true) | (Keycode::KpMinus, true) => self.term_font(-1.0),
             (Keycode::Equals, _) | (Keycode::Plus, _) | (Keycode::KpPlus, _) => self.z = 2,
             (Keycode::Minus, _) | (Keycode::KpMinus, _) => self.z = 1,
             (Keycode::A, false) => {
@@ -3231,6 +3602,7 @@ impl Gui {
         if self.gem_dock {
             self.draw_dock(e);
         }
+        self.draw_tdock();
         if self.files.open {
             self.draw_browser(e);
         }
@@ -3254,6 +3626,7 @@ impl Gui {
         self.draw_drop_ghost();
         self.draw_io();
         self.draw_bar(e);
+        self.draw_cal();
         self.draw_popup();
         if self.show_console {
             self.draw_console();
@@ -3458,6 +3831,22 @@ impl Gui {
             .collect()
     }
 
+    /// Editor font: Liberation Mono (+ DejaVu for missing characters) or DejaVu Sans Mono
+    /// only (saved in gui.conf as "font dejavu").
+    pub(super) fn toggle_font(&mut self) {
+        let dejavu = Self::conf_get("font").as_deref() != Some("dejavu");
+        match Font::load(dejavu) {
+            Ok(f) => {
+                self.font = f;
+                self.font.warm(1);
+                Self::conf_set("font", if dejavu { "dejavu" } else { "liberation" });
+                self.shown.clear();
+                self.dirty = true;
+            }
+            Err(err) => self.toasts.push((format!("font: {}", err), Instant::now(), None)),
+        }
+    }
+
     /// Cord flashes on / off (saved in gui.conf).
     pub(super) fn toggle_flashes(&mut self) {
         self.flashes_on = !self.flashes_on;
@@ -3490,6 +3879,7 @@ impl Gui {
             for &i in &d.view {
                 c = c.boxes[i].sub.as_deref().unwrap();
             }
+            self.drawn_canvas = c as *const CanvasD;
             let s = c.scroll;
             let ox = self.left();
             let tx = move |x: i32| (x - s.0) * z + ox;
@@ -3539,6 +3929,37 @@ impl Gui {
                     self.fb.rect(vx, vy, vs, vs, DIM, 1);
                 }
                 self.font.text(&mut self.fb, vx + (vs - CW * z) / 2, vy + (vs - LH * z) / 2, "d", if on { BG } else { DIM }, z);
+            }
+            // boxes whose object (or something inside their subpatch) just raised an error:
+            // a red outline that fades
+            if !self.err_seen.is_empty() {
+                for i in 0..c.boxes.len() {
+                    let Some(g) = &geos[i] else { continue };
+                    let Some(age) = self.err_seen.iter().filter(|(id, _)| box_has_obj(&c.boxes[i], **id)).map(|(_, t)| t.elapsed()).min() else { continue };
+                    let a = 1.0 - age.as_secs_f32() / ERR_FLASH.as_secs_f32();
+                    let (x, y, w, h) = (tx(g.x) - 3 * z, ty(g.y) - 3 * z, g.w * z + 6 * z, g.h * z + 6 * z);
+                    for k in 0..2 * z {
+                        self.fb.fill_alpha(x + k, y + k, w - 2 * k, 1, BROKEN, a);
+                        self.fb.fill_alpha(x + k, y + h - 1 - k, w - 2 * k, 1, BROKEN, a);
+                        self.fb.fill_alpha(x + k, y + k, 1, h - 2 * k, BROKEN, a);
+                        self.fb.fill_alpha(x + w - 1 - k, y + k, 1, h - 2 * k, BROKEN, a);
+                    }
+                }
+            }
+            // text objects: a t box right of the object shows its contents in the text dock
+            for i in 0..c.boxes.len() {
+                let Some(g) = &geos[i] else { continue };
+                let Some(id) = Self::has_text_buf(e, &c.boxes[i]) else { continue };
+                let (vx, vy) = (tx(g.x + g.w + VGAP), ty(g.y));
+                let vs = VBOX * z;
+                let on = self.tdock.as_ref().is_some_and(|d| d.id == id);
+                if on {
+                    self.fb.fill(vx, vy, vs, vs, FG);
+                } else {
+                    self.fb.fill(vx, vy, vs, vs, BG);
+                    self.fb.rect(vx, vy, vs, vs, DIM, 1);
+                }
+                self.font.text(&mut self.fb, vx + (vs - CW * z) / 2, vy + (vs - LH * z) / 2, "t", if on { BG } else { DIM }, z);
             }
             // Gem viewers: a v box right of each Gem object; on, the object's live thumbnail
             for i in 0..c.boxes.len() {
@@ -3615,7 +4036,7 @@ impl Gui {
         let val = b.inst.main.and_then(|id| e.obj_ref(id)).and_then(|o| o.gui_value());
         let mut iolets = true;
         match b.kind {
-            Kind::Obj if editing.is_none() && term::is_term(b) && b.inst.ok => {
+            Kind::Obj if editing.is_none() && term::is_term(b) && b.inst.ok && !self.term_in_pane(b) => {
                 self.draw_term_box(b, x, y, w, h, col);
             }
             Kind::Obj if editing.is_none() && afile::of(e, b).is_some() => {
@@ -3627,7 +4048,8 @@ impl Gui {
                 // a [cnv] recoloured at run time by a `color` message
                 let live_bg = val.as_ref().and_then(|v| v.get(1)).map(|a| a.getf()).filter(|f| *f >= 0.0).map(|f| luma(f as u32));
                 self.iem_bg = live_bg;
-                self.draw_iem(&name, &a, &b.text, v, b.inst.main, x, y, w, h, col);
+                let grab = self.grab_of(c, i);
+                self.draw_iem(&name, &a, &b.text, v, b.inst.main, x, y, w, h, col, grab.as_ref());
                 self.iem_bg = None;
                 // the IEM label, at its offset from the box
                 let table = inspector::iem_table(&name);
@@ -3650,7 +4072,10 @@ impl Gui {
                     Some(t) => t.text.clone(),
                     None => b.text.chars().collect(),
                 };
-                let broken = matches!(b.kind, Kind::Obj | Kind::Sub) && !b.inst.ok && !b.text.is_empty();
+                // an empty object box is drawn broken too (red, marching dashes), unless it's
+                // one just put down and not typed into yet
+                let empty = b.kind == Kind::Obj && text.iter().all(|c| c.is_whitespace()) && !editing.is_some_and(|t| t.fresh);
+                let broken = (matches!(b.kind, Kind::Obj | Kind::Sub) && !b.inst.ok && !b.text.is_empty()) || empty;
                 let col = if broken { if selected { BROKEN_SEL } else { BROKEN } } else { col };
                 match b.kind {
                     Kind::Msg => {
@@ -3671,7 +4096,7 @@ impl Gui {
                         }
                     }
                     _ => {
-                        if b.inst.ok || text.is_empty() {
+                        if !broken {
                             self.fb.rect(x, y, w, h, col, z);
                         } else {
                             let phase = (self.t0.elapsed().as_millis() / MARCH_MS) as i32;
@@ -3716,7 +4141,17 @@ impl Gui {
                 self.fb.fill(x + w - z, y + f, z, h - f, col);
                 self.fb.line((x + w - f) as f32, y as f32 + 0.5, (x + w) as f32 - 0.5, (y + f) as f32, col, z as f32);
                 let cols = atom_width(b) as usize;
-                let typing = self.atom_type.as_ref().filter(|a| a.0 == i).map(|a| format!("{}_", a.1));
+                // typing as in Pd: what was typed, then "..." (a double click edits the text itself)
+                let grab = self.grab_of(c, i).filter(|a| !a.nbx);
+                let grab = grab.as_ref();
+                let typing = grab.filter(|a| a.active).map(|a| if a.replace { a.buf.clone() } else { format!("{}...", a.buf) });
+                if grab.is_some() {
+                    // a box with the keys gets a thicker border (gatom_reborder)
+                    self.fb.fill(x, y + z, w - f, z, col);
+                    self.fb.fill(x + z, y, z, h, col);
+                    self.fb.fill(x, y + h - 2 * z, w, z, col);
+                    self.fb.fill(x + w - 2 * z, y + f, z, h - f, col);
+                }
                 let mut s = typing.clone().unwrap_or_else(|| match (&val, b.kind) {
                     (Some(v), Kind::Float) => v.first().map(|a| fmt_g(a.getf())).unwrap_or_default(),
                     (Some(v), _) => v.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(" "),
@@ -3882,7 +4317,7 @@ impl Gui {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_iem(&mut self, name: &str, a: &[f32], text: &str, v: f32, main: Option<ObjId>, x: i32, y: i32, w: i32, h: i32, col: Color) {
+    fn draw_iem(&mut self, name: &str, a: &[f32], text: &str, v: f32, main: Option<ObjId>, x: i32, y: i32, w: i32, h: i32, col: Color, grab: Option<&AtomType>) {
         let z = self.z;
         let (xf, yf, wf, hf) = (x as f32, y as f32, w as f32, h as f32);
         match name {
@@ -3934,17 +4369,44 @@ impl Gui {
                 if s.len() > digits {
                     s = format!("{}>", &s[..digits.saturating_sub(1).min(s.len())]);
                 }
-                self.font.text(&mut self.fb, x + tri + 2 * z, y + (h - LH * z) / 2, &s, col, z);
+                // typing mode (Pd's x_change): the typed digits with '>', the last ones that
+                // fit; nothing typed yet: the value, highlighted
+                let typing = grab.filter(|t| t.nbx && t.change);
+                let tcol = if typing.is_some() { SEL } else { col };
+                if let Some(t) = typing.filter(|t| !t.buf.is_empty()) {
+                    let n = t.buf.chars().count();
+                    let skip = if n >= digits { n + 1 - digits } else { 0 };
+                    s = format!("{}>", t.buf.chars().skip(skip).collect::<String>());
+                }
+                self.font.text(&mut self.fb, x + tri + 2 * z, y + (h - LH * z) / 2, &s, tcol, z);
             }
             "hsl" | "vsl" => {
                 let (lo, hi) = (arg(a, 2, 0.0), arg(a, 3, 127.0));
                 let t = if hi != lo { ((v - lo) / (hi - lo)).clamp(0.0, 1.0) } else { 0.0 };
+                let arrow = main.is_some() && main == self.ctrl_slider;
+                let s = 7 * z;
                 if name == "hsl" {
                     let px = x + (t * (w - 3 * z) as f32) as i32;
                     self.fb.fill(px, y + z, 3 * z, h - 2 * z, col);
+                    if arrow {
+                        // Ctrl over the slider: an arrow above it, pointing down at the mark
+                        let (tx, ty) = (px + 3 * z / 2, y - 2 * z);
+                        for k in 0..=s {
+                            let half = k * 2 / 3;
+                            self.fb.fill(tx - half, ty - k, 2 * half + 1, 1, FG);
+                        }
+                    }
                 } else {
                     let py = y + h - 3 * z - (t * (h - 3 * z) as f32) as i32;
                     self.fb.fill(x + z, py, w - 2 * z, 3 * z, col);
+                    if arrow {
+                        // Ctrl over the slider: an arrow left of it, pointing at the mark
+                        let (tx, ty) = (x - 2 * z, py + 3 * z / 2);
+                        for k in 0..=s {
+                            let half = k * 2 / 3;
+                            self.fb.fill(tx - k, ty - half, 1, 2 * half + 1, FG);
+                        }
+                    }
                 }
                 // the value, under the slider at its left, while it changes: a second, then fading
                 if let Some(id) = main {
@@ -4050,6 +4512,19 @@ impl Gui {
         let zoom = format!("{}x F1", self.z);
         self.font.text(&mut self.fb, zx, ty, &zoom, DIM, 1);
         self.draw_save_mark(dx, self.docs[self.cur].dirty);
+        let ix = dx - BAR_GAP - self.info_w();
+        self.info_x = Some((ix, dx - BAR_GAP));
+        self.draw_info(ix, ty);
+        if self.mouse.1 < self.top() && self.on_battery(self.mouse) && self.prompt.is_none() {
+            if let Some(hint) = self.battery_hint() {
+                let w = hint.chars().count() as i32 * CW + 16;
+                let x = (self.fb.w - w - 4).max(4);
+                let y = self.top() + 4;
+                self.fb.fill_alpha(x, y, w, LH + 8, rgb(20, 20, 20), 0.95);
+                self.fb.rect(x, y, w, LH + 8, BAR_LINE, 1);
+                self.font.text(&mut self.fb, x + 8, y + 4, &hint, FG, 1);
+            }
+        }
         if self.mouse.1 < self.top() && Self::on_diamond(self.mouse, dx) && self.prompt.is_none() {
             let d = &self.docs[self.cur];
             let hint = if d.untitled {
@@ -4081,7 +4556,8 @@ impl Gui {
         // the diamond: as far from the window edge as from the zoom text
         let dx = w - BAR_GAP - SAVE_W;
         let zoom = format!("{}x F1", self.z);
-        let zx = dx - BAR_GAP - zoom.len() as i32 * CW;
+        // battery, date and time between the zoom text and the diamond
+        let zx = dx - BAR_GAP - self.info_w() - BAR_GAP - zoom.len() as i32 * CW;
         let mut x = zx - BAR_GAP;
         let mut v = vec![];
         let items = [
@@ -4200,10 +4676,16 @@ impl Gui {
         self.fb.fill(0, h - ch, w, 1, BAR_LINE);
         let n = self.console.len();
         let first = n.saturating_sub(CON_LINES as usize);
-        let lines: Vec<String> = self.console[first..].to_vec();
-        for (k, l) in lines.iter().enumerate() {
+        let lines: Vec<(String, Option<ObjId>)> = self.console[first..].to_vec();
+        for (k, (l, src)) in lines.iter().enumerate() {
             let col = if l.starts_with("error") { ERR } else { FG };
-            self.font.text(&mut self.fb, 6, h - ch + 4 + k as i32 * LH, l, col, 1);
+            let y = h - ch + 4 + k as i32 * LH;
+            self.font.text(&mut self.fb, 6, y, l, col, 1);
+            if src.is_some() && l.starts_with("error") {
+                // underlined: click to go to the object
+                let tw = l.chars().count() as i32 * CW;
+                self.fb.fill(6, y + LH - 2, tw, 1, BROKEN);
+            }
         }
     }
 
@@ -4214,7 +4696,8 @@ impl Gui {
         // stack above the scope when it is showing
         let mut y = self.scope_rect().map(|r| r.1 - 6).unwrap_or(h - 8);
         let toasts = self.toasts.clone();
-        for (text, t0) in toasts.iter().rev() {
+        self.toast_hits.clear();
+        for (text, t0, src) in toasts.iter().rev() {
             let age = t0.elapsed();
             if age >= TOAST_LIFE {
                 continue;
@@ -4234,8 +4717,12 @@ impl Gui {
             }
             let x = w - bw - 8;
             let err = text.starts_with("error");
+            if let (Some(id), true) = (src, err) {
+                self.toast_hits.push(((x, y, bw, bh), *id));
+            }
             self.fb.fill_alpha(x, y, bw, bh, rgb(28, 28, 28), 0.92 * a);
-            let edge = if err { ERR } else { BAR_LINE };
+            // an error that knows its object: red edge (click it to go there)
+            let edge = if err && src.is_some() { BROKEN } else if err { ERR } else { BAR_LINE };
             self.fb.fill_alpha(x, y, bw, 1, edge, a);
             self.fb.fill_alpha(x, y + bh - 1, bw, 1, edge, a);
             self.fb.fill_alpha(x, y, 1, bh, edge, a);
@@ -4272,4 +4759,185 @@ mod color_tests {
         assert_eq!(iem_msg_color(&Atom::F(22.0)), Some(0));
         assert_eq!(luma(0x808080), rgb(128, 128, 128));
     }
+}
+
+/// The box that has the keys after a run-mode click, and what's been typed into it.
+#[derive(Clone, Debug, Hash)]
+pub(super) struct AtomType {
+    pub idx: usize,
+    pub buf: String,
+    /// atom boxes: text editing has started (Pd activates the rtext on the first key)
+    pub active: bool,
+    /// atom boxes: double-clicked, editing the whole text (no "..." after it)
+    pub replace: bool,
+    /// double-clicked and nothing typed yet: the whole text is selected
+    pub sel_all: bool,
+    /// an [nbx] rather than an atom box
+    pub nbx: bool,
+    /// [nbx]: typing mode (Pd's x_change), toggled by clicking it
+    pub change: bool,
+}
+
+impl AtomType {
+    /// One key (backspace = '\u{8}'), filtered as Pd does: number boxes take only
+    /// 0-9 . - + e E (a double-clicked box takes anything); [nbx] keeps 30 at most.
+    fn key(&mut self, c: char, float: bool) {
+        let printable = (c as u32) > 31 && c != '\u{7f}';
+        let numeric = c.is_ascii_digit() || ".-+eE".contains(c);
+        if self.nbx {
+            if c == '\u{8}' {
+                self.buf.pop();
+            } else if numeric && self.buf.len() < 30 {
+                self.buf.push(c);
+            }
+            return;
+        }
+        if self.replace {
+            // double-clicked: the whole text starts selected, so the first key replaces it
+            if self.sel_all {
+                self.buf.clear();
+                self.sel_all = false;
+                if c == '\u{8}' {
+                    return;
+                }
+            }
+            if c == '\u{8}' {
+                self.buf.pop();
+            } else if printable {
+                self.buf.push(c);
+            }
+            return;
+        }
+        self.active = true;
+        if c == '\u{8}' {
+            self.buf.pop();
+        } else if if float { numeric } else { printable } {
+            self.buf.push(c);
+        }
+    }
+}
+
+/// C's atof: the longest leading number ("12abc" = 12, "-" or "" = 0).
+fn c_atof(s: &str) -> f32 {
+    let s = s.trim_start();
+    let b = s.as_bytes();
+    let mut i = 0;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        i += 1;
+    }
+    let mut digits = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+        digits += 1;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return 0.0;
+    }
+    let mut end = i;
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        let mut j = i + 1;
+        if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
+            j += 1;
+        }
+        let k = j;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > k {
+            end = j;
+        }
+    }
+    s[..end].parse::<f64>().map(|v| v as f32).unwrap_or(0.0)
+}
+
+const CUR_ARROW: usize = 0;
+const CUR_HAND: usize = 1;
+const CUR_LR: usize = 4;
+const CUR_CIRCLE: usize = 5;
+const CUR_X: usize = 6;
+const CUR_DIAG: usize = 7;
+const CUR_GHOST: usize = 8;
+
+/// How long a box that raised an error keeps its red outline.
+const ERR_FLASH: Duration = Duration::from_secs(4);
+
+/// Is engine object `id` this box's, or inside its subpatch / abstraction?
+fn box_has_obj(b: &BoxD, id: ObjId) -> bool {
+    b.inst.main == Some(id) || b.inst.objs.contains(&id) || b.sub.as_ref().is_some_and(|s| s.boxes.iter().any(|x| box_has_obj(x, id)))
+}
+
+/// Where object `id` is in canvas `c`: the path of subpatch boxes down to it, and its box.
+fn find_obj(c: &CanvasD, id: ObjId, path: &mut Vec<usize>) -> Option<usize> {
+    for (i, b) in c.boxes.iter().enumerate() {
+        if b.inst.main == Some(id) || b.inst.objs.contains(&id) {
+            return Some(i);
+        }
+        if let Some(sub) = &b.sub {
+            path.push(i);
+            if let Some(j) = find_obj(sub, id, path) {
+                return Some(j);
+            }
+            path.pop();
+        }
+    }
+    None
+}
+
+/// An arrow pointer at 50% opacity: black, outlined in white, hot spot at the tip.
+fn ghost_arrow() -> Option<Cursor> {
+    let (w, h) = (16i32, 22i32);
+    let inside = |x: i32, y: i32| {
+        let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+        let head = x >= 0.0 && x <= 0.72 * y && y <= 15.0 - 0.45 * x;
+        let stem = y >= 11.0 && y <= 20.0 && {
+            let c = x - 0.45 * (y - 11.0);
+            (3.0..=6.0).contains(&c)
+        };
+        head || stem
+    };
+    let mut surf = sdl2::surface::Surface::new(w as u32, h as u32, PixelFormatEnum::RGBA32).ok()?;
+    let pitch = surf.pitch() as usize;
+    surf.with_lock_mut(|px| {
+        for y in 0..h {
+            for x in 0..w {
+                let c: [u8; 4] = if inside(x, y) {
+                    let edge = [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().any(|(dx, dy)| !inside(x + dx, y + dy));
+                    if edge { [255, 255, 255, 128] } else { [0, 0, 0, 128] }
+                } else {
+                    [0, 0, 0, 0]
+                };
+                let i = y as usize * pitch + x as usize * 4;
+                px[i..i + 4].copy_from_slice(&c);
+            }
+        }
+    });
+    Cursor::from_surface(surf, 0, 0).ok()
+}
+
+/// A 16x16 cursor from a shape (pixel centres x, y in 0..16): black, outlined in white so it
+/// shows on the dark canvas.  Hot spot in the middle.
+fn bitmap_cursor(shape: impl Fn(f32, f32) -> bool) -> Option<Cursor> {
+    let on = |x: i32, y: i32| (0..16).contains(&x) && (0..16).contains(&y) && shape(x as f32, y as f32);
+    let (mut data, mut mask) = ([0u8; 32], [0u8; 32]);
+    for y in 0..16 {
+        for x in 0..16 {
+            let bit = 0x80u8 >> (x % 8);
+            let i = (y * 2 + x / 8) as usize;
+            let edge = (-1..=1).any(|dy| (-1..=1).any(|dx| on(x + dx, y + dy)));
+            if on(x, y) {
+                data[i] |= bit;
+            }
+            if edge {
+                mask[i] |= bit;
+            }
+        }
+    }
+    Cursor::new(&data, &mask, 16, 16, 7, 7).ok()
 }

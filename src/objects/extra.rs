@@ -22,10 +22,48 @@ pub fn register(r: &mut HashMap<&'static str, Ctor>) {
     // GUI-only objects: accepted so patches load; they never fire
     r.insert("openpanel", |_, _| ok(Nop(2, 1)));
     r.insert("savepanel", |_, _| ok(Nop(2, 1)));
-    r.insert("key", |_, _| ok(Nop(0, 1)));
-    r.insert("keyup", |_, _| ok(Nop(0, 1)));
-    r.insert("keyname", |_, _| ok(Nop(0, 2)));
+    // keys typed in the editor (or `; pd key ...`) arrive through #key / #keyup / #keyname
+    r.insert("key", |_, cx| {
+        cx.w.bind(&sym("#key"), cx.id);
+        ok(KeyObj(0))
+    });
+    r.insert("keyup", |_, cx| {
+        cx.w.bind(&sym("#keyup"), cx.id);
+        ok(KeyObj(1))
+    });
+    r.insert("keyname", |_, cx| {
+        cx.w.bind(&sym("#keyname"), cx.id);
+        ok(KeyObj(2))
+    });
     r.insert("mouse", |_, _| ok(Nop(0, 3)));
+}
+
+// ------------------------------------------------------------------ key, keyup, keyname
+
+/// [key] (0), [keyup] (1), [keyname] (2): no inlets; fed by their #key... receivers.
+struct KeyObj(u8);
+impl Obj for KeyObj {
+    fn ninlets(&self) -> usize {
+        0
+    }
+    fn noutlets(&self) -> usize {
+        if self.0 == 2 {
+            2
+        } else {
+            1
+        }
+    }
+    fn msg(&mut self, _: usize, _: &Msg, _: &mut Cx) {}
+    fn receive(&mut self, m: &Msg, cx: &mut Cx) {
+        if self.0 == 2 {
+            // keyname_list: symbol out the right, then the state out the left
+            let s = m.args.get(1).and_then(|a| a.s().cloned()).unwrap_or_else(|| sym(""));
+            cx.outsym(1, s);
+            cx.outf(0, m.arg_f(0));
+        } else {
+            cx.outf(0, m.arg_f(0));
+        }
+    }
 }
 
 // ------------------------------------------------------------------ bob~

@@ -317,7 +317,14 @@ pub const CW: i32 = 7;
 pub const LH: i32 = 16;
 
 impl Font {
-    pub fn load() -> Result<Font, String> {
+    /// The editor font: Liberation Mono with DejaVu Sans Mono for what it lacks, or, with
+    /// `dejavu_only` (the display setting), DejaVu Sans Mono for everything.
+    pub fn load(dejavu_only: bool) -> Result<Font, String> {
+        if dejavu_only {
+            if let Some(font) = load_dejavu() {
+                return Ok(Font { font, fallback: None, cache: HashMap::new() });
+            }
+        }
         // next to the program first (the Windows build ships the font there), then the system
         let mut cands: Vec<String> = shipped("LiberationMono-Regular.ttf");
         cands.extend(FONT_PATHS.iter().map(|p| p.to_string()));
@@ -425,6 +432,36 @@ impl Font {
             self.cache.insert(key, g);
         }
         &self.cache[&key]
+    }
+
+    /// Text in a grid of `cw` x `lh` cells (logical pixels) at font size `size` (logical
+    /// pixels): for [term], whose font size is its own.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_cells(&mut self, fb: &mut Fb, x: i32, y: i32, s: &str, c: Color, size: f32, cw: i32, lh: i32) {
+        let k = fb.s;
+        let (x, y, cw, lh) = (x * k, y * k, cw * k, lh * k);
+        let px = size * k as f32;
+        // cache keys for sizes are negative (zoom levels are positive)
+        let zkey = -((px * 4.0).round() as i32).max(1);
+        let lm = self.font.horizontal_line_metrics(px);
+        let (asc, desc) = lm.map(|m| (m.ascent, m.descent)).unwrap_or((px * 0.8, -px * 0.2));
+        let base = y as f32 + (lh as f32 - (asc - desc)) / 2.0 + asc;
+        for (i, ch) in s.chars().enumerate() {
+            if ch == ' ' {
+                continue;
+            }
+            let (m, bmp) = self.glyph((ch, zkey), px).clone();
+            let gx = x + i as i32 * cw + m.xmin;
+            let gy = base.round() as i32 - m.height as i32 - m.ymin;
+            for row in 0..m.height {
+                for col in 0..m.width {
+                    let a = bmp[row * m.width + col] as i32;
+                    if a > 0 {
+                        fb.blend_i(gx + col as i32, gy + row as i32, c, a + (a >> 7));
+                    }
+                }
+            }
+        }
     }
 
     /// Text at opacity `alpha` (0..1).

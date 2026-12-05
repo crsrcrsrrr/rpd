@@ -8,13 +8,17 @@ use std::collections::{BinaryHeap, HashMap};
 
 /// Space kept around boxes.
 const MARGIN: i32 = 12;
-/// Length of the straight bits leaving an outlet / entering an inlet.
-const STUB: i32 = 10;
+/// Straight run leaving an outlet / entering an inlet before the first turn starts: three
+/// editor grid steps (10 px each).
+const STUB: i32 = 30;
+/// Shorter stubs tried when the full one would end inside another box's margin.
+const STUBS: [i32; 3] = [STUB + CHAMFER, STUB, 10];
 const BEND_COST: i64 = 40;
 /// Space kept around the cord's own two boxes: less than STUB, so the stubs are outside it.
 const OWN_MARGIN: i32 = 6;
-/// Longest 45-degree cut at a corner.
-const CHAMFER: i32 = 12;
+/// Length (along each side) of the 45-degree cut at a corner: no corner stays square.
+/// At most 20 so the cut still clears a box the route goes round (margin 12).
+const CHAMFER: i32 = 20;
 /// Give up on routing (and draw straight) past this many grid nodes.
 const MAX_NODES: usize = 40_000;
 
@@ -64,8 +68,11 @@ pub fn route(a: (i32, i32), b: (i32, i32), obstacles: &[Rect], own: &[Rect]) -> 
     if !hits_other && !hits_own {
         return vec![a, b];
     }
-    let s = (a.0, a.1 + STUB);
-    let t = (b.0, b.1 - STUB);
+    // grid start / end points: the stub plus room for the corner's cut, shortened only when
+    // that would land inside another box's margin
+    let free = |p: (i32, i32)| !grown.iter().any(|&r| inside(p, r));
+    let s = STUBS.iter().map(|&k| (a.0, a.1 + k)).find(|&p| free(p)).unwrap_or((a.0, a.1 + 10));
+    let t = STUBS.iter().map(|&k| (b.0, b.1 - k)).find(|&p| free(p)).unwrap_or((b.0, b.1 - 10));
     // only boxes near the cord take part; the rest can't change the route much
     let span = (a.0.min(b.0) - 200, a.1.min(b.1) - 200, a.0.max(b.0) + 200, a.1.max(b.1) + 200);
     let near: Vec<Rect> = grown.iter().copied().filter(|r| r.2 > span.0 && r.0 < span.2 && r.3 > span.1 && r.1 < span.3).filter(|r| !inside(s, *r) && !inside(t, *r)).collect();
@@ -107,12 +114,16 @@ pub fn route(a: (i32, i32), b: (i32, i32), obstacles: &[Rect], own: &[Rect]) -> 
         let (n, dir) = (state / 4, state % 4);
         let (x, y) = (n % nx, n / nx);
         if (x, y) == goal {
-            // arrive heading down into the inlet stub (a bend otherwise)
-            found = Some(state);
+            // arrive heading down into the inlet stub; sideways costs a bend; arriving from
+            // below would double back over the stub, so pass through and come round instead
             if dir == 2 {
+                found = Some(state);
                 break;
             }
-            continue;
+            if dir != 3 {
+                found = found.or(Some(state));
+                continue;
+            }
         }
         for nd in 0..4usize {
             let (x2, y2) = match nd {
@@ -153,12 +164,14 @@ pub fn route(a: (i32, i32), b: (i32, i32), obstacles: &[Rect], own: &[Rect]) -> 
     let mut all = vec![a];
     all.extend(pts);
     all.push(b);
-    chamfer(&simplify(all))
+    let boxes: Vec<Rect> = obstacles.iter().chain(own).map(|r| (r.0 + 1, r.1 + 1, r.2 - 1, r.3 - 1)).collect();
+    chamfer(&simplify(all), &boxes)
 }
 
-/// Cut each right-angle corner with a 45-degree segment (up to CHAMFER long on each side,
-/// and at most half of either neighbouring segment).
-fn chamfer(v: &[(i32, i32)]) -> Vec<(i32, i32)> {
+/// Cut each right-angle corner with a 45-degree segment (CHAMFER long on each side, less
+/// only where a neighbouring segment is short: half of a middle segment, and the stub's
+/// first STUB px out of an outlet / into an inlet stay straight).
+fn chamfer(v: &[(i32, i32)], boxes: &[Rect]) -> Vec<(i32, i32)> {
     if v.len() < 3 {
         return v.to_vec();
     }
@@ -172,15 +185,27 @@ fn chamfer(v: &[(i32, i32)]) -> Vec<(i32, i32)> {
             continue;
         }
         let len = |u: (i32, i32), w: (i32, i32)| (u.0 - w.0).abs() + (u.1 - w.1).abs();
-        let d = CHAMFER.min(len(p, c) / 2).min(len(c, q) / 2);
+        let n = v.len();
+        let room_in = if i == 1 { len(p, c) - STUB } else { len(p, c) / 2 };
+        let room_out = if i == n - 2 { len(c, q) - STUB } else { len(c, q) / 2 };
+        // a short stub still gets a small cut rather than a square corner
+        let mut d = CHAMFER.min(room_in.max(len(p, c) / 2)).min(room_out.max(len(c, q) / 2));
         if d == 0 {
             out.push(c);
             continue;
         }
         let dir = |u: (i32, i32), w: (i32, i32)| ((w.0 - u.0).signum(), (w.1 - u.1).signum());
         let (d1, d2) = (dir(p, c), dir(c, q));
-        out.push((c.0 - d1.0 * d, c.1 - d1.1 * d));
-        out.push((c.0 + d2.0 * d, c.1 + d2.1 * d));
+        // a corner close to a box (the cord's own boxes have a thin margin) gets a smaller cut
+        let cut = |d: i32| ((c.0 - d1.0 * d, c.1 - d1.1 * d), (c.0 + d2.0 * d, c.1 + d2.1 * d));
+        while d > 2 && boxes.iter().any(|&r| { let (u, w) = cut(d); seg_hits_rect(u, w, r) }) {
+            d -= 2;
+        }
+        let (u, w) = cut(d);
+        if out.last() != Some(&u) {
+            out.push(u);
+        }
+        out.push(w);
     }
     out.push(v[v.len() - 1]);
     out
@@ -257,5 +282,21 @@ mod tests {
         assert!(p.len() > 2, "{:?}", p);
         check(&p, &[src, dst]);
         assert_eq!((p[0], *p.last().unwrap()), (a, b));
+    }
+
+    #[test]
+    fn three_grid_steps_straight_before_turning() {
+        let obstacle = (0, 100, 40, 120);
+        let p = route((10, 20), (10, 220), &[obstacle], &[]);
+        check(&p, &[obstacle]);
+        assert!(p[1].0 == 10 && p[1].1 - 20 >= STUB, "outlet stub too short: {:?}", p);
+        let n = p.len();
+        assert!(p[n - 2].0 == 10 && 220 - p[n - 2].1 >= STUB, "inlet stub too short: {:?}", p);
+        // no square corners
+        for w in p.windows(3) {
+            let h = |u: (i32, i32), v: (i32, i32)| u.1 == v.1;
+            let vt = |u: (i32, i32), v: (i32, i32)| u.0 == v.0;
+            assert!(!((h(w[0], w[1]) && vt(w[1], w[2])) || (vt(w[0], w[1]) && h(w[1], w[2]))), "90 degree turn at {:?}", w[1]);
+        }
     }
 }

@@ -75,7 +75,7 @@ def main():
         gen(os.path.join(SCRATCH, "rpd"))
         rpd_out = run([RPD, "-batch", "-nostdin", "-r", "48000", os.path.join(patches, name + ".pd")], patches)
         pd_out = [l for l in pd_out if not l.startswith(("warning: ", "pd: ", "priority", "audio"))]
-        rpd_out = [l for l in rpd_out if not l.startswith("warning: ")]
+        rpd_out = [l for l in rpd_out if not l.startswith(("warning: ", "pd: "))]
         same = pd_out == rpd_out
         msg = ""
         if not same:

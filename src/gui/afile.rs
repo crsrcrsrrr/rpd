@@ -233,7 +233,7 @@ impl Gui {
         let Some(id) = self.cv().boxes[i].inst.main else { return };
         e.deliver(id, 0, Msg::new(sym("play"), vec![Atom::F(ms as f32)]));
         if !e.w.dsp_on {
-            self.toasts.push(("DSP is off: afile~ plays once it's on".into(), Instant::now()));
+            self.toasts.push(("DSP is off: afile~ plays once it's on".into(), Instant::now(), None));
         }
     }
 
@@ -323,7 +323,7 @@ impl Gui {
             return;
         }
         if !e.w.dsp_on {
-            self.toasts.push(("DSP is off: afile~ plays once it's on".into(), Instant::now()));
+            self.toasts.push(("DSP is off: afile~ plays once it's on".into(), Instant::now(), None));
         }
     }
 
@@ -368,7 +368,7 @@ impl Gui {
             _ => match crate::sound::load(path) {
                 Ok(s) => (s.ch.max(1), s.frames().max(1)),
                 Err(x) => {
-                    self.toasts.push((x, Instant::now()));
+                    self.toasts.push((x, Instant::now(), None));
                     return;
                 }
             },

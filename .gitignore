@@ -11,3 +11,4 @@
 /macbuild/stage
 /macbuild/dist
 docs/manual/build/
+__pycache__/

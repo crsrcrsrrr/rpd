@@ -748,6 +748,33 @@ def c_textseq():
     }
 
 
+@test
+def c_pdmsg():
+    # messages to pd itself: key (into [key] / [keyup] / [keyname]), version, compatibility,
+    # fast-forward, GUI-only methods (accepted silently) and an unknown one
+    p = P()
+    p.c(p.obj("key"), 0, p.obj("print key"))
+    p.c(p.obj("keyup"), 0, p.obj("print keyup"))
+    kn = p.obj("keyname")
+    p.c(kn, 0, p.obj("print kn_state"))
+    p.c(kn, 1, p.obj("print kn_name"))
+    tm = p.obj("timer")
+    p.c(p.obj("r ff0"), 0, tm)
+    p.c(p.obj("r ff1"), 0, tm, 1)
+    p.c(tm, 0, p.obj("print ff"))
+    lb = p.obj("loadbang")
+    m = p.msg(r"\; pd key 1 65 0 \; pd key 0 65 0 \; pd key 1 Up 0 \; pd key 0 Up 1 "
+              r"\; pd key 1 13 1 \; pd key 1 123 0 \; pd key 1 32 0 \; pd key 1 8 0 \; pd key 1 63232 0 "
+              r"\; pd key 1 63240 0 \; pd key 1 233 0 \; pd key 1 \; pd key 1 Return 0 "
+              r"\; pd version 0.47 \; pd compatibility 0.47 \; pd compatibility 0.57 "
+              r"\; pd ping \; pd perf 0 \; pd set-tracing 0 \; pd close-subwindows \; pd init "
+              r"\; pd bogusmessage 1 2 \; pd add-to-path /nonexistent "
+              r"\; ff0 bang \; pd fast-forward 50 \; ff1 bang")
+    p.c(lb, 0, m)
+    p.finish(100)
+    return p
+
+
 # ---------------------------------------------------------------- DSP
 
 
@@ -774,6 +801,78 @@ def dsp_patch(name, build, ms=200, nch=1):
 def dsp(fn):
     tests[fn.__name__] = fn
     return fn
+
+
+@dsp
+def d_block():
+    # block~ / switch~: reblocking, overlap, up/downsampling, switching, bang, offset
+    def b(p, w, lb):
+        def sub(name, blk, body, src=None, ch=0):
+            q = P()
+            i = q.obj("inlet~" + body.get("in", ""), 10, 10)
+            o = q.obj("outlet~" + body.get("out", ""), 10, 200)
+            bo = q.obj(blk, 200, 10)
+            if "ctl" in body:
+                q.c(q.obj("r " + body["ctl"], 200, 40), 0, bo)
+            body["build"](q, i, o)
+            s = p.subpatch(name, q)
+            if src is not None:
+                p.c(src, 0, s)
+            p.c(s, 0, w, ch)
+            return s
+
+        def gain(k):
+            def f(q, i, o):
+                m = q.obj(f"*~ {k}", 10, 100)
+                q.c(i, 0, m)
+                q.c(m, 0, o)
+            return f
+
+        def lop(q, i, o):
+            f = q.obj("lop~ 1000", 10, 100)
+            q.c(i, 0, f)
+            q.c(f, 0, o)
+
+        def withosc(freq):
+            def f(q, i, o):
+                c = q.obj(f"osc~ {freq}", 100, 50)
+                a = q.obj("+~", 10, 100)
+                q.c(i, 0, a)
+                q.c(c, 0, a, 1)
+                q.c(a, 0, o)
+            return f
+
+        def ramp(q, i, o):
+            ph = q.obj("phasor~ 50", 100, 50)
+            q.c(ph, 0, o)
+
+        def count(q, i, o):
+            # samples since DSP started, as the subpatch sees them
+            one = q.obj("sig~ 1", 100, 50)
+            rp = q.obj("rpole~ 1", 100, 80)
+            m = q.obj("*~ 0.001", 100, 110)
+            q.c(one, 0, rp)
+            q.c(rp, 0, m)
+            q.c(m, 0, o)
+
+        ph = p.obj("phasor~ 100")
+        os = p.obj("osc~ 330")
+        sub("ovl", "block~ 1024 4", {"build": gain(0.5)}, ph, 0)
+        sub("small", "block~ 16", {"build": lop}, os, 1)
+        sub("up", "block~ 64 1 2", {"build": withosc(1000)}, ph, 2)
+        sub("uplin", "block~ 64 1 4", {"build": gain(1), "in": " lin"}, ph, 3)
+        sub("down", "block~ 32 1 0.5", {"build": withosc(200), "out": " pad"}, os, 4)
+        sub("sw", "switch~", {"build": withosc(300), "ctl": "sw-ctl"}, ph, 5)
+        sub("swbang", "switch~ 128", {"build": ramp, "ctl": "bg-ctl"}, None, 6)
+        sub("offs", "block~ 256 1 1 64", {"build": count}, None, 7)
+        # switch [pd sw] on at 60 ms, off at 130; bang [pd swbang] at 50 and 120 ms
+        for t, m, name in [(60, "1", "swon"), (130, "0", "swoff"), (50, "bang", "bg1"), (120, "bang", "bg2")]:
+            d = p.obj(f"del {t}")
+            p.c(lb, 0, d)
+            mm = p.msg(f"\\; {'sw-ctl' if name.startswith('sw') else 'bg-ctl'} {m}")
+            p.c(d, 0, mm)
+    p = dsp_patch("d_block", b, nch=8)
+    return p
 
 
 @dsp

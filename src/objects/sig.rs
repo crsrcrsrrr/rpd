@@ -158,6 +158,10 @@ impl Obj for Dac {
         // an N-channel input fills N consecutive outputs from its channel number
         let n = cx.n;
         let nout = cx.w.nout;
+        // in a reblocked subpatch: Pd won't schedule it ("bad vector size")
+        if n * nout != cx.w.dac.len() {
+            return;
+        }
         let mut at = 0;
         for (i, &c) in self.ch.iter().enumerate() {
             let nch = cx.ich[i];
@@ -191,9 +195,10 @@ impl Obj for Adc {
     fn msg(&mut self, _: usize, _: &Msg, _: &mut Cx) {}
     fn perform(&mut self, _: &[f32], outs: &mut [f32], cx: &mut DspCx) {
         let n = cx.n;
+        let ok = n * cx.w.nin <= cx.w.adc.len() && n * cx.w.nout == cx.w.dac.len();
         for (i, &c) in self.ch.iter().enumerate() {
             let o = slm(outs, i, n);
-            if c >= 1 && c <= cx.w.nin {
+            if ok && c >= 1 && c <= cx.w.nin {
                 o.copy_from_slice(&cx.w.adc[(c - 1) * n..c * n]);
             } else {
                 o.fill(0.0);

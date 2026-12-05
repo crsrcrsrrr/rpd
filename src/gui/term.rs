@@ -70,10 +70,20 @@ pub(super) fn dims(b: &BoxD) -> (u16, u16) {
     (cols, rows)
 }
 
-/// The box's size in patch units: a header line, then the terminal.
-pub(super) fn size(b: &BoxD) -> (i32, i32) {
+/// Default terminal font size (px): the editor's 12, plus 2 (user's choice).
+pub(super) const TERM_PX: f32 = 14.0;
+
+/// A terminal character cell (patch units) at font size `px`: Liberation Mono's advance is
+/// 0.6 em; lines a third taller than the font.
+pub(super) fn cell(px: f32) -> (i32, i32) {
+    (((px * 0.6).round() as i32).max(3), ((px * 4.0 / 3.0).round() as i32).max(6))
+}
+
+/// The box's size in patch units: a header line, then the terminal at font size `px`.
+pub(super) fn size(b: &BoxD, px: f32) -> (i32, i32) {
     let (c, r) = dims(b);
-    (c as i32 * CW + 6, (r as i32 + 1) * LH + 6)
+    let (cw, lh) = cell(px);
+    (c as i32 * cw + 6, r as i32 * lh + LH + 6)
 }
 
 pub(super) fn is_term(b: &BoxD) -> bool {
@@ -251,6 +261,9 @@ fn key_bytes(k: Keycode, ctrl: bool, shift: bool, app_cursor: bool) -> Option<Ve
         Keycode::Tab if shift => b"\x1b[Z".to_vec(),
         Keycode::Tab => b"\t".to_vec(),
         Keycode::Escape => vec![0x1b],
+        // Shift+Up / Down page (as Page Up / Down)
+        Keycode::Up if shift => return tilde(5),
+        Keycode::Down if shift => return tilde(6),
         Keycode::Up => return csi("A"),
         Keycode::Down => return csi("B"),
         Keycode::Right => return csi("C"),
@@ -292,7 +305,7 @@ impl Gui {
                     self.terms.insert(id, t);
                 }
                 Err(err) => {
-                    self.toasts.push((format!("term: {}", err), Instant::now()));
+                    self.toasts.push((format!("term: {}", err), Instant::now(), None));
                     return None;
                 }
             }
@@ -303,6 +316,7 @@ impl Gui {
     /// Each frame: shells' output in, lines out of the objects, lines sent into the
     /// objects typed; terminals whose object is gone closed.  True if one changed.
     pub(super) fn term_poll(&mut self, e: &mut Engine) -> bool {
+        self.term_autostart(e);
         for (id, text) in std::mem::take(&mut e.w.term_in) {
             if let Some(t) = self.terms.get_mut(&id) {
                 let mut b = text.into_bytes();
@@ -330,6 +344,42 @@ impl Gui {
             }
         }
         changed
+    }
+
+    /// Start the shell of every [term] in the open patches (subpatches included) as soon as
+    /// the box exists, so it runs, and takes messages, without being clicked first.
+    fn term_autostart(&mut self, e: &Engine) {
+        fn walk(c: &CanvasD, cwd: &Option<std::path::PathBuf>, out: &mut Vec<(ObjId, u16, u16, Option<std::path::PathBuf>)>) {
+            for b in &c.boxes {
+                if let Some(sub) = &b.sub {
+                    walk(sub, cwd, out);
+                }
+                if is_term(b) {
+                    if let Some(id) = b.inst.main {
+                        let (cols, rows) = dims(b);
+                        out.push((id, rows, cols, cwd.clone()));
+                    }
+                }
+            }
+        }
+        let mut found = vec![];
+        for d in &self.docs {
+            let cwd = d.path.parent().map(|p| p.to_path_buf());
+            walk(&d.root, &cwd, &mut found);
+        }
+        for (id, rows, cols, cwd) in found {
+            if self.term_started.contains(&id) || self.terms.contains_key(&id) || e.obj_ref(id).is_none() {
+                continue;
+            }
+            self.term_started.insert(id);
+            match TermView::spawn(rows, cols, cwd.as_deref()) {
+                Ok(t) => {
+                    self.terms.insert(id, t);
+                }
+                Err(err) => self.toasts.push((format!("term: {}", err), Instant::now(), None)),
+            }
+        }
+        self.term_started.retain(|&id| e.obj_ref(id).is_some());
     }
 
     /// Keys while a terminal has the focus.  False: not taken (no terminal focused).
@@ -376,7 +426,6 @@ impl Gui {
         }
         if self.term_view(id, rows, cols).is_some() {
             self.term_focus = Some(id);
-            self.term_hovered = false;
         }
     }
 
@@ -390,7 +439,8 @@ impl Gui {
     pub(super) fn term_at(&self, e: &Engine, p: (i32, i32)) -> Option<(usize, bool)> {
         let c = self.cv();
         let i = self.hit_box(c, p, e)?;
-        if !is_term(&c.boxes[i]) {
+        // a [term] shown in the split pane is an ordinary box here (no screen, no grip)
+        if !is_term(&c.boxes[i]) || self.term_in_pane(&c.boxes[i]) {
             return None;
         }
         let g = self.geo(c, i, e)?;
@@ -402,8 +452,9 @@ impl Gui {
     /// [term <cols> <rows>] (the object itself stays, so the shell keeps running).
     pub(super) fn term_resize_to(&mut self, e: &Engine, i: usize, p: (i32, i32)) {
         let Some(g) = self.geo(self.cv(), i, e) else { return };
-        let cols = (((p.0 - g.x - 6) / CW).max(8) as u16).min(400);
-        let rows = ((((p.1 - g.y - 6) / LH) - 1).max(2) as u16).min(200);
+        let (cw, lh) = cell(self.term_px);
+        let cols = (((p.0 - g.x - 6) / cw).max(8) as u16).min(400);
+        let rows = (((p.1 - g.y - 6 - LH) / lh).max(2) as u16).min(200);
         let c = cvm(&mut self.docs, self.cur);
         let b = &mut c.boxes[i];
         let mut words: Vec<String> = b.text.split_whitespace().map(|s| s.to_string()).collect();
@@ -428,9 +479,12 @@ impl Gui {
         };
         t.resize(rows, cols);
         let s = t.parser.screen();
-        let (cw, lh) = (CW * z, LH * z);
+        let (tcw, tlh) = cell(self.term_px);
+        let (cw, lh) = (tcw * z, tlh * z);
+        let size = self.term_px * z as f32;
         let (x0, y0) = (x + 3 * z, y + 2 * z);
         let mut run = String::new();
+        let mut cells: Vec<(u16, char)> = vec![];
         for r in 0..rows {
             let ry = y0 + r as i32 * lh;
             if ry + lh > y + h {
@@ -461,6 +515,17 @@ impl Gui {
                     }
                     if !cl.is_wide_continuation() {
                         let ch = cl.contents();
+                        // line and block characters are drawn to fill the whole cell, so they
+                        // join up with no gaps between rows (as terminals do)
+                        let mut it = ch.chars();
+                        if let (Some(k), None) = (it.next(), it.next()) {
+                            if is_cell_glyph(k) {
+                                cells.push((c, k));
+                                run.push(' ');
+                                c += 1;
+                                continue;
+                            }
+                        }
                         run.push_str(if ch.is_empty() { " " } else { ch });
                     }
                     c += 1;
@@ -470,7 +535,10 @@ impl Gui {
                     self.fb.fill(rx, ry, (c - start) as i32 * cw, lh, bg);
                 }
                 if !run.trim().is_empty() {
-                    self.font.text(&mut self.fb, rx, ry, &run, fg, z);
+                    self.font.text_cells(&mut self.fb, rx, ry, &run, fg, size, cw, lh);
+                }
+                for (k, ch) in cells.drain(..) {
+                    cell_glyph(&mut self.fb, ch, x0 + k as i32 * cw, ry, cw, lh, fg, z);
                 }
             }
         }
@@ -506,15 +574,17 @@ impl Gui {
         self.fb.fill(x, y, w, lh + 2 * z, rgb(22, 22, 22));
         self.font.text(&mut self.fb, x + 3 * z, y + 2 * z, &b.text, col, z);
         let (cols, rows) = dims(b);
-        match id {
-            Some(id) if self.split_term == Some(id) && self.split => {
-                self.fb.fill(x, y + lh + 2 * z, w, h - lh - 2 * z, TBG);
-                self.font.text(&mut self.fb, x + 4 * z, y + lh + 4 * z, "(shown in the split pane)", DIM, z);
-            }
-            Some(id) => self.draw_screen(id, x, y + lh + 2 * z, w, h - lh - 2 * z, z, rows, cols),
-            None => {}
+        // (a [term] shown in the split pane is drawn as an ordinary box, not here)
+        if let Some(id) = id {
+            self.draw_screen(id, x, y + lh + 2 * z, w, h - lh - 2 * z, z, rows, cols);
         }
-        self.fb.rect(x, y, w, h, if focused { SEL } else { col }, z);
+        if focused {
+            // the terminal with the keys: a thick frame round the outside
+            let t = 3 * z;
+            self.fb.rect(x - t + z, y - t + z, w + 2 * (t - z), h + 2 * (t - z), SEL, t);
+        } else {
+            self.fb.rect(x, y, w, h, col, z);
+        }
         if self.edit {
             // the resize grip
             let g = GRIP * z;
@@ -532,14 +602,15 @@ impl Gui {
         self.font.text(&mut self.fb, x0 + 6, top + 2, "term", SEL, 1);
         self.font.text(&mut self.fb, x1 - 2 * CW - 6, top + 2, "x", FG, 1);
         let (sy, sh) = (top + lh + 4, h - lh - 4);
-        let cols = (((x1 - x0 - 6) / CW).max(8) as u16).min(400);
-        let rows = (((sh - 4) / LH).max(2) as u16).min(200);
+        let (cw, clh) = cell(self.term_px);
+        let cols = (((x1 - x0 - 6) / cw).max(8) as u16).min(400);
+        let rows = (((sh - 4) / clh).max(2) as u16).min(200);
         if self.term_view(id, rows, cols).is_none() {
             return;
         }
         self.draw_screen(id, x0, sy, x1 - x0, sh, 1, rows, cols);
         if self.term_focus == Some(id) {
-            self.fb.rect(x0, sy, x1 - x0, sh, SEL, 1);
+            self.fb.rect(x0, sy, x1 - x0, sh, SEL, 3);
         }
     }
 
@@ -555,7 +626,6 @@ impl Gui {
             self.terms.remove(&id);
         }
         self.term_focus = Some(id);
-        self.term_hovered = false;
     }
 
     /// The terminal under window point `m`: a [term] box, or the split pane showing one.
@@ -572,32 +642,71 @@ impl Gui {
         self.term_id(i)
     }
 
-    /// Pointer motion: keys follow the pointer into a terminal (a [term] box in run mode,
-    /// or the split pane showing one) and leave with it, unless a click gave the focus.
+    /// Pointer motion: moving into a terminal (a [term] box, or the split pane showing one)
+    /// gives it the keys; they stay with it until a click outside it.
     pub(super) fn term_hover(&mut self, e: &Engine, m: (i32, i32)) {
-        let over = self.term_under(e, m).filter(|&id| !self.edit || self.split_term == Some(id) && self.in_other_pane(m));
-        match over {
-            Some(id) if self.term_focus != Some(id) => {
-                // start the box's shell if it isn't running (the pane starts its own)
-                if !self.terms.contains_key(&id) {
-                    let c = self.cv();
-                    if let Some(i) = (0..c.boxes.len()).find(|&i| c.boxes[i].inst.main == Some(id)) {
-                        let (cols, rows) = dims(&c.boxes[i]);
-                        if self.term_view(id, rows, cols).is_none() {
-                            return;
-                        }
-                    }
+        // entering a terminal gives it the keys (run and edit mode alike); leaving doesn't take
+        // them away: only a click outside it does (see down())
+        let region = self.term_under(e, m);
+        if region == self.term_hovered.flatten() {
+            return;
+        }
+        self.term_hovered = Some(region);
+        let Some(id) = region else { return };
+        // start the box's shell if it isn't running (the pane starts its own)
+        if !self.terms.contains_key(&id) {
+            let c = self.cv();
+            if let Some(i) = (0..c.boxes.len()).find(|&i| c.boxes[i].inst.main == Some(id)) {
+                let (cols, rows) = dims(&c.boxes[i]);
+                if self.term_view(id, rows, cols).is_none() {
+                    return;
                 }
-                self.term_focus = Some(id);
-                self.term_hovered = true;
-                self.dirty = true;
             }
-            None if self.term_hovered => {
-                self.term_focus = None;
-                self.term_hovered = false;
-                self.dirty = true;
+        }
+        if self.term_focus != Some(id) {
+            self.term_focus = Some(id);
+            self.dirty = true;
+        }
+    }
+
+    /// Is box `b` the [term] shown in the split view's right pane?
+    pub(super) fn term_in_pane(&self, b: &BoxD) -> bool {
+        self.split && b.inst.main.is_some() && self.split_term == b.inst.main
+    }
+
+    /// Ctrl+Shift+= / -: terminal font size up / down a pixel (6..40), saved.
+    pub(super) fn term_font(&mut self, d: f32) {
+        self.term_px = (self.term_px + d).clamp(6.0, 40.0);
+        Self::conf_set("termfont", &format!("{}", self.term_px));
+        self.toasts.push((format!("terminal font {} px", self.term_px), Instant::now(), None));
+        self.dirty = true;
+    }
+
+    /// Ctrl+Shift+\: give the keys to a terminal of the shown patch (the split pane's one
+    /// included), the next one each time when there are several.
+    pub(super) fn term_cycle(&mut self, e: &Engine) {
+        let c = self.cv();
+        let mut ids: Vec<(ObjId, u16, u16)> = c.boxes.iter().filter(|b| is_term(b)).filter_map(|b| b.inst.main.map(|id| (id, dims(b).1, dims(b).0))).collect();
+        if let (true, Some(id)) = (self.split, self.split_term) {
+            if !ids.iter().any(|t| t.0 == id) && e.obj_ref(id).is_some() {
+                ids.push((id, DEF_ROWS, DEF_COLS));
             }
-            _ => {}
+        }
+        if ids.is_empty() {
+            self.toasts.push(("no [term] here".into(), Instant::now(), None));
+            return;
+        }
+        let next = match self.term_focus.and_then(|f| ids.iter().position(|t| t.0 == f)) {
+            Some(k) => (k + 1) % ids.len(),
+            None => 0,
+        };
+        let (id, rows, cols) = ids[next];
+        if self.terms.get(&id).is_some_and(|t| t.exited) {
+            self.terms.remove(&id);
+        }
+        if self.term_view(id, rows, cols).is_some() {
+            self.term_focus = Some(id);
+            self.dirty = true;
         }
     }
 
@@ -624,4 +733,162 @@ fn mix(a: Color, b: Color, t: f32) -> Color {
     let (br, bg, bb) = ch(b);
     let m = |x: f32, y: f32| (x + (y - x) * t) as u8;
     rgb(m(ar, br), m(ag, bg), m(ab, bb))
+}
+
+/// Box-drawing (U+2500-257F) and block (U+2580-259F) characters, drawn as shapes.
+fn is_cell_glyph(c: char) -> bool {
+    ('\u{2500}'..='\u{259f}').contains(&c)
+}
+
+/// The arms of a box-drawing character: (up, down, left, right), each 0 none, 1 light,
+/// 2 heavy, 3 double.  Mixed light/heavy forms are drawn light.
+fn box_arms(c: char) -> Option<[u8; 4]> {
+    let n = c as u32;
+    let w = |heavy: bool| if heavy { 2 } else { 1 };
+    let fam = |lo: u32, hi: u32, base: [u8; 4], wt: u8| -> Option<[u8; 4]> { (lo..=hi).contains(&n).then(|| base.map(|a| a * wt)) };
+    let (u, d, l, r) = ([1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]);
+    let or = |xs: &[[u8; 4]]| xs.iter().fold([0u8; 4], |acc, x| [acc[0] | x[0], acc[1] | x[1], acc[2] | x[2], acc[3] | x[3]]);
+    let (h, v) = (or(&[l, r]), or(&[u, d]));
+    Some(match n {
+        0x2500 | 0x2504 | 0x2508 | 0x254c => h,
+        0x2501 | 0x2505 | 0x2509 | 0x254d => h.map(|a| a * 2),
+        0x2502 | 0x2506 | 0x250a | 0x254e => v,
+        0x2503 | 0x2507 | 0x250b | 0x254f => v.map(|a| a * 2),
+        0x250c..=0x250f => fam(0x250c, 0x250f, or(&[d, r]), w(n == 0x250f))?,
+        0x2510..=0x2513 => fam(0x2510, 0x2513, or(&[d, l]), w(n == 0x2513))?,
+        0x2514..=0x2517 => fam(0x2514, 0x2517, or(&[u, r]), w(n == 0x2517))?,
+        0x2518..=0x251b => fam(0x2518, 0x251b, or(&[u, l]), w(n == 0x251b))?,
+        0x251c..=0x2523 => fam(0x251c, 0x2523, or(&[u, d, r]), w(n == 0x2523))?,
+        0x2524..=0x252b => fam(0x2524, 0x252b, or(&[u, d, l]), w(n == 0x252b))?,
+        0x252c..=0x2533 => fam(0x252c, 0x2533, or(&[d, l, r]), w(n == 0x2533))?,
+        0x2534..=0x253b => fam(0x2534, 0x253b, or(&[u, l, r]), w(n == 0x253b))?,
+        0x253c..=0x254b => fam(0x253c, 0x254b, or(&[u, d, l, r]), w(n == 0x254b))?,
+        0x2550 => h.map(|a| a * 3),
+        0x2551 => v.map(|a| a * 3),
+        0x2552..=0x2554 => or(&[d, r]).map(|a| a * 3),
+        0x2555..=0x2557 => or(&[d, l]).map(|a| a * 3),
+        0x2558..=0x255a => or(&[u, r]).map(|a| a * 3),
+        0x255b..=0x255d => or(&[u, l]).map(|a| a * 3),
+        0x255e..=0x2560 => or(&[u, d, r]).map(|a| a * 3),
+        0x2561..=0x2563 => or(&[u, d, l]).map(|a| a * 3),
+        0x2564..=0x2566 => or(&[d, l, r]).map(|a| a * 3),
+        0x2567..=0x2569 => or(&[u, l, r]).map(|a| a * 3),
+        0x256a..=0x256c => or(&[u, d, l, r]).map(|a| a * 3),
+        0x256d => or(&[d, r]),
+        0x256e => or(&[d, l]),
+        0x256f => or(&[u, l]),
+        0x2570 => or(&[u, r]),
+        0x2574 => l,
+        0x2575 => u,
+        0x2576 => r,
+        0x2577 => d,
+        0x2578 => l.map(|a| a * 2),
+        0x2579 => u.map(|a| a * 2),
+        0x257a => r.map(|a| a * 2),
+        0x257b => d.map(|a| a * 2),
+        0x257c | 0x257e => h,
+        0x257d | 0x257f => v,
+        _ => return None,
+    })
+}
+
+/// Draw line / block character `c` filling the cell at (x, y), `cw` x `lh` pixels.
+fn cell_glyph(fb: &mut Fb, c: char, x: i32, y: i32, cw: i32, lh: i32, col: Color, z: i32) {
+    let n = c as u32;
+    let (cx, cy) = (x + cw / 2, y + lh / 2);
+    if let Some(arms) = box_arms(c) {
+        let thick = |a: u8| if a == 2 { 2 * z } else { z };
+        // the band the crossing stroke covers, so arms end flush with it
+        let band = |a: u8| (-(thick(a) / 2), thick(a) - thick(a) / 2);
+        let wv = arms[0].max(arms[1]);
+        let wh = arms[2].max(arms[3]);
+        if arms.contains(&3) {
+            // double lines: two strokes z either side of the centre; at a corner the outer
+            // and inner strokes stop at each other, elsewhere they run to the centre band
+            let corner = (arms[0] > 0) != (arms[1] > 0) && (arms[2] > 0) != (arms[3] > 0);
+            let sx = if arms[3] > 0 { 1 } else { -1 };
+            let sy = if arms[1] > 0 { 1 } else { -1 };
+            for o in [-z, z] {
+                let (v0, v1) = if corner { (cy + o * sx, cy - o * sx) } else { (cy - z, cy + z + 1) };
+                let (h0, h1) = if corner { (cx + o * sy, cx - o * sy) } else { (cx - z, cx + z + 1) };
+                if arms[0] > 0 {
+                    fb.fill(cx + o, y, z, v1 + if corner { z } else { 0 } - y, col);
+                }
+                if arms[1] > 0 {
+                    fb.fill(cx + o, v0, z, y + lh - v0, col);
+                }
+                if arms[2] > 0 {
+                    fb.fill(x, cy + o, h1 + if corner { z } else { 0 } - x, z, col);
+                }
+                if arms[3] > 0 {
+                    fb.fill(h0, cy + o, x + cw - h0, z, col);
+                }
+            }
+            return;
+        }
+        let (hb0, hb1) = if wh > 0 { band(wh) } else { (0, 0) };
+        let (vb0, vb1) = if wv > 0 { band(wv) } else { (0, 0) };
+        for (k, &a) in arms.iter().enumerate() {
+            if a == 0 {
+                continue;
+            }
+            let t = thick(a);
+            let (o0, _) = band(a);
+            match k {
+                0 => fb.fill(cx + o0, y, t, cy + hb1.max(t - t / 2) - y, col),
+                1 => fb.fill(cx + o0, cy + hb0.min(-(t / 2)), t, y + lh - (cy + hb0.min(-(t / 2))), col),
+                2 => fb.fill(x, cy + o0, cx + vb1.max(t - t / 2) - x, t, col),
+                _ => fb.fill(cx + vb0.min(-(t / 2)), cy + o0, x + cw - (cx + vb0.min(-(t / 2))), t, col),
+            }
+        }
+        return;
+    }
+    let frac = |num: i32, den: i32, len: i32| (len * num + den / 2) / den;
+    match n {
+        0x2571 => fb.line(x as f32, (y + lh) as f32, (x + cw) as f32, y as f32, col, z as f32),
+        0x2572 => fb.line(x as f32, y as f32, (x + cw) as f32, (y + lh) as f32, col, z as f32),
+        0x2573 => {
+            fb.line(x as f32, (y + lh) as f32, (x + cw) as f32, y as f32, col, z as f32);
+            fb.line(x as f32, y as f32, (x + cw) as f32, (y + lh) as f32, col, z as f32);
+        }
+        0x2580 => fb.fill(x, y, cw, lh / 2, col),
+        0x2581..=0x2588 => {
+            let hh = frac((n - 0x2580) as i32, 8, lh);
+            fb.fill(x, y + lh - hh, cw, hh, col)
+        }
+        0x2589..=0x258f => fb.fill(x, y, frac((0x2590 - n) as i32, 8, cw), lh, col),
+        0x2590 => fb.fill(x + cw / 2, y, cw - cw / 2, lh, col),
+        0x2591 => fb.fill_alpha(x, y, cw, lh, col, 0.25),
+        0x2592 => fb.fill_alpha(x, y, cw, lh, col, 0.5),
+        0x2593 => fb.fill_alpha(x, y, cw, lh, col, 0.75),
+        0x2594 => fb.fill(x, y, cw, frac(1, 8, lh).max(1), col),
+        0x2595 => {
+            let ww = frac(1, 8, cw).max(1);
+            fb.fill(x + cw - ww, y, ww, lh, col)
+        }
+        0x2596..=0x259f => {
+            // quadrants: upper-left, upper-right, lower-left, lower-right
+            let q: [bool; 4] = match n {
+                0x2596 => [false, false, true, false],
+                0x2597 => [false, false, false, true],
+                0x2598 => [true, false, false, false],
+                0x2599 => [true, false, true, true],
+                0x259a => [true, false, false, true],
+                0x259b => [true, true, true, false],
+                0x259c => [true, true, false, true],
+                0x259d => [false, true, false, false],
+                0x259e => [false, true, true, false],
+                _ => [false, true, true, true],
+            };
+            let (hw, hh) = (cw / 2, lh / 2);
+            for (k, on) in q.iter().enumerate() {
+                if *on {
+                    let (qx, qw) = if k % 2 == 0 { (x, hw) } else { (x + hw, cw - hw) };
+                    let (qy, qh) = if k < 2 { (y, hh) } else { (y + hh, lh - hh) };
+                    fb.fill(qx, qy, qw, qh, col);
+                }
+            }
+        }
+        _ => {}
+    }
 }
