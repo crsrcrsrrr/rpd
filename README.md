@@ -22,7 +22,7 @@ and Pillow).
 | | |
 |---|---|
 | Version | 0.1.0-beta.1 |
-| Language | Rust, about 40,000 lines, no C code of its own |
+| Language | Rust, about 36,000 lines, no C code of its own |
 | Patch format | Pure Data `.pd` (Pd 0.57), read and written |
 | Platforms | Linux x86_64, Windows 10/11 x64, macOS 11+ (Apple Silicon and Intel) |
 | License | GPL-3.0 |
@@ -33,7 +33,7 @@ and Pillow).
 | | |
 |---|---|
 | Sample format | 32-bit float |
-| Block size | 64 samples (as in Pd), with `block~` / `switch~` per subpatch |
+| Block size | 64 samples (as in Pd); `switch~` / `block~` switch a subpatch's DSP on and off |
 | Sample rate | whatever the device runs at; 48 kHz asked for by default (`-r`) |
 | Channels | 2 in / 2 out by default, set in the I/O panel or with `-inchannels` / `-outchannels` |
 | Multichannel signals | Pd 0.54+ style: `snake~`, `send~`/`receive~`/`throw~`/`catch~` with channel counts, `clone -d`, `sig~` with several values, `print~`/`snapshot~` per channel |
@@ -138,6 +138,7 @@ Covered families:
 ### Known limits
 
 - Not multichannel yet: `delwrite~`, `tabsend~`/`tabplay~`, `readsf~`/`writesf~`, `fft~`.
+- Block sizes other than 64 (`block~ 1024`, overlap) aren't supported yet.
 - No loading of compiled Pd externals (`.pd_linux`, `.dll`); abstractions work.
 - Whether the Gem window is docked isn't saved in the patch.
 - No JACK on Windows or macOS, and Windows has no virtual MIDI ports.

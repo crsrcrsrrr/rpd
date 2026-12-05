@@ -16,6 +16,7 @@ from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import (BaseDocTemplate, Frame, Image as RLImage, KeepTogether, NextPageTemplate,
                                 PageBreak, PageTemplate, Paragraph, Spacer, Table, TableStyle)
 from reportlab.platypus.tableofcontents import TableOfContents
+from reportlab.graphics.shapes import Drawing, Line, Polygon, Rect, String
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -125,6 +126,81 @@ def table(rows, widths, head=True):
         style += [("BACKGROUND", (0, 0), (-1, 0), KEYBG), ("LINEBELOW", (0, 0), (-1, 0), 0.8, INK)]
     t.setStyle(TableStyle(style))
     return t
+
+
+# ------------------------------------------------------------- diagrams
+BOXFILL = colors.HexColor("#f6f6f6")
+BOXHEAD = colors.HexColor("#2b2b2b")
+
+
+def dbox(d, x, y, w, h, title, lines=(), head=BOXHEAD, fill=BOXFILL):
+    """A box with a dark title strip and small text lines (y is the box's bottom)."""
+    d.add(Rect(x, y, w, h, fillColor=fill, strokeColor=head, strokeWidth=0.8))
+    d.add(Rect(x, y + h - 15, w, 15, fillColor=head, strokeColor=head, strokeWidth=0.8))
+    d.add(String(x + 5, y + h - 11, title, fontName="Sans-Bold", fontSize=8, fillColor=colors.white))
+    for i, t in enumerate(lines):
+        d.add(String(x + 5, y + h - 27 - i * 10.5, t, fontName="Sans", fontSize=7, fillColor=INK))
+
+
+def darrow(d, x1, y1, x2, y2, label="", both=False, col=ACCENT, lx=0, ly=4, anchor="middle"):
+    d.add(Line(x1, y1, x2, y2, strokeColor=col, strokeWidth=1.3))
+    import math
+    def head(xa, ya, xb, yb):
+        a = math.atan2(yb - ya, xb - xa)
+        p = [xb, yb, xb - 7 * math.cos(a - 0.4), yb - 7 * math.sin(a - 0.4), xb - 7 * math.cos(a + 0.4), yb - 7 * math.sin(a + 0.4)]
+        d.add(Polygon(p, fillColor=col, strokeColor=col, strokeWidth=0.5))
+    head(x1, y1, x2, y2)
+    if both:
+        head(x2, y2, x1, y1)
+    if label:
+        d.add(String((x1 + x2) / 2 + lx, (y1 + y2) / 2 + ly, label, fontName="Sans-Oblique", fontSize=6.8,
+                     fillColor=colors.HexColor("#8a4a10"), textAnchor=anchor))
+
+
+def threads_diagram():
+    W, H = TEXT_W, 300
+    d = Drawing(W, H)
+    bw = 125
+    xs = [0, (W - bw) / 2, W - bw]
+    dbox(d, xs[0], 180, bw, 115, "editor thread (main)", ["SDL2 window, keys, mouse", "software drawing",
+                                                            "document model", "history tree", "Gem window + input"])
+    dbox(d, xs[1], 180, bw, 115, "engine thread", ["scheduler, logical time", "message dispatch", "clocks (binary heap)",
+                                                    "DSP chain, 64-sample", "blocks; fills the ring"])
+    dbox(d, xs[2], 180, bw, 115, "audio callback", ["cpal: ALSA, WASAPI,", "ASIO, CoreAudio", "or rpd's JACK client",
+                                                     "pops the ring, converts", "to the device format"])
+    darrow(d, bw, 245, xs[1], 245, "mutex", both=True, ly=5)
+    darrow(d, xs[1] + bw, 262, xs[2], 262, "output ring", ly=5)
+    darrow(d, xs[2], 222, xs[1] + bw, 222, "input ring", ly=5)
+    dbox(d, xs[0], 20, bw, 100, "Gem render thread", ["owns the GL context", "replays each frame's", "recorded GL calls",
+                                                       "docked: FBO -> pixels", "for the editor's pane"])
+    darrow(d, xs[1] + 25, 180, xs[0] + bw - 10, 120, "frames", lx=-4, ly=4, anchor="end")
+    darrow(d, 40, 180, 40, 120, "window, size", lx=4, ly=0, anchor="start")
+    dbox(d, xs[1], 20, bw, 100, "helper threads", ["MIDI in (midir)", "stdin: FUDI messages", "file decoding (soundfiler,",
+                                                    "afile~), browser search,", "WAV convert, ffmpeg reads"],
+         head=colors.HexColor("#6b6b6b"))
+    darrow(d, xs[1] + bw / 2 + 10, 120, xs[1] + bw / 2 + 10, 180, "channels", lx=5, ly=0, anchor="start")
+    dbox(d, xs[2], 20, bw, 100, "outside rpd", ["sound card / JACK", "MIDI devices", "network (netsend,", "netreceive, OSC)",
+                                                 "ffmpeg processes"], head=colors.HexColor("#9a9a9a"), fill=colors.white)
+    darrow(d, xs[2] + bw / 2, 120, xs[2] + bw / 2, 180, "", both=True)
+    return d
+
+
+def block_diagram():
+    steps = [("Gem input", ["mouse, keys from", "the Gem window"]), ("tickers", ["network and file", "polling objects"]),
+             ("MIDI in", ["messages that", "arrived this block"]), ("clocks", ["every clock due", "before the block", "ends, in time order"]),
+             ("DSP chain", ["rebuilt if dirty;", "each step: perform", "per channel (Wrap)"]),
+             ("after", ["scope, VU, taps,", "auditioned file,", "samples -> ring"])]
+    W, H = TEXT_W, 80
+    d = Drawing(W, H)
+    n = len(steps)
+    gap = 10
+    bw = (W - gap * (n - 1)) / n
+    for i, (t, lines) in enumerate(steps):
+        x = i * (bw + gap)
+        dbox(d, x, 5, bw, 70, t, lines)
+        if i < n - 1:
+            darrow(d, x + bw, 40, x + bw + gap, 40)
+    return d
 
 
 class Doc(BaseDocTemplate):
@@ -375,9 +451,14 @@ def build():
             "undocks it again."),
           fig("gem", "[gemwin] docked: the cube renders in the right pane."),
           H2("Live views"),
-          P("Each Gem object has a <b>v</b> box next to it. Click it to see a live thumbnail of what that object "
-            "renders, so you can follow a chain step by step."),
-          fig("gem_view", "Live views of [colorRGB] and [cube]."),
+          P("Each Gem object has a <b>v</b> box next to it. Click it for a live thumbnail of that object's place in "
+            "the process. For geometry, transforms and colour, rpd replays the chain from [gemhead] through that "
+            "object <i>and everything after it</i>: the part of the picture the object affects, as it is processed "
+            "at that point. For pix objects (images, video, pixel effects) the view is the image as processed up "
+            "to that object, so you can open views down a pix chain and compare each step. The views update "
+            "every frame, with the window's projection and camera."),
+          fig("gem_view", "Views on [colorRGB] and [cube]: both show the orange cube, because the colour set by "
+                          "[colorRGB] is part of what the cube after it draws."),
           PageBreak()]
 
     # ------------------------------------------------------------- 12 help
@@ -416,6 +497,96 @@ def build():
                  ["MIDI", "ALSA, virtual ports \"rpd\"; JACK MIDI", "Windows MIDI devices", "CoreMIDI, virtual ports"],
                  ["Settings", "~/.config/rpd", "%APPDATA%\\rpd", "~/Library/Application Support/rpd"],
                  ["Gem media", "ffmpeg", "ffmpeg on PATH", "ffmpeg (Homebrew)"]], [0.16, 0.28, 0.26, 0.30]),
+          PageBreak()]
+
+    # ------------------------------------------------------------- 14 architecture
+    s += [H1("14  Program architecture"),
+          P("rpd is one Rust program of about 36,000 lines. It contains no Pd C code: the engine reimplements Pd's "
+            "model (objects, messages, logical time, the DSP chain) from Pd's documented behaviour and sources, and "
+            "the test suite runs each test patch in real Pd 0.57 and in rpd to compare the printed output and the "
+            "rendered audio. Around the engine sit the editor, the Gem renderer and the audio and MIDI I/O, each on "
+            "its own thread."),
+          KeepTogether([threads_diagram(), P("Threads, and how data crosses between them. The engine never waits on the audio callback or the editor.", "cap")]),
+          H2("Threads"),
+          table([["Thread", "Owns", "Talks to the others through"],
+                 ["editor (main)", "the SDL window, input, drawing, the document model and history", "the engine mutex: takes it to handle input and draw a frame, then presents without it"],
+                 ["engine", "the Engine: objects, scheduler, clocks, DSP", "the mutex (one block at a time); lock-free rings to the audio callback; a Sink to the Gem renderer"],
+                 ["audio callback", "nothing but its ring ends", "rtrb rings; never locks or allocates; counts underruns"],
+                 ["Gem render", "the OpenGL context", "frames from the engine; window settings and input via the editor"],
+                 ["helpers", "one job each", "mpsc channels polled by the engine each block"]], [0.17, 0.36, 0.47]),
+          Spacer(1, 3 * mm),
+          P("Without the editor (`-nogui`) the engine runs on the main thread. Batch and render runs (`-batch`, "
+            "`-render`) have no devices and no helper threads for file reads, so they compute as fast as possible "
+            "and match Pd exactly."),
+          PageBreak(),
+          H2("The engine"),
+          P("<b>Objects.</b> Every object is a `Box<dyn Obj>` in one table, addressed by an `ObjId`. The `Obj` trait "
+            "has a method per message kind (float, bang, list, anything, clock, perform for DSP) plus a description "
+            "of its inlets and outlets. Patches are flattened into this table when they load (patch.rs): subpatches "
+            "and abstractions become objects of their own canvases, and a subpatch box is represented by its "
+            "[inlet] and [outlet] objects. Receive names bind to objects in a table that `send` looks up."),
+          P("<b>Messages.</b> A method doesn't call the next object directly. It queues what it outputs on its "
+            "context (`cx.out`), and the engine dispatches that queue depth first once the method returns, which "
+            "gives Pd's order of execution without deep recursion. Objects that loop in Pd's C code (such as "
+            "[until] or [text sequence]) ask to be resumed (`cx.repeat()`) once their earlier outputs have been "
+            "dispatched."),
+          P("<b>Time.</b> Logical time advances in blocks of 64 samples. Clocks sit in a binary heap ordered by "
+            "logical time; each block fires the ones due before it ends, in order, so a [metro] at 1 ms is as exact "
+            "as in Pd. Rescheduling a clock bumps a generation number, so stale entries are skipped."),
+          KeepTogether([block_diagram(), P("What one call of Engine::tick() does, left to right: 64 samples of logical time (1.33 ms at 48 kHz).", "cap")]),
+          P("<b>DSP chain.</b> When a signal cord or object changes, the chain is rebuilt: signal objects are put in "
+            "dependency order as steps, and every signal outlet gets a slice of one shared buffer. A step's inlet "
+            "sums its sources by sample offset. Channel counts are worked out in the same order, for Pd 0.54's "
+            "multichannel signals: objects marked <i>Wrap</i> run once per channel (narrower inputs reused "
+            "cyclically, as in Pd), <i>Custom</i> ones handle channels themselves, and one-channel objects given a "
+            "multichannel input report an error and output silence, as Pd does. [switch~] and [block~] switch a "
+            "subpatch's DSP on and off (block sizes other than 64 aren't supported yet)."),
+          H2("Audio and MIDI"),
+          P("The engine thread keeps the output ring filled to the audio buffer setting (20 ms by default) plus one "
+            "device period, computing blocks only when there is room. The device callback just pops samples and "
+            "converts them to the device's format (float or 8- to 64-bit integers), so a slow message or a patch "
+            "edit never blocks the sound card. Input works the same way in the other direction. Without a device "
+            "the engine follows the system clock. On Linux, rpd is a single JACK client with all its ports, audio "
+            "and MIDI, passed through the same kind of lock-free rings. Other MIDI arrives on midir callbacks and "
+            "reaches the engine through a channel, delivered at the next block."),
+          PageBreak(),
+          H2("The editor"),
+          P("The editor draws everything itself into an ARGB framebuffer (lines, boxes, Liberation Mono text via "
+            "fontdue), then uploads it to SDL as one texture per frame. It redraws only when something it shows "
+            "has changed (a hash of the visible state), so an idle patch costs almost nothing."),
+          P("Its <b>document model</b> (doc.rs) mirrors the .pd file: boxes, positions, text and cords. Each box "
+            "remembers which engine objects and canvases it created, so retyping or deleting a box replaces only "
+            "those objects while the rest of the patch keeps running. The <b>history</b> stores a snapshot of the "
+            "patch per edit in a tree of nodes with named branches; checking out a node <i>morphs</i> the live "
+            "patch into it, rebuilding only the boxes that differ."),
+          P("The engine isn't thread-safe (it uses `Rc` and `RefCell`, and the editor's documents hold references "
+            "into it), so it sits behind one mutex. The engine thread holds the lock only while it computes blocks; "
+            "the editor holds it to handle input and build a frame, and presents the frame without it. A flag tells "
+            "a busy engine to let a waiting editor in, so neither can starve the other."),
+          H2("Gem"),
+          P("The engine never calls OpenGL. Each frame, [gemwin]'s clock sends a render message down every "
+            "[gemhead] chain in priority order; the objects record the GL calls Gem would make (matrices, vertices, "
+            "textures, shaders) into a frame, each object's post-render step running after its children. The "
+            "finished frame goes straight to the render thread, which owns the GL context and replays it. The "
+            "editor thread owns the SDL window, so it creates the Gem window and passes its input back to the "
+            "engine for [gemmouse] and [gemkeyboard]. When docked, the render thread draws into an offscreen "
+            "framebuffer and reads the pixels back for the editor's pane. Images and video are decoded by ffmpeg "
+            "processes, each read on its own thread a few frames ahead."),
+          H2("Source map"),
+          table([["Source", "Lines", "What it holds"],
+                 ["src/main.rs", "1,161", "command line, startup, devices, the engine and editor threads"],
+                 ["src/engine.rs", "1,470", "object table, dispatch, scheduler, DSP chain, multichannel"],
+                 ["src/atom.rs", "562", "atoms, messages, Pd's text format (.pd files, FUDI)"],
+                 ["src/patch.rs", "335", "loading .pd files, flattening subpatches and abstractions"],
+                 ["src/objects/", "10,407", "the objects: control, math, lists, text, signal, filters, delays, tables, expr, files, network, MIDI, GUI, clone, afile~"],
+                 ["src/gui/", "10,713", "the editor: drawing, documents, history, panels, routing, help"],
+                 ["src/gem/", "10,073", "Gem objects, the GL renderer, media via ffmpeg"],
+                 ["src/io.rs, jackio.rs", "553", "audio and MIDI settings, scanning, rpd's JACK client"],
+                 ["src/sound.rs", "370", "decoding sound files for the browser, conversion to WAV"],
+                 ["src/paths.rs", "60", "per-platform folders (XDG, ~/Library, %APPDATA%)"],
+                 ["tests/", "", "gen.py writes the test patches; compare.py runs Pd and rpd and compares"],
+                 ["winbuild/, macbuild/", "", "the Windows cross-build (zig, NSIS) and the macOS app (GitHub Actions)"]],
+                [0.24, 0.09, 0.67]),
           PageBreak()]
 
     # ------------------------------------------------------------- credits
