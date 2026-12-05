@@ -1326,7 +1326,7 @@ fn sphere(gm: &mut GemWorld, r: f32, slices: usize, stacks: usize, draw: u32, te
         let theta = if j == slices { 0.0 } else { j as f32 * dtheta };
         [-theta.sin() * rho.sin(), theta.cos() * rho.sin(), nsign * rho.cos()]
     };
-    let mut put = |gm: &mut GemWorld, v: [f32; 3], s: f32, t: f32| {
+    let put = |gm: &mut GemWorld, v: [f32; 3], s: f32, t: f32| {
         gm.n(v[0] * nsign, v[1] * nsign, v[2] * nsign);
         if tex {
             gm.t(s * xs, t * ys);

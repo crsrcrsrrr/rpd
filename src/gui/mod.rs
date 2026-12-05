@@ -2616,7 +2616,6 @@ impl Gui {
             if let Some(cn) = self.insert_into.take() {
                 self.insert_on_cord(e, i, cn);
             }
-            let c = cvm(&mut self.docs, self.cur);
             if let Some(src) = self.autopatch.take() {
                 let c = cvm(&mut self.docs, self.cur);
                 if src < c.boxes.len() && !c.boxes[src].inst.outs.is_empty() && !c.boxes[i].inst.ins.is_empty() {

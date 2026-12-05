@@ -589,6 +589,7 @@ impl Obj for VLine {
             _ => {}
         }
     }
+    #[allow(unused_assignments)] // the same steps as Pd's vline~ (d_ctl.c)
     fn perform(&mut self, _: &[f32], outs: &mut [f32], cx: &mut DspCx) {
         let n = cx.n;
         let mspersamp = 1000.0 / cx.w.sr;

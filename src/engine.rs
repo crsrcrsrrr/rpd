@@ -177,7 +177,6 @@ pub struct World {
     pub nin: usize,
     pub paths: Vec<PathBuf>,
     pub pending: Vec<Cmd>,
-    pub rand_seed: u32,
     pub verbose: bool,
     pub next_dollar0: u32,
     /// -check mode: load only, no loadbang
@@ -253,7 +252,6 @@ impl World {
             nin,
             paths: vec![],
             pending: vec![],
-            rand_seed: 307 * 1319,
             verbose: false,
             next_dollar0: 1000,
             no_loadbang: false,

@@ -512,15 +512,24 @@ fn run_batch(o: &Opts, quit: Arc<AtomicBool>) {
         }
         e.tick();
         e.w.midi_out.clear();
-        Some(true)
+        Some(Duration::ZERO)
     });
 }
 
 /// Run the scheduler on this thread until it stops.
-fn run_alone(e: &mut Engine, mut step: impl FnMut(&mut Engine) -> Option<bool>) {
-    while let Some(did) = step(e) {
-        if !did {
-            std::thread::sleep(Duration::from_micros(500));
+/// What a scheduler step returns: None to stop, else how long to sleep before the next
+/// (zero: it computed something, go again).
+type Nap = Option<Duration>;
+
+/// Sleep until a block is due (between 0.2 and 5 ms; `ms` may be fractional).
+fn nap_ms(ms: f64) -> Duration {
+    Duration::from_secs_f64((ms / 1000.0).clamp(0.0002, 0.005))
+}
+
+fn run_alone(e: &mut Engine, mut step: impl FnMut(&mut Engine) -> Nap) {
+    while let Some(nap) = step(e) {
+        if !nap.is_zero() {
+            std::thread::sleep(nap);
         }
     }
 }
@@ -538,7 +547,7 @@ unsafe impl Send for Locked {}
 /// takes the lock only while it computes blocks; the editor takes it to handle input and
 /// draw a frame, and shows the frame (texture upload, present) without it.  Returns the
 /// engine and editor when the editor asks for new audio/MIDI settings.
-fn run_split(e: Engine, mut g: gui::Gui, mut step: impl FnMut(&mut Engine) -> Option<bool> + Send) -> Option<(Engine, gui::Gui)> {
+fn run_split(e: Engine, mut g: gui::Gui, mut step: impl FnMut(&mut Engine) -> Nap + Send) -> Option<(Engine, gui::Gui)> {
     use std::sync::Mutex;
     let shared = Mutex::new(Locked(e));
     let stop = AtomicBool::new(false);
@@ -558,8 +567,8 @@ fn run_split(e: Engine, mut g: gui::Gui, mut step: impl FnMut(&mut Engine) -> Op
                     };
                     match r {
                         None => break,
-                        Some(false) => std::thread::sleep(Duration::from_micros(500)),
-                        Some(true) => {}
+                        Some(nap) if !nap.is_zero() => std::thread::sleep(nap),
+                        Some(_) => {}
                     }
                     // let a waiting editor have its frame (but don't wait on it forever)
                     let mut spins = 0;
@@ -816,7 +825,7 @@ fn build_audio(d: Device, io: &io::IoSettings) -> Result<Audio, String> {
                     ic.channels = nin as u16;
                 }
                 in_devch = ic.channels as usize;
-                let (mut ip, ic2) = rtrb::RingBuffer::<f32>::new(cap * 2);
+                let (ip, ic2) = rtrb::RingBuffer::<f32>::new(cap * 2);
                 let st = {
                     use cpal::SampleFormat as F;
                     match icfg.sample_format() {
@@ -971,7 +980,8 @@ fn session(o: &Opts, io: &io::IoSettings, dev: Option<Device>, err: Option<Strin
             let target_base = ((io.audiobuf / 1000.0) * e.w.sr) as usize * devch;
             let mut inbuf = vec![0.0f32; block * in_devch.max(1)];
             let live2 = live.clone();
-            let mut step = move |e: &mut Engine| -> Option<bool> {
+            let block_ms = block as f64 * 1000.0 / e.w.sr;
+            let mut step = move |e: &mut Engine| -> Nap {
                 drain(e, &rx.lock().unwrap_or_else(|p| p.into_inner()));
                 if e.w.quit || quit.load(Ordering::Relaxed) || limit.map(|l| e.w.time >= l).unwrap_or(false) {
                     return None;
@@ -1010,7 +1020,11 @@ fn session(o: &Opts, io: &io::IoSettings, dev: Option<Device>, err: Option<Strin
                         break;
                     }
                 }
-                Some(did)
+                if did {
+                    return Some(Duration::ZERO);
+                }
+                // the ring is full: come back after about half a block has been played
+                Some(nap_ms(block_ms / 2.0))
             };
             // fill the ring before the device starts pulling from it (no underruns at startup)
             if step(&mut e).is_none() {
@@ -1037,7 +1051,7 @@ fn session(o: &Opts, io: &io::IoSettings, dev: Option<Device>, err: Option<Strin
             // no audio: follow the system clock
             let mut start = Instant::now();
             let mut t0 = e.w.time;
-            let step = move |e: &mut Engine| -> Option<bool> {
+            let step = move |e: &mut Engine| -> Nap {
                 drain(e, &rx.lock().unwrap_or_else(|p| p.into_inner()));
                 if e.w.quit || quit.load(Ordering::Relaxed) || limit.map(|l| e.w.time >= l).unwrap_or(false) {
                     return None;
@@ -1053,9 +1067,10 @@ fn session(o: &Opts, io: &io::IoSettings, dev: Option<Device>, err: Option<Strin
                 if e.w.time <= due {
                     Midi::pump(&mut midi, e);
                     e.tick();
-                    Some(true)
+                    Some(Duration::ZERO)
                 } else {
-                    Some(false)
+                    // sleep until this block is due
+                    Some(nap_ms(e.w.time - due))
                 }
             };
             match gui.take() {
