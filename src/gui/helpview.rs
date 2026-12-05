@@ -20,7 +20,7 @@ const COLUMNS: [&[Section]; 3] = [
                 ("Ctrl+Shift+L", "list box"),
                 ("double-click", "edit a box's text"),
                 ("Enter", "finish typing (Shift: newline)"),
-                ("drag outlet", "make a cord"),
+                ("drag outlet", "make a cord (snaps to inlets)"),
                 ("click cord", "select it"),
                 ("Del / Bksp", "delete the selection"),
                 ("arrows", "nudge (Shift: 10 px)"),

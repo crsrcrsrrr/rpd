@@ -51,6 +51,8 @@ const BAR_H: i32 = 22;
 const CON_LINES: i32 = 7;
 const IOW: i32 = 7;
 const IOH: i32 = 3;
+/// a cord being dragged snaps to an inlet within this distance (patch pixels) of the pointer
+const SNAP_R: i32 = 28;
 const FRAME: Duration = Duration::from_millis(16);
 /// how long a cord glows after carrying a message
 const FLASH: Duration = Duration::from_millis(250);
@@ -349,6 +351,8 @@ pub struct Gui {
     close_x: Option<(i32, i32)>,
     /// the top bar's VU and channel label: x range (click: next channel count)
     vu_x: Option<(i32, i32)>,
+    /// the inlet a dragged cord snaps to: (box, inlet)
+    cord_snap: Option<(usize, usize)>,
     /// the right-click menu, when up
     popup: Option<popup::Popup>,
     /// the cord under the pointer (its message / signal card)
@@ -409,7 +413,8 @@ pub struct Gui {
 
 /// Test hook: RPD_GUI_SCRIPT=<file> drives the editor from a list of commands
 /// (`key ctrl+1`, `type osc~ 440`, `click x y`, `ctrlclick x y`, `dclick x y`,
-/// `drag x0 y0 x1 y1`, `move x y`, `wait frames`, `snap file.ppm`, `quit`), one per frame.
+/// `drag x0 y0 x1 y1`, `press x y` / `release x y`, `move x y`, `wait frames`,
+/// `snap file.ppm`, `quit`), one per frame.
 /// It calls the event handlers directly, so it runs under SDL_VIDEODRIVER=offscreen.
 struct Script {
     lines: Vec<String>,
@@ -642,6 +647,7 @@ impl Gui {
             crumbs: vec![],
             close_x: None,
             vu_x: None,
+            cord_snap: None,
             popup: None,
             ctl: ctlmon::CtlMon::new(),
             cord_hover: None,
@@ -1248,6 +1254,43 @@ impl Gui {
         Some(Geo { x: b.x, y: b.y, w: w.max(8), h: h.max(8), nin: need_in, nout: need_out })
     }
 
+    /// The inlet a cord dragged from (`src`, `outlet`) to `p` would snap to: on the box
+    /// under the pointer the inlet nearest in x, else the nearest inlet within SNAP_R.
+    /// Inlets that would refuse it (a signal outlet into a control inlet) and cords that
+    /// exist already don't count.
+    fn snap_inlet(&self, e: &Engine, src: usize, outlet: usize, p: (i32, i32)) -> Option<(usize, usize)> {
+        let c = self.cv();
+        let sig = c.boxes.get(src).and_then(|b| b.inst.outs.get(outlet)).map(|&(id, o)| e.is_sig_out(id, o)).unwrap_or(false);
+        let ok = |d: usize, k: usize| {
+            if d == src || c.conns.contains(&(src, outlet, d, k)) {
+                return false;
+            }
+            match c.boxes.get(d).and_then(|b| b.inst.ins.get(k)) {
+                Some(&(id, i)) => !sig || e.is_sig_in(id, i),
+                None => false,
+            }
+        };
+        if let Some(d) = self.hit_box(c, p, e) {
+            if let Some(g) = self.geo(c, d, e) {
+                if let Some(k) = (0..g.nin).filter(|&k| ok(d, k)).min_by_key(|&k| (g.io_x(k, g.nin) + IOW / 2 - p.0).abs()) {
+                    return Some((d, k));
+                }
+            }
+        }
+        let mut best: Option<(i64, usize, usize)> = None;
+        for d in 0..c.boxes.len() {
+            let Some(g) = self.geo(c, d, e) else { continue };
+            for k in 0..g.nin {
+                let (dx, dy) = ((g.io_x(k, g.nin) + IOW / 2 - p.0) as i64, (g.y - p.1) as i64);
+                let d2 = dx * dx + dy * dy;
+                if d2 <= (SNAP_R * SNAP_R) as i64 && best.map_or(true, |b| d2 < b.0) && ok(d, k) {
+                    best = Some((d2, d, k));
+                }
+            }
+        }
+        best.map(|b| (b.1, b.2))
+    }
+
     fn hit_box(&self, c: &CanvasD, p: (i32, i32), e: &Engine) -> Option<usize> {
         (0..c.boxes.len()).rev().find(|&i| self.geo(c, i, e).map(|g| g.contains(p)).unwrap_or(false))
     }
@@ -1630,6 +1673,13 @@ impl Gui {
                 self.up(e, b);
             }
             "move" => self.motion(e, (at(0), at(1))),
+            // `press x y` ... `release x y`: a drag spread over several steps (snap mid-drag)
+            "press" => {
+                let p = (at(0), at(1));
+                self.motion(e, p);
+                self.down(e, p, 1, false);
+            }
+            "release" => self.up(e, (at(0), at(1))),
             // `size W H`: resize the window (the SizeChanged event does the rest)
             "size" => {
                 let _ = self.canvas.window_mut().set_size(at(0).max(100) as u32, at(1).max(100) as u32);
@@ -1796,7 +1846,10 @@ impl Gui {
                 }
                 self.drag = Drag::TextSel { idx };
             }
-            Drag::Connect { src, outlet, .. } => self.drag = Drag::Connect { src, outlet, to: p },
+            Drag::Connect { src, outlet, .. } => {
+                self.cord_snap = self.snap_inlet(e, src, outlet, p);
+                self.drag = Drag::Connect { src, outlet, to: p };
+            }
             d @ (Drag::Value { .. } | Drag::Draw { .. }) => {
                 self.drag = d;
                 self.drag_inner(e, p);
@@ -2170,16 +2223,18 @@ impl Gui {
                 }
             }
             Drag::Connect { src, outlet, .. } => {
-                let c = self.cv();
-                if let Some(dst) = self.hit_box(c, p, e) {
-                    if let Some(g) = self.geo(c, dst, e) {
-                        if g.nin > 0 && dst != src {
-                            let k = (0..g.nin).min_by_key(|&k| (g.io_x(k, g.nin) + IOW / 2 - p.0).abs()).unwrap();
-                            let c = cvm(&mut self.docs, self.cur);
-                            if c.connect(e, (src, outlet, dst, k)) {
-                                self.docs[self.cur].dirty = true;
-                            }
-                        }
+                // the ghost's inlet, else the inlet nearest the pointer on the box under it
+                let snap = self.cord_snap.take().or_else(|| self.snap_inlet(e, src, outlet, p));
+                let target = snap.or_else(|| {
+                    let c = self.cv();
+                    let dst = self.hit_box(c, p, e)?;
+                    let g = self.geo(c, dst, e)?;
+                    (g.nin > 0 && dst != src).then(|| (dst, (0..g.nin).min_by_key(|&k| (g.io_x(k, g.nin) + IOW / 2 - p.0).abs()).unwrap()))
+                });
+                if let Some((dst, k)) = target {
+                    let c = cvm(&mut self.docs, self.cur);
+                    if c.connect(e, (src, outlet, dst, k)) {
+                        self.docs[self.cur].dirty = true;
                     }
                 }
             }
@@ -3306,7 +3361,22 @@ impl Gui {
                 Drag::Connect { src, outlet, to } => {
                     if let Some(Some(g)) = geos.get(*src) {
                         let a = (g.io_x(*outlet, g.nout) + IOW / 2, g.y + g.h);
-                        self.fb.line(tx(a.0) as f32, ty(a.1) as f32, tx(to.0) as f32, ty(to.1) as f32, FG, z as f32);
+                        let snapped = self.cord_snap.and_then(|(d, k)| geos.get(d).and_then(|o| o.as_ref()).map(|gd| (gd, k)));
+                        match snapped {
+                            Some((gd, k)) => {
+                                // ghost snap: the cord bends to the inlet it will join, which
+                                // glows; a faint line still follows the pointer
+                                let ix = gd.io_x(k, gd.nin);
+                                let b = (ix + IOW / 2, gd.y);
+                                self.fb.line(tx(b.0) as f32, ty(b.1) as f32, tx(to.0) as f32, ty(to.1) as f32, rgb(70, 70, 70), 1.0);
+                                self.fb.line(tx(a.0) as f32, ty(a.1) as f32, tx(b.0) as f32, ty(b.1) as f32, SEL, 2.0 * z as f32);
+                                for (pad, col) in [(4, rgb(60, 60, 60)), (2, SEL)] {
+                                    self.fb.rect(tx(ix) - pad, ty(gd.y) - pad, IOW * z + 2 * pad, (IOH + 1) * z + 2 * pad, col, 1);
+                                }
+                                self.fb.fill(tx(ix), ty(gd.y), IOW * z, (IOH + 1) * z, SEL);
+                            }
+                            None => self.fb.line(tx(a.0) as f32, ty(a.1) as f32, tx(to.0) as f32, ty(to.1) as f32, FG, z as f32),
+                        }
                     }
                 }
                 _ => {}
