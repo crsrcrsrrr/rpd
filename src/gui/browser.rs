@@ -5,6 +5,10 @@
 //!   lane per channel (click to play from there) and its format, length and tags.  The
 //!   header's audition toggle turns play-on-click off, to just look at files.
 //! - OBJ (Ctrl+Shift+O): every object class rpd has; click to place one, ? for its help.
+//!
+//! Both tabs have a search field under the header (click it, then type): FILES searches
+//! the folder shown and its subfolders for patches, sounds and folders whose path holds
+//! every word typed; OBJ filters the classes.  Enter takes the first match, Escape clears.
 
 use super::*;
 use crate::sound;
@@ -14,7 +18,14 @@ use std::sync::Arc;
 
 pub const SIDE_W: i32 = 250;
 const ROW: i32 = LH + 6;
-const HEAD: i32 = 2 * ROW + 6;
+const HEAD: i32 = 3 * ROW + 6;
+/// the search field: its row in the header
+const SEARCH_ROW: i32 = 2;
+/// a search looks at no more than this many folder entries, and lists this many matches
+const SEARCH_VISIT: usize = 50_000;
+const SEARCH_MAX: usize = 500;
+/// and goes no deeper than this below the folder shown
+const SEARCH_DEPTH: usize = 12;
 const CONV_W: i32 = 40;
 const HELP_W: i32 = 22;
 /// the audition toggle in the FILES header: x range
@@ -25,7 +36,7 @@ const BUCKETS: usize = 1024;
 /// sample rates the converter offers; None = keep the file's
 const RATES: &[Option<u32>] = &[None, Some(44100), Some(48000), Some(88200), Some(96000), Some(22050)];
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
     Up,
     Dir,
@@ -34,6 +45,7 @@ enum Kind {
 }
 
 struct Entry {
+    /// the file name; a search result's path below the folder shown
     name: String,
     path: PathBuf,
     kind: Kind,
@@ -125,6 +137,7 @@ pub enum Tab {
 }
 
 /// A row of the object list: a group heading, or a class.
+#[derive(Clone)]
 enum ORow {
     Head(&'static str),
     Class(String),
@@ -150,11 +163,162 @@ pub struct Browser {
     jobs: Vec<(PathBuf, Receiver<Result<PathBuf, String>>)>,
     /// the last file made, to mark it in the list
     made: Option<PathBuf>,
+    /// the search field's text: FILES, OBJ
+    query: String,
+    oquery: String,
+    /// keys go to the search field
+    pub typing: bool,
+    /// FILES search results (shown instead of the folder while there is a query), and
+    /// whether the search stopped at SEARCH_VISIT / SEARCH_MAX
+    found: Vec<Entry>,
+    cut: bool,
+    /// the search running: its query, and the results to come
+    searching: Option<(String, Receiver<(Vec<Entry>, bool)>)>,
+    /// tells a superseded search thread to stop
+    search_gen: Arc<std::sync::atomic::AtomicU64>,
+    /// OBJ rows matching `oquery`
+    ofound: Vec<ORow>,
+}
+
+/// Every word of `q` (case ignored) appears in `text`.
+fn matches_words(text: &str, q: &str) -> bool {
+    let t = text.to_lowercase();
+    q.to_lowercase().split_whitespace().all(|w| t.contains(w))
+}
+
+/// What a file is to the browser, or None for files it doesn't list.
+fn kind_of(path: &Path) -> Option<Kind> {
+    if path.is_dir() {
+        Some(Kind::Dir)
+    } else if path.extension().map(|x| x == "pd").unwrap_or(false) {
+        Some(Kind::Patch)
+    } else if sound::is_sound(path) {
+        Some(Kind::Sound)
+    } else {
+        None
+    }
+}
+
+/// Search `root` and its subfolders (hidden ones skipped) for entries whose path below
+/// `root` holds every word of `q`; breadth first, so nearer matches come first.  Stops
+/// early when `gen` moves on from `mine` (a newer search started).
+fn search(root: &Path, q: &str, gen: &std::sync::atomic::AtomicU64, mine: u64) -> (Vec<Entry>, bool) {
+    use std::sync::atomic::Ordering;
+    let mut out = vec![];
+    let mut visited = 0;
+    let mut queue = std::collections::VecDeque::from([(root.to_path_buf(), 0usize)]);
+    while let Some((dir, depth)) = queue.pop_front() {
+        if gen.load(Ordering::Relaxed) != mine {
+            return (vec![], false);
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let mut items: Vec<_> = rd.flatten().collect();
+        items.sort_by_key(|d| d.file_name().to_string_lossy().to_lowercase());
+        for d in items {
+            visited += 1;
+            if visited > SEARCH_VISIT || out.len() >= SEARCH_MAX {
+                return (out, true);
+            }
+            let name = d.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = d.path();
+            let is_dir = d.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            let Some(kind) = (if is_dir { Some(Kind::Dir) } else { kind_of(&path) }) else { continue };
+            let rel = path.strip_prefix(root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or(name);
+            if matches_words(&rel, q) {
+                out.push(Entry { name: rel, path: path.clone(), kind });
+            }
+            if is_dir && depth + 1 < SEARCH_DEPTH {
+                queue.push_back((path, depth + 1));
+            }
+        }
+    }
+    (out, false)
 }
 
 impl Browser {
     pub fn busy(&self) -> bool {
-        self.decoding.is_some() || !self.jobs.is_empty()
+        self.decoding.is_some() || !self.jobs.is_empty() || self.searching.is_some()
+    }
+
+    /// What the search shows, for the editor's redraw check.
+    pub fn search_state(&self) -> (bool, String, String, usize, bool) {
+        (self.typing, self.query.clone(), self.oquery.clone(), self.found.len(), self.searching.is_some())
+    }
+
+    /// The FILES rows shown: the folder, or the search results while there is a query.
+    fn rows(&self) -> &[Entry] {
+        if self.query.trim().is_empty() {
+            &self.entries
+        } else {
+            &self.found
+        }
+    }
+
+    /// The OBJ rows shown: all classes by group, or the matches.
+    fn orows(&self) -> &[ORow] {
+        if self.oquery.trim().is_empty() {
+            &self.objs
+        } else {
+            &self.ofound
+        }
+    }
+
+    /// The search field's text for the tab shown.
+    fn query_mut(&mut self) -> &mut String {
+        if self.tab == Tab::Objects {
+            &mut self.oquery
+        } else {
+            &mut self.query
+        }
+    }
+
+    /// The query changed: start the FILES search (in the background) or filter OBJ.
+    fn search_changed(&mut self) {
+        if self.tab == Tab::Objects {
+            self.oscroll = 0;
+            let q = self.oquery.clone();
+            self.ofound = self.objs.iter().filter(|r| matches!(r, ORow::Class(n) if matches_words(n, &q))).cloned().collect();
+            // the name itself (or its ~ form) first, then names starting with the query,
+            // shorter ones first
+            let ql = q.trim().to_lowercase();
+            let tl = format!("{}~", ql);
+            self.ofound.sort_by_key(|r| match r {
+                ORow::Class(n) => {
+                    let n = n.to_lowercase();
+                    (n != ql && n != tl, !n.starts_with(&ql), n.len(), n)
+                }
+                ORow::Head(_) => (true, true, 0, String::new()),
+            });
+            return;
+        }
+        use std::sync::atomic::Ordering;
+        self.scroll = 0;
+        let mine = self.search_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let q = self.query.trim().to_string();
+        if q.is_empty() {
+            self.searching = None;
+            self.found.clear();
+            self.cut = false;
+            return;
+        }
+        let (tx, rx) = channel();
+        let (root, gen, q2) = (self.dir.clone(), self.search_gen.clone(), q.clone());
+        std::thread::spawn(move || {
+            let r = search(&root, &q2, &gen, mine);
+            if gen.load(Ordering::Relaxed) == mine {
+                let _ = tx.send(r);
+            }
+        });
+        self.searching = Some((q, rx));
+    }
+
+    /// Clear the search field of the tab shown.
+    fn clear_search(&mut self) {
+        self.query_mut().clear();
+        self.search_changed();
     }
 
     fn rate(&self) -> Option<u32> {
@@ -164,6 +328,12 @@ impl Browser {
     fn list(&mut self, dir: &Path) {
         self.dir = dir.to_path_buf();
         self.scroll = 0;
+        if !self.query.is_empty() {
+            self.query.clear();
+            let tab = std::mem::replace(&mut self.tab, Tab::Files);
+            self.search_changed();
+            self.tab = tab;
+        }
         self.refresh();
     }
 
@@ -176,15 +346,7 @@ impl Browser {
                     continue;
                 }
                 let path = d.path();
-                let kind = if path.is_dir() {
-                    Kind::Dir
-                } else if path.extension().map(|x| x == "pd").unwrap_or(false) {
-                    Kind::Patch
-                } else if sound::is_sound(&path) {
-                    Kind::Sound
-                } else {
-                    continue;
-                };
+                let Some(kind) = kind_of(&path) else { continue };
                 v.push(Entry { name, path, kind });
             }
         }
@@ -242,6 +404,11 @@ impl Gui {
             }
         }
         self.files.objs = rows;
+        if !self.files.oquery.is_empty() {
+            let tab = std::mem::replace(&mut self.files.tab, Tab::Objects);
+            self.files.search_changed();
+            self.files.tab = tab;
+        }
     }
 
     pub(super) fn browser_toggle(&mut self, e: &mut Engine) {
@@ -270,16 +437,29 @@ impl Gui {
 
     pub(super) fn browser_wheel(&mut self, dy: i32) {
         if self.files.tab == Tab::Objects {
-            let max = self.files.objs.len().saturating_sub(self.rows_shown());
+            let max = self.files.orows().len().saturating_sub(self.rows_shown());
             self.files.oscroll = (self.files.oscroll as i64 + dy as i64 * 3).clamp(0, max as i64) as usize;
             return;
         }
-        let max = self.files.entries.len().saturating_sub(self.rows_shown());
+        let max = self.files.rows().len().saturating_sub(self.rows_shown());
         self.files.scroll = (self.files.scroll as i64 + dy as i64 * 3).clamp(0, max as i64) as usize;
     }
 
     /// Each frame: pick up decoded sounds and finished conversions; notice playback end.
     pub(super) fn browser_poll(&mut self, e: &mut Engine) {
+        if let Some((q, rx)) = &self.files.searching {
+            match rx.try_recv() {
+                Ok((found, cut)) => {
+                    if *q == self.files.query.trim() {
+                        self.files.found = found;
+                        self.files.cut = cut;
+                    }
+                    self.files.searching = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.files.searching = None,
+                Err(_) => {}
+            }
+        }
         if let Some((p, rx)) = &self.files.decoding {
             if let Ok(r) = rx.try_recv() {
                 let p = p.clone();
@@ -364,12 +544,21 @@ impl Gui {
             return;
         }
         let y = m.1 - self.top();
+        // the search field: focus it; its x clears it
+        if (SEARCH_ROW * ROW..(SEARCH_ROW + 1) * ROW).contains(&y) {
+            if !self.files.query_mut().is_empty() && m.0 >= SIDE_W - 8 - 2 * CW {
+                self.files.clear_search();
+            }
+            self.files.typing = true;
+            return;
+        }
+        self.files.typing = false;
         if self.files.tab == Tab::Objects {
             if y < HEAD {
                 return;
             }
             let k = ((y - HEAD) / ROW) as usize + self.files.oscroll;
-            let Some(ORow::Class(n)) = self.files.objs.get(k) else { return };
+            let Some(ORow::Class(n)) = self.files.orows().get(k) else { return };
             let n = n.clone();
             if m.0 >= SIDE_W - HELP_W - 6 {
                 self.open_help(e, &n);
@@ -395,7 +584,7 @@ impl Gui {
             return;
         }
         let k = ((y - HEAD) / ROW) as usize + self.files.scroll;
-        let Some(en) = self.files.entries.get(k) else { return };
+        let Some(en) = self.files.rows().get(k) else { return };
         let (path, kind) = (en.path.clone(), en.kind);
         match kind {
             Kind::Up | Kind::Dir => self.files.list(&path),
@@ -462,18 +651,20 @@ impl Gui {
     fn draw_objects(&mut self) {
         let y0 = self.top();
         let ty = |row: i32| y0 + row * ROW + (ROW - LH) / 2;
-        let n = self.files.objs.iter().filter(|r| matches!(r, ORow::Class(_))).count();
+        let n = self.files.orows().iter().filter(|r| matches!(r, ORow::Class(_))).count();
         self.font.text(&mut self.fb, 8, ty(0), "OBJECTS", SEL, 1);
         let c = format!("{}", n);
         self.font.text(&mut self.fb, SIDE_W - 8 - c.len() as i32 * CW, ty(0), &c, DIM, 1);
         self.font.text(&mut self.fb, 8, ty(1), "click: place   ?: help", DIM, 1);
+        self.draw_search(if self.files.orows().is_empty() { "no match" } else { "" });
         self.fb.fill(0, y0 + HEAD - 4, SIDE_W - 1, 1, BAR_LINE);
         let rows = self.rows_shown();
         let mouse_row = if self.in_browser(self.mouse) && self.mouse.1 >= y0 + HEAD { Some(((self.mouse.1 - y0 - HEAD) / ROW) as usize + self.files.oscroll) } else { None };
-        for (r, k) in (self.files.oscroll..self.files.objs.len()).take(rows).enumerate() {
+        let orows = self.files.orows().to_vec();
+        for (r, k) in (self.files.oscroll..orows.len()).take(rows).enumerate() {
             let y = y0 + HEAD + r as i32 * ROW;
             let tyy = y + (ROW - LH) / 2;
-            match &self.files.objs[k] {
+            match &orows[k] {
                 ORow::Head(h) => {
                     self.font.text(&mut self.fb, 8, tyy, h, DIM, 1);
                     self.fb.fill(8 + (h.chars().count() as i32 + 1) * CW, y + ROW / 2, SIDE_W - 24 - (h.chars().count() as i32 + 1) * CW, 1, BAR_LINE);
@@ -495,6 +686,98 @@ impl Gui {
                 }
             }
         }
+    }
+
+    /// The search field (header row SEARCH_ROW), with `status` (match count) at its right.
+    fn draw_search(&mut self, status: &str) {
+        let y = self.top() + SEARCH_ROW * ROW;
+        let (bx, bw, bh) = (6, SIDE_W - 13, ROW - 4);
+        let typing = self.files.typing;
+        let hot = self.in_browser(self.mouse) && (y..y + ROW).contains(&self.mouse.1);
+        self.fb.fill(bx, y + 2, bw, bh, rgb(22, 22, 22));
+        self.fb.rect(bx, y + 2, bw, bh, if typing { SEL } else if hot { FG } else { rgb(60, 60, 60) }, 1);
+        let ty = y + (ROW - LH) / 2;
+        let q = if self.files.tab == Tab::Objects { self.files.oquery.clone() } else { self.files.query.clone() };
+        let clear = !q.is_empty();
+        let right = if clear { 2 * CW + 4 } else { 0 } + if status.is_empty() { 0 } else { (status.chars().count() as i32 + 1) * CW };
+        let room = ((bw - 12 - right) / CW).max(1) as usize;
+        if q.is_empty() && !typing {
+            self.font.text(&mut self.fb, bx + 6, ty, if self.files.tab == Tab::Objects { "search objects" } else { "search files" }, DIM, 1);
+        } else {
+            let n = q.chars().count();
+            let shown: String = if n + 1 > room { q.chars().skip(n + 1 - room).collect() } else { q.clone() };
+            self.font.text(&mut self.fb, bx + 6, ty, &shown, FG, 1);
+            if typing {
+                let cx = bx + 6 + shown.chars().count() as i32 * CW;
+                self.fb.fill(cx, y + 5, 2, ROW - 10, SEL);
+            }
+        }
+        let mut rx = bx + bw - 4;
+        if clear {
+            rx -= 2 * CW;
+            self.font.text(&mut self.fb, rx + CW / 2, ty, "x", if hot && self.mouse.0 >= rx { FG } else { DIM }, 1);
+            rx -= 4;
+        }
+        if !status.is_empty() {
+            rx -= status.chars().count() as i32 * CW;
+            self.font.text(&mut self.fb, rx, ty, status, DIM, 1);
+        }
+    }
+
+    /// Typed text while the search field has the keys.
+    pub(super) fn search_text(&mut self, s: &str) -> bool {
+        if !(self.files.open && self.files.typing) {
+            return false;
+        }
+        self.files.query_mut().push_str(s);
+        self.files.search_changed();
+        true
+    }
+
+    /// A key while the search field has the keys: Enter takes the first match, Escape
+    /// clears (or, empty, leaves the field), Backspace deletes.  Other keys without Ctrl
+    /// are swallowed so they don't edit the patch.
+    pub(super) fn search_key(&mut self, e: &mut Engine, k: Keycode, ctrl: bool) -> bool {
+        if !(self.files.open && self.files.typing) || ctrl {
+            return false;
+        }
+        match k {
+            Keycode::Escape => {
+                if self.files.query_mut().is_empty() {
+                    self.files.typing = false;
+                } else {
+                    self.files.clear_search();
+                }
+            }
+            Keycode::Backspace => {
+                self.files.query_mut().pop();
+                self.files.search_changed();
+            }
+            Keycode::Return | Keycode::KpEnter => {
+                if self.files.tab == Tab::Objects {
+                    let first = self.files.orows().iter().find_map(|r| match r {
+                        ORow::Class(n) => Some(n.clone()),
+                        _ => None,
+                    });
+                    if let Some(n) = first {
+                        self.files.typing = false;
+                        self.place_obj(e, &n);
+                    }
+                } else if let Some(en) = self.files.rows().first() {
+                    let (path, kind) = (en.path.clone(), en.kind);
+                    match kind {
+                        Kind::Up | Kind::Dir => self.files.list(&path),
+                        Kind::Patch => {
+                            self.files.typing = false;
+                            self.open(e, &path);
+                        }
+                        Kind::Sound => self.audition(e, path),
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
     }
 
     pub(super) fn draw_browser(&mut self, e: &Engine) {
@@ -528,13 +811,25 @@ impl Gui {
         let n = dir.chars().count();
         let shown: String = if n > cols { std::iter::once('…').chain(dir.chars().skip(n - cols + 1)).collect() } else { dir };
         self.font.text(&mut self.fb, 8, ty(1), &shown, DIM, 1);
+        let status = if self.files.query.trim().is_empty() {
+            String::new()
+        } else if self.files.searching.is_some() {
+            "...".to_string()
+        } else if self.files.cut {
+            format!("{}+", self.files.found.len())
+        } else {
+            format!("{}", self.files.found.len())
+        };
+        self.draw_search(&status);
         self.fb.fill(x0, y0 + HEAD - 4, SIDE_W - 1, 1, BAR_LINE);
         // entries
         let rows = self.rows_shown();
         let mouse_row = if self.in_browser(self.mouse) && self.mouse.1 >= y0 + HEAD { Some(((self.mouse.1 - y0 - HEAD) / ROW) as usize + self.files.scroll) } else { None };
         let progress = e.w.preview.as_ref().map(|p| p.pos / (p.data.len() / p.ch.max(1)).max(1) as f64);
-        for (r, k) in (self.files.scroll..self.files.entries.len()).take(rows).enumerate() {
-            let en = &self.files.entries[k];
+        let searching = !self.files.query.trim().is_empty();
+        let n_rows = self.files.rows().len();
+        for (r, k) in (self.files.scroll..n_rows).take(rows).enumerate() {
+            let en = &self.files.rows()[k];
             let y = y0 + HEAD + r as i32 * ROW;
             let tyy = y + (ROW - LH) / 2;
             if mouse_row == Some(k) {
@@ -566,8 +861,14 @@ impl Gui {
             if en.kind == Kind::Dir {
                 name.push('/');
             }
-            if name.chars().count() > room {
-                name = name.chars().take(room.saturating_sub(1)).chain(std::iter::once('…')).collect();
+            let len = name.chars().count();
+            if len > room {
+                name = if searching {
+                    // a result's path: keep its end, the file name
+                    std::iter::once('…').chain(name.chars().skip(len + 1 - room)).collect()
+                } else {
+                    name.chars().take(room.saturating_sub(1)).chain(std::iter::once('…')).collect()
+                };
             }
             let ncol = if self.files.made.as_ref() == Some(&en.path) { ON } else { col };
             self.font.text(&mut self.fb, 20, tyy, &name, ncol, 1);
@@ -581,7 +882,11 @@ impl Gui {
                 self.font.text(&mut self.fb, lx, tyy, label, if hot { BADGE_TEXT } else { FG }, 1);
             }
         }
-        if self.files.entries.is_empty() {
+        if searching {
+            if n_rows == 0 && self.files.searching.is_none() {
+                self.font.text(&mut self.fb, 8, y0 + HEAD + 4, "(nothing found here or below)", DIM, 1);
+            }
+        } else if self.files.entries.is_empty() {
             self.font.text(&mut self.fb, 8, y0 + HEAD + 4, "(no patches or sounds)", DIM, 1);
         }
         self.draw_wave(e);

@@ -1469,6 +1469,7 @@ impl Gui {
         }
         if self.files.open {
             (self.files.busy(), self.in_browser(self.mouse), self.files.tab).hash(&mut h);
+            self.files.search_state().hash(&mut h);
             if self.in_browser(self.mouse) {
                 self.mouse.hash(&mut h);
             }
@@ -1921,6 +1922,9 @@ impl Gui {
         if self.in_ctl(m) && self.prompt.is_none() {
             self.ctl_click(e, m);
             return;
+        }
+        if !self.in_browser(m) {
+            self.files.typing = false;
         }
         if self.in_browser(m) && self.prompt.is_none() {
             self.insp_commit(e);
@@ -2443,6 +2447,9 @@ impl Gui {
             t.push_str(s);
             return;
         }
+        if self.search_text(s) {
+            return;
+        }
         if let Some((_, t)) = &mut self.insp_edit {
             t.push_str(s);
             return;
@@ -2493,6 +2500,9 @@ impl Gui {
                 }
                 _ => {}
             }
+            return;
+        }
+        if self.search_key(e, k, ctrl) {
             return;
         }
         if self.insp_edit.is_some() && !ctrl && self.insp_key(e, k) {

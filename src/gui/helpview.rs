@@ -84,6 +84,8 @@ const COLUMNS: [&[Section]; 3] = [
                 ("Ctrl+Shift+O", "object list (? = help)"),
                 ("Ctrl+Shift+H", "help patch of the box"),
                 ("Ctrl+Shift+F", "files: browse, listen"),
+                ("search (top of panel)", "find files / objects"),
+                ("drop a .pd", "on the window: open it"),
             ],
         ),
         ("GEM", &[("v box", "live view of a Gem object"), ("d box", "dock [gemwin] in the editor"), ("window", "(in the pane) undock it")]),
