@@ -3,8 +3,8 @@
 //! - Shift held when a cord is let go: it's made and the cord stays on the pointer, for
 //!   more connections from the same outlet.
 //! - Several boxes selected: a cord from one of them into a box outside the selection
-//!   comes from every selected box (fan in); a cord from outside into one of them goes
-//!   into every selected box (fan out).
+//!   comes from every selected box (fan in).  A cord from outside into one of them goes
+//!   only into the box it's dropped on.
 //! - Exactly two boxes selected, Shift held, a cord from one into the other: outlets and
 //!   inlets are connected in parallel (outlet n+i -> inlet k+i) as far as both go.
 //! - Inserting a box into a cord: drop a box with no cords onto a cord, or right-click the
@@ -119,13 +119,6 @@ impl Gui {
             for &s in &sel {
                 if self.cv().boxes.get(s).is_some_and(|b| b.inst.outs.len() > outlet) {
                     made.push((s, outlet, dst, k));
-                }
-            }
-        } else if multi && !src_in && dst_in {
-            // fan out: into the same inlet of every selected box
-            for &t in &sel {
-                if self.cv().boxes.get(t).is_some_and(|b| b.inst.ins.len() > k) {
-                    made.push((src, outlet, t, k));
                 }
             }
         } else {

@@ -335,7 +335,7 @@ def build():
           P("As in Pd 0.51 and later: hold `Shift` when you let go of a cord and it is made, but stays on the pointer, so "
             "you can connect the same outlet to more inlets; click on an inlet to make each one, or on empty space to "
             "stop. With several boxes selected, a cord from one of them to a box outside the selection comes from every "
-            "selected box (fan in), and a cord from outside into one of them goes into all of them (fan out). With "
+            "selected box (fan in); a cord from outside into one of them goes only into the box it is dropped on. With "
             "exactly two boxes selected, a `Shift`-cord from one to the other connects outlets to inlets in parallel."),
           fig("fan_in", "Three [osc~] selected, one cord dragged to [dac~]: all three are connected.", 0.4),
           H2("Inserting a box into a cord"),

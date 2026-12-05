@@ -98,7 +98,7 @@ Covered families:
 |---|---|
 | Rendering | SDL2, drawn in software, with a HiDPI option |
 | Editing | place, connect, move, copy, paste and duplicate; grid snap; routed and 45° cords; zoom; drop a `.pd` file on the window to open it |
-| Patching | ghost snap to inlets; Pd 0.51-style multi-connect (Shift keeps the cord, fan in / fan out with a selection, parallel); insert a box into a cord by dropping it there or from the cord's right-click menu, matching signal / control |
+| Patching | ghost snap to inlets; Pd 0.51-style multi-connect (Shift keeps the cord, fan in from a selection, parallel); insert a box into a cord by dropping it there or from the cord's right-click menu, matching signal / control |
 | History | undo/redo with named branches, and a history panel |
 | Panels | file browser with search (opens patches, auditions sounds, converts to WAV), object list, examples (rpd's and Pd's), inspector, scopes, control monitor, minimap, CPU and memory gauges (Linux); split view with a draggable divider |
 | Terminal | `[term cols rows]`: a shell in the patch (PTY + VT100 colours), resizable, can fill the split pane; messages in are typed, printed lines come out |
