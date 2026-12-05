@@ -9,6 +9,7 @@ mod jackio;
 mod objects;
 mod paths;
 mod patch;
+mod piece;
 mod sound;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};

@@ -22,6 +22,10 @@ pub mod sig;
 pub mod tables;
 pub mod time;
 
+/// Objects that are rpd's own, not Pd's (listed apart in the editor's object list).
+/// Add new rpd-only classes here.
+pub const RPD_NATIVE: &[&str] = &["afile~", "term"];
+
 pub fn register_all(r: &mut HashMap<&'static str, Ctor>) {
     control::register(r);
     math::register(r);

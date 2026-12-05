@@ -776,16 +776,18 @@ impl Engine {
             None => return Err("empty object".into()),
         };
         let args: &[Atom] = if matches!(atoms.first(), Some(Atom::F(_))) { atoms } else { &atoms[1..] };
-        let ctor = self
-            .registry
-            .get(&*name)
-            .copied()
-            .ok_or_else(|| format!("{}: couldn't create", atoms.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(" ")))?;
+        let ctor = self.registry.get(&*name).copied();
         let id = self.next_id();
         let dir = self.canvases[canvas].dir.clone();
         let d0 = self.canvases[canvas].dollar0;
         let mut ncx = NewCx { w: &mut self.w, id, dir: &dir, canvas, dollar0: d0 };
-        let obj = ctor(args, &mut ncx).map_err(|e| format!("{}: {}", name, e))?;
+        let made = match ctor {
+            Some(ctor) => ctor(args, &mut ncx),
+            // a piece (rpd's external), loaded by the patch loader's search
+            None => crate::piece::create(&name, args, &mut ncx)
+                .ok_or_else(|| format!("{}: couldn't create", atoms.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(" ")))?,
+        };
+        let obj = made.map_err(|e| format!("{}: {}", name, e))?;
         Ok(self.add(canvas, name, obj))
     }
 

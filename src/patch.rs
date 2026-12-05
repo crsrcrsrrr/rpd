@@ -263,6 +263,8 @@ pub fn locate_abstraction(e: &Engine, canvas: CanvasId, paths: &[PathBuf], name:
     let mut dirs: Vec<PathBuf> = vec![e.canvases[canvas].dir.clone()];
     dirs.extend(paths.iter().cloned());
     dirs.extend(e.w.paths.iter().cloned());
+    // abstraction packs installed with the pieces manager
+    dirs.extend(crate::piece::abstraction_dirs());
     for d in dirs {
         let p = d.join(&file);
         if p.is_file() {
@@ -306,7 +308,8 @@ fn create_obj(e: &mut Engine, fr: &mut Frame, atoms: &[Atom], x: f32, depth: usi
             }
         };
     }
-    if !e.registry.contains_key(name.as_str()) || name.contains('/') {
+    let piece = !e.registry.contains_key(name.as_str()) && crate::piece::find(&e.w, &e.canvases[fr.canvas].dir, &fr.paths, &name);
+    if (!e.registry.contains_key(name.as_str()) && !piece) || name.contains('/') {
         if let Some(p) = find_abstraction(e, fr, &name) {
             return match load_abstraction(e, fr.canvas, &p, &atoms[1..], depth) {
                 Ok((c, ins, outs)) => Entry::Box { inlets: ins, outlets: outs, insts: vec![c], phase: 0 },

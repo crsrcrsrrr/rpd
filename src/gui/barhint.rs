@@ -102,13 +102,14 @@ impl Gui {
                     BarBtn::Io => "settings: audio, MIDI, display  (Ctrl+,)",
                     BarBtn::Grid => "grid: show it and snap boxes to it  (Ctrl+G)",
                     BarBtn::Route => "route cords around boxes  (Ctrl+J)",
+                    BarBtn::Pieces => "pieces: manage rpd's extensions",
                 }
                 .into(),
             );
         }
-        let zw = format!("{}x F1-help", self.z).len() as i32 * CW;
+        let zw = super::HELP_LABEL.len() as i32 * CW;
         if within(zx, zx + zw) {
-            return Some(format!("zoom {}x (Ctrl+= / -)  ·  click or F1: every shortcut", self.z));
+            return Some("click or F1: every shortcut".into());
         }
         if self.on_battery(m) {
             return self.battery_hint();

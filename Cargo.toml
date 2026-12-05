@@ -1,6 +1,6 @@
 [package]
 name = "rpd"
-version = "0.1.0-beta.6"
+version = "0.1.0-beta.7"
 edition = "2021"
 description = "A Pure Data engine written in Rust"
 
@@ -14,6 +14,8 @@ fontdue = "0.9"
 symphonia = { version = "0.6.1", default-features = false, features = ["all", "opt-simd"] }
 portable-pty = "0.9"
 vt100 = "0.18"
+rpd-piece = { path = "pieces/sdk" }
+miniz_oxide = "0.8"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -35,6 +37,11 @@ cpal = { version = "0.15", features = ["asio"] }
 # asio-sys with one change for cross-building with MinGW (see vendor/asio-sys/build.rs)
 [patch.crates-io]
 asio-sys = { path = "vendor/asio-sys" }
+
+[workspace]
+members = [".", "pieces/sdk", "pieces/browser"]
+# plain `cargo build` builds the pieces too (a piece built against an older SDK would crash)
+default-members = [".", "pieces/sdk", "pieces/browser"]
 
 [profile.release]
 debug = 1

@@ -1,0 +1,8 @@
+[package]
+name = "rpd-piece"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Write rpd pieces (rpd's externals): the C ABI rpd loads, and a Rust trait over it"
+
+[dependencies]

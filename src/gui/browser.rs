@@ -502,7 +502,8 @@ impl Gui {
             self.browser_toggle(e);
             self.files.tab = tab;
         }
-        if tab == Tab::Objects && self.files.objs.is_empty() {
+        // relisted each time: pieces may have been installed meanwhile
+        if tab == Tab::Objects {
             self.list_objects(e);
         }
         if tab == Tab::Examples && self.files.xrows.is_empty() {
@@ -515,14 +516,29 @@ impl Gui {
         let mut names: Vec<String> = e.registry.keys().map(|k| k.to_string()).collect();
         names.sort_by_key(|n| n.to_lowercase());
         let mut rows = vec![];
-        for (head, pick) in [("GUI", 0), ("control", 1), ("signal ~", 2)] {
+        for (head, pick) in [("GUI", 0), ("control", 1), ("signal ~", 2), ("rpd native", 3)] {
             rows.push(ORow::Head(head));
             for n in &names {
-                let g = if GUIS.contains(&n.as_str()) { 0 } else if n.ends_with('~') { 2 } else { 1 };
+                let g = if crate::objects::RPD_NATIVE.contains(&n.as_str()) {
+                    3
+                } else if GUIS.contains(&n.as_str()) {
+                    0
+                } else if n.ends_with('~') {
+                    2
+                } else {
+                    1
+                };
                 if g == pick {
                     rows.push(ORow::Class(n.clone()));
                 }
             }
+        }
+        // pieces (rpd's externals) installed or beside the patch
+        let mut pieces = crate::piece::available(&e.w, self.docs.get(self.cur).and_then(|d| d.path.parent()));
+        pieces.retain(|n| !e.registry.contains_key(n.as_str()));
+        if !pieces.is_empty() {
+            rows.push(ORow::Head("pieces"));
+            rows.extend(pieces.into_iter().map(ORow::Class));
         }
         self.files.objs = rows;
         if !self.files.oquery.is_empty() {

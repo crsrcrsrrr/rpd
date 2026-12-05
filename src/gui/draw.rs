@@ -57,6 +57,20 @@ impl Fb {
     pub fn no_clip(&mut self) {
         self.clip = (0, 0, self.pw, self.ph);
     }
+    /// The clip in force (physical pixels), to put back with `restore_clip`.
+    pub fn clip_rect(&self) -> (i32, i32, i32, i32) {
+        self.clip
+    }
+    pub fn restore_clip(&mut self, c: (i32, i32, i32, i32)) {
+        self.clip = c;
+    }
+    /// Narrow the clip to the logical rectangle, inside the clip already in force.
+    pub fn narrow_clip(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        let (a0, b0, a1, b1) = self.clip;
+        self.set_clip(x, y, w, h);
+        let (c0, d0, c1, d1) = self.clip;
+        self.clip = (a0.max(c0), b0.max(d0), a1.min(c1), b1.min(d1));
+    }
     /// A logical point (pixel centres at integers) in physical pixels.
     #[inline]
     fn pt(&self, v: f32) -> f32 {

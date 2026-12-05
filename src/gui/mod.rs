@@ -23,6 +23,8 @@ mod clock;
 mod helpview;
 mod capture;
 mod barhint;
+mod pieceview;
+mod pieces;
 
 use crate::atom::*;
 use crate::engine::*;
@@ -194,11 +196,14 @@ enum BarBtn {
     Io,
     Grid,
     Route,
+    Pieces,
 }
 
 /// space between top-bar groups, and the save diamond's width
 const BAR_GAP: i32 = 10;
 const SAVE_W: i32 = 9;
+/// the top-bar text that opens the help
+const HELP_LABEL: &str = "F1-help";
 
 enum Drag {
     None,
@@ -390,6 +395,21 @@ pub struct Gui {
     /// entering one
     term_hovered: Option<Option<ObjId>>,
     split_term: Option<ObjId>,
+    /// the piece box ([browser~]) with the keys (same rule as [term]), the one pressed in
+    /// (id, box, button), and the one the pointer was last over (Some(None): none)
+    piece_focus: Option<ObjId>,
+    piece_press: Option<(ObjId, usize, u32)>,
+    piece_hovered: Option<Option<ObjId>>,
+    /// a piece box's corner being dragged: (box, piece, view width, height)
+    piece_grip: Option<(usize, ObjId, i32, i32)>,
+    /// a piece's address field being typed into
+    piece_url: Option<pieceview::UrlEdit>,
+    /// the piece laid out at the split pane's size, and that size
+    piece_vp: Option<(ObjId, (i32, i32))>,
+    /// the pane size wanted, and since when (sent once it has rested)
+    piece_vp_want: Option<(Option<(ObjId, (i32, i32))>, Instant)>,
+    /// the piece shown in the split view's right pane
+    split_piece: Option<ObjId>,
     /// where the split panes meet, as a fraction of the patch area; gui.conf "splitfrac"
     split_frac: f32,
     /// a box typed from a cord's Insert object: wired into this cord once typed
@@ -507,6 +527,10 @@ pub struct Gui {
     gauges: gauges::Gauges,
     /// route cords around boxes (Ctrl+J)
     routing: bool,
+    /// the pieces (extension) manager is open: PCS in the top bar
+    pub pieces: bool,
+    /// the pieces manager's state
+    pcs: pieces::Pieces,
     /// a frame was drawn and not shown yet
     fresh: bool,
     /// the file sidebar
@@ -775,6 +799,14 @@ impl Gui {
             term_focus: None,
             term_hovered: None,
             split_term: None,
+            piece_focus: None,
+            piece_press: None,
+            piece_hovered: None,
+            piece_grip: None,
+            piece_url: None,
+            piece_vp: None,
+            piece_vp_want: None,
+            split_piece: None,
             split_frac: Self::conf_get("splitfrac").and_then(|v| v.parse().ok()).filter(|f: &f32| (0.1..=0.9).contains(f)).unwrap_or(0.5),
             insert_hover: None,
             clipboard: String::new(),
@@ -840,6 +872,8 @@ impl Gui {
             inner_draw: false,
             gauges: gauges::Gauges::default(),
             routing: true,
+            pieces: false,
+            pcs: Default::default(),
             fresh: false,
             bar: true,
             grid: false,
@@ -1357,6 +1391,12 @@ impl Gui {
             self.fb.fill(self.mid(), top, 1, h, BAR_LINE);
             return;
         }
+        if let (false, Some(id)) = (self.split_right, self.split_piece.filter(|&id| e.obj_ref(id).is_some())) {
+            self.fb.no_clip();
+            self.draw_piece_pane(e, id, x0, x1);
+            self.fb.fill(self.mid(), top, 1, h, BAR_LINE);
+            return;
+        }
         if !self.split_right && self.other_view.is_empty() {
             let t = "open a subpatch to show it here";
             let tw = t.chars().count() as i32 * CW;
@@ -1417,6 +1457,7 @@ impl Gui {
             }
             Kind::Array | Kind::Raw => return None,
             Kind::Obj if self.te.as_ref().map(|t| t.idx != i).unwrap_or(true) && afile::of(e, b).is_some() => afile::size(afile::of(e, b).unwrap()),
+            Kind::Obj if self.te.as_ref().map(|t| t.idx != i).unwrap_or(true) && self.piece_size(e, b, i).is_some() => self.piece_size(e, b, i).unwrap(),
             // a [term] shown in the split pane is an ordinary object box in the patch
             Kind::Obj if self.te.as_ref().map(|t| t.idx != i).unwrap_or(true) && term::is_term(b) && b.inst.ok && !self.term_in_pane(b) => term::size(b, self.term_px),
             Kind::Float | Kind::Symbol | Kind::List => (atom_width(b) * CW + 4, LH + 3),
@@ -1701,6 +1742,12 @@ impl Gui {
         if self.term_poll(e) {
             self.dirty = true;
         }
+        if self.pcs_poll() {
+            self.dirty = true;
+        }
+        if self.piece_poll(e) {
+            self.dirty = true;
+        }
         if !evs.is_empty() || self.io.poll() {
             self.dirty = true;
         }
@@ -1809,6 +1856,12 @@ impl Gui {
         if !self.flashes.is_empty() {
             self.anim_tick().hash(&mut h);
         }
+        // the pieces manager: hover and a running install
+        if self.pieces {
+            (self.mouse, self.pcs_signature()).hash(&mut h);
+        }
+        // piece views ([browser~]) show new frames
+        self.piece_serials(e).hash(&mut h);
         // a playing afile~ moves its playhead
         if self.cv().boxes.iter().any(|b| afile::of(e, b).map(|a| a.on || a.loading.is_some()).unwrap_or(false)) {
             self.anim_tick().hash(&mut h);
@@ -1971,6 +2024,49 @@ impl Gui {
                 self.up(e, b);
             }
             "move" => self.motion(e, (at(0), at(1))),
+            // through event() like real input (emove / eclick / erclick x y, etype text, ekey name)
+            // a file dropped on the window
+            "drop" => {
+                let wid = self.canvas.window().id();
+                self.event(e, Event::DropFile { timestamp: 0, window_id: wid, filename: rest.trim().to_string() });
+            }
+            // a left-button drag through event(): edrag x0 y0 x1 y1
+            "edrag" => {
+                let wid = self.canvas.window().id();
+                let ms = sdl2::mouse::MouseState::from_sdl_state(0);
+                let (a, b) = ((at(0), at(1)), (at(2), at(3)));
+                self.event(e, Event::MouseMotion { timestamp: 0, window_id: wid, which: 0, mousestate: ms, x: a.0, y: a.1, xrel: 0, yrel: 0 });
+                self.event(e, Event::MouseButtonDown { timestamp: 0, window_id: wid, which: 0, mouse_btn: MouseButton::Left, clicks: 1, x: a.0, y: a.1 });
+                for k in 1..=4 {
+                    let (x, y) = (a.0 + (b.0 - a.0) * k / 4, a.1 + (b.1 - a.1) * k / 4);
+                    self.event(e, Event::MouseMotion { timestamp: 0, window_id: wid, which: 0, mousestate: ms, x, y, xrel: 0, yrel: 0 });
+                }
+                self.event(e, Event::MouseButtonUp { timestamp: 0, window_id: wid, which: 0, mouse_btn: MouseButton::Left, clicks: 1, x: b.0, y: b.1 });
+            }
+            "ewheel" => {
+                let wid = self.canvas.window().id();
+                self.event(e, Event::MouseWheel { timestamp: 0, window_id: wid, which: 0, x: 0, y: at(0), direction: sdl2::mouse::MouseWheelDirection::Normal, precise_x: 0.0, precise_y: at(0) as f32, mouse_x: self.mouse.0, mouse_y: self.mouse.1 });
+            }
+            "emove" | "eclick" | "erclick" | "etype" | "ekey" => {
+                let wid = self.canvas.window().id();
+                let k = self.pointer_scale();
+                let (x, y) = ((at(0) as f32 / k) as i32, (at(1) as f32 / k) as i32);
+                let mv = Event::MouseMotion { timestamp: 0, window_id: wid, which: 0, mousestate: sdl2::mouse::MouseState::from_sdl_state(0), x, y, xrel: 0, yrel: 0 };
+                match cmd {
+                    "emove" => self.event(e, mv),
+                    "eclick" | "erclick" => {
+                        let b = if cmd == "erclick" { MouseButton::Right } else { MouseButton::Left };
+                        self.event(e, mv);
+                        self.event(e, Event::MouseButtonDown { timestamp: 0, window_id: wid, which: 0, mouse_btn: b, clicks: 1, x, y });
+                        self.event(e, Event::MouseButtonUp { timestamp: 0, window_id: wid, which: 0, mouse_btn: b, clicks: 1, x, y });
+                    }
+                    "etype" => self.event(e, Event::TextInput { timestamp: 0, window_id: wid, text: rest.to_string() }),
+                    _ => match Keycode::from_name(rest.trim()) {
+                        Some(k) => self.event(e, Event::KeyDown { timestamp: 0, window_id: wid, keycode: Some(k), scancode: None, keymod: Mod::NOMOD, repeat: false }),
+                        None => e.w.error(&format!("script: unknown key {}", rest)),
+                    },
+                }
+            }
             // `press x y` ... `release x y`: a drag spread over several steps (snap mid-drag)
             "press" => {
                 let p = (at(0), at(1));
@@ -2013,18 +2109,26 @@ impl Gui {
             *x = (*x as f32 * k) as i32;
             *y = (*y as f32 * k) as i32;
         }
+        if self.piece_event(e, &ev) {
+            self.dirty = true;
+            return;
+        }
         match ev {
             Event::Quit { .. } => self.try_quit(e),
             // a patch dropped on the window (on macOS also Finder's "Open With rpd")
             Event::DropFile { filename, .. } => {
                 let p = PathBuf::from(&filename);
-                if p.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("pd")) {
+                let ext = p.extension().and_then(|x| x.to_str()).map(|x| x.to_lowercase()).unwrap_or_default();
+                if ext == "rpdp" || ext == "zip" {
+                    // a piece, or a zip of pieces / abstractions: the pieces manager installs it
+                    self.pcs_install(vec![p]);
+                } else if ext == "pd" {
                     match self.docs.iter().position(|d| d.path == p) {
                         Some(i) => self.switch(i),
                         None => self.open(e, &p),
                     }
                 } else {
-                    e.w.error(&format!("{}: not a patch (.pd)", filename));
+                    e.w.error(&format!("{}: not a patch (.pd) or piece (.rpdp / .zip)", filename));
                 }
             }
             Event::Window { win_event: WindowEvent::Moved(..), .. } => {
@@ -2054,6 +2158,7 @@ impl Gui {
             Event::MouseWheel { x, y, .. } if self.tab_rows > 0 && self.mouse.1 >= self.bar_h() && self.mouse.1 < self.top() => {
                 self.tree_scroll += (x - y) * 40;
             }
+            Event::MouseWheel { y, .. } if self.pcs_in(self.mouse) => self.pcs_wheel(-y),
             Event::MouseWheel { y, .. } if self.in_io(self.mouse) => self.io.wheel(-y),
             Event::MouseWheel { y, .. } if self.in_tdock(self.mouse) => self.tdock_wheel(-y),
             Event::MouseWheel { y, .. } if self.cal.open && Self::in_rect(self.mouse, self.cal.rect) => self.cal_wheel(-y),
@@ -2281,7 +2386,7 @@ impl Gui {
             Drag::None => {
                 let over = self.in_canvas(m) && !self.in_panel(m) && !self.in_history(m) && !self.in_ctl(m);
                 let hit = if over { self.hit_box(self.cv(), p, e) } else { None };
-                self.track_hover(hit);
+                self.track_hover(e, hit);
                 let cord = if over && hit.is_none() { self.hit_conn(self.cv(), p, e) } else { None };
                 self.track_cord_hover(e, cord);
                 // hover cursor
@@ -2345,6 +2450,11 @@ impl Gui {
     }
 
     fn down(&mut self, e: &mut Engine, m: (i32, i32), clicks: u8, ctrl: bool) {
+        // the pieces manager (the top bar stays usable: PCS closes it too)
+        if self.pieces && m.1 >= self.top() {
+            self.pcs_click(m);
+            return;
+        }
         if self.help {
             self.help_click(m);
             return;
@@ -2369,6 +2479,7 @@ impl Gui {
             self.term_focus = None;
         } else if self.term_focus != under && under.is_some_and(|id| self.terms.contains_key(&id)) {
             self.term_focus = under;
+            self.piece_focus = None;
         }
         if self.popup.is_none() && self.tdock_down(e, m) {
             return;
@@ -2576,7 +2687,7 @@ impl Gui {
         match b.kind {
             Kind::Msg | Kind::Text => true,
             Kind::Sub => b.text.starts_with("pd") && b.gop().is_none(),
-            Kind::Obj => iem_args(b).is_none() && afile::of(e, b).is_none() && !term::is_term(b) && b.gop().is_none(),
+            Kind::Obj => iem_args(b).is_none() && afile::of(e, b).is_none() && self.piece_size(e, b, i).is_none() && !term::is_term(b) && b.gop().is_none(),
             _ => false,
         }
     }
@@ -2814,7 +2925,7 @@ impl Gui {
             return;
         }
         let (btns, zx, dx) = self.bar_layout(e);
-        if m.0 >= zx && m.0 < zx + format!("{}x F1-help", self.z).len() as i32 * CW {
+        if m.0 >= zx && m.0 < zx + HELP_LABEL.len() as i32 * CW {
             self.help = true;
             return;
         }
@@ -2834,6 +2945,11 @@ impl Gui {
                 BarBtn::Split => self.toggle_split(),
                 BarBtn::Map => self.minimap = !self.minimap,
                 BarBtn::Route => self.routing = !self.routing,
+                BarBtn::Pieces => {
+                    self.pieces = !self.pieces;
+                    // read the pieces again each time it opens
+                    self.pcs.list = None;
+                }
                 BarBtn::Grid => self.grid = !self.grid,
                 BarBtn::Io => self.io_toggle(),
                 BarBtn::Hist => self.hist = !self.hist,
@@ -3214,6 +3330,11 @@ impl Gui {
         }
         if self.help && k == Keycode::Tab {
             self.help_tab ^= 1;
+            self.dirty = true;
+            return;
+        }
+        if self.pieces && k == Keycode::Escape {
+            self.pieces = false;
             self.dirty = true;
             return;
         }
@@ -3747,6 +3868,9 @@ impl Gui {
         } else {
             self.draw_toasts();
         }
+        if self.pieces {
+            self.draw_pieces(e);
+        }
         if self.help {
             self.draw_help();
         }
@@ -4160,6 +4284,9 @@ impl Gui {
             }
             Kind::Obj if editing.is_none() && afile::of(e, b).is_some() => {
                 self.draw_afile(e, afile::of(e, b).unwrap(), x, y, w, h, col);
+            }
+            Kind::Obj if editing.is_none() && self.piece_size(e, b, i).is_some() => {
+                self.draw_piece(e, b, i, x, y, w, h, col);
             }
             Kind::Obj if iem_args(b).is_some() && editing.is_none() => {
                 let (name, a) = iem_args(b).unwrap();
@@ -4631,8 +4758,7 @@ impl Gui {
             let tx = x + (bw - label.len() as i32 * CW) / 2;
             self.font.text(&mut self.fb, tx, ty, label, if on { BADGE_TEXT } else { DIM }, 1);
         }
-        let zoom = format!("{}x F1-help", self.z);
-        self.font.text(&mut self.fb, zx, ty, &zoom, DIM, 1);
+        self.font.text(&mut self.fb, zx, ty, HELP_LABEL, DIM, 1);
         self.draw_save_mark(dx, self.docs[self.cur].dirty);
         let cx = Self::cap_xs(dx).0;
         let ix = cx - BAR_GAP - self.info_w();
@@ -4842,12 +4968,12 @@ impl Gui {
         let w = self.fb.w;
         // the diamond: as far from the window edge as from the zoom text
         let dx = w - BAR_GAP - SAVE_W;
-        let zoom = format!("{}x F1-help", self.z);
         // battery, date and time between the zoom text and the diamond
-        let zx = Self::cap_xs(dx).0 - BAR_GAP - self.info_w() - BAR_GAP - zoom.len() as i32 * CW;
+        let zx = Self::cap_xs(dx).0 - BAR_GAP - self.info_w() - BAR_GAP - HELP_LABEL.len() as i32 * CW;
         let mut x = zx - BAR_GAP;
         let mut v = vec![];
         let items = [
+            ("PCS", self.pieces, BarBtn::Pieces),
             ("SPLIT", self.split, BarBtn::Split),
             ("MAP", self.minimap, BarBtn::Map),
             ("SCOPE", self.scope, BarBtn::Scope),

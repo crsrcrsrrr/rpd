@@ -665,6 +665,7 @@ impl Gui {
         }
         if self.term_focus != Some(id) {
             self.term_focus = Some(id);
+            self.piece_focus = None;
             self.dirty = true;
         }
     }
@@ -723,6 +724,7 @@ impl Gui {
             self.split_right = false;
         }
         self.split_term = Some(id);
+        self.split_piece = None;
         self.term_focus = Some(id);
     }
 }

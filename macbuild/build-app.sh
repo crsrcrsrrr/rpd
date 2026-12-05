@@ -12,7 +12,8 @@ case "$TARGET" in aarch64-*) ARCH=arm64 ;; x86_64-*) ARCH=x86_64 ;; *) ARCH=$TAR
 export MACOSX_DEPLOYMENT_TARGET=11.0
 # sdl2-sys bundles SDL2 with an old cmake_minimum_required, which CMake 4 refuses otherwise
 export CMAKE_POLICY_VERSION_MINIMUM=3.5
-CARGO_PROFILE_RELEASE_DEBUG=0 cargo build --release --locked --target "$TARGET"
+# rpd only (the pieces are workspace default-members; they are not shipped yet)
+CARGO_PROFILE_RELEASE_DEBUG=0 cargo build --release --locked --target "$TARGET" -p rpd
 
 APP="$M/stage/rpd.app"
 rm -rf "$M/stage" && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$M/dist"

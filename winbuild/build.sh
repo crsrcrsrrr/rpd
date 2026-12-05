@@ -7,7 +7,8 @@ R=$(dirname "$W")
 . "$W/env.sh"
 VER=$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$R/Cargo.toml" | head -1)
 cd "$R"
-CARGO_PROFILE_RELEASE_DEBUG=0 cargo build --release --target x86_64-pc-windows-gnu
+# rpd only: the pieces are workspace default-members, and browser.dll does not link with zig yet
+CARGO_PROFILE_RELEASE_DEBUG=0 cargo build --release --target x86_64-pc-windows-gnu -p rpd
 S="$W/stage/rpd"
 rm -rf "$W/stage" && mkdir -p "$S" "$W/dist"
 cp "$W/target/x86_64-pc-windows-gnu/release/rpd.exe" "$S/"

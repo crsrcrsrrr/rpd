@@ -720,7 +720,7 @@ fn inst_box(e: &mut Engine, ec: CanvasId, env: &[Atom], paths: &[PathBuf], b: &m
                             inst.ok = false;
                         }
                     }
-                } else if !e.registry.contains_key(name.as_str()) || name.contains('/') {
+                } else if (!e.registry.contains_key(name.as_str()) && !crate::piece::find(&e.w, &e.canvases[ec].dir, paths, &name)) || name.contains('/') {
                     if let Some(p) = patch::locate_abstraction(e, ec, paths, &name) {
                         done = true;
                         match load_abstraction(e, ec, &p, &atoms[1..], depth) {

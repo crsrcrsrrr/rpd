@@ -86,14 +86,14 @@ fn pct(p: f64) -> String {
 }
 
 impl Gui {
-    /// At x: "CPU 12% MEM 1%  48000 Hz", then the output VU, a bar per channel
+    /// At x: "CPU 12% MEM 1%  48k", then the output VU, a bar per channel
     /// (in columns of up to 16 rows when there are many), and its channel count.
     fn gauge_texts(&self, e: &Engine) -> (String, String, String, String) {
         let mem = match self.gauges.total {
             0 => fmt_mem(self.gauges.mem),
             t => pct(self.gauges.mem as f64 * 100.0 / t as f64),
         };
-        (pct(self.gauges.cpu as f64), mem, format!("{} Hz", e.w.sr.round() as u64), format!("{}ch", e.w.nout))
+        (pct(self.gauges.cpu as f64), mem, khz(e.w.sr), format!("{}ch", e.w.nout))
     }
 
     /// The gauges' width as drawn now (they sit flush against the buttons on the right).
@@ -107,7 +107,7 @@ impl Gui {
         let ty = (BAR_H - LH) / 2;
         let (cpu, mem, rate, _) = self.gauge_texts(e);
         let mut cx = x;
-        // "CPU 4% MEM 1% 48000 Hz", a space apart; where each ends is kept for the hints
+        // "CPU 4% MEM 1% 48k", a space apart; where each ends is kept for the hints
         let mut ends = [0; 3];
         for (k, (label, v)) in [("CPU", cpu), ("MEM", mem)].into_iter().enumerate() {
             self.font.text(&mut self.fb, cx, ty, label, DIM, 1);
@@ -174,4 +174,10 @@ fn pct_two_digits() {
     assert_eq!(pct(42.0), "42%");
     assert_eq!(pct(99.6), "!!!");
     assert_eq!(pct(250.0), "!!!");
+}
+
+/// A sample rate in the top bar: 48000 -> "48k", 44100 -> "44.1k".
+fn khz(sr: f64) -> String {
+    let k = format!("{:.3}", sr.round() / 1000.0);
+    format!("{}k", k.trim_end_matches('0').trim_end_matches('.'))
 }
