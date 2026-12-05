@@ -1,0 +1,83 @@
+<!doctype html>
+<!-- The page shown by browser~-help.pd: each part of [browser~] in a few lines. -->
+<html><head><meta charset="utf-8"><style>
+  body { margin: 0; padding: 10px 12px; background: #1b1b1b; color: #ddd; font: 13px/1.35 sans-serif; }
+  h1 { font-size: 15px; margin: 0 0 8px; color: #fff; }
+  .row { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+  .k { width: 74px; color: #999; }
+  button { background: #333; color: #eee; border: 1px solid #555; padding: 2px 9px; font: inherit; cursor: pointer; }
+  button:hover { background: #444; }
+  input[type=range] { width: 150px; }
+  .meter { width: 150px; height: 8px; background: #333; }
+  .meter div { height: 100%; width: 0; background: #ddd; }
+  code { color: #fff; }
+</style></head><body>
+<h1>browser~ demo</h1>
+
+<div class="row"><span class="k">sound</span>
+  <button id="play">play</button>
+  <input id="freq" type="range" min="110" max="880" value="330"><span id="hz">330 Hz</span></div>
+
+<div class="row"><span class="k">to rpd</span>
+  <button id="send">rpd.send('button', n)</button></div>
+
+<div class="row"><span class="k">from rpd</span><code id="got">(click [hello 1 2 3( )</code></div>
+
+<div class="row"><span class="k">mic</span><div class="meter"><div id="lvl"></div></div></div>
+
+<div class="row"><span class="k">MIDI</span>
+  <button id="note">play a note</button><code id="midi">-</code></div>
+
+<script>
+  // sound: a sine, out of the left and right outlets
+  const ctx = new AudioContext();
+  const osc = ctx.createOscillator(), amp = ctx.createGain();
+  amp.gain.value = 0;
+  osc.connect(amp).connect(ctx.destination);
+  osc.start();
+  let on = false;
+  document.getElementById('play').onclick = (e) => {
+    on = !on;
+    ctx.resume();
+    amp.gain.setTargetAtTime(on ? 0.2 : 0, ctx.currentTime, 0.02);
+    e.target.textContent = on ? 'stop' : 'play';
+  };
+  const freq = document.getElementById('freq');
+  freq.oninput = () => {
+    osc.frequency.setTargetAtTime(+freq.value, ctx.currentTime, 0.02);
+    document.getElementById('hz').textContent = freq.value + ' Hz';
+    rpd.send('freq', +freq.value);
+  };
+
+  // messages: rpd.send(...) comes out of the third outlet; whatever the patch sends to the
+  // left inlet (other than browser~'s own messages) arrives here
+  let n = 0;
+  document.getElementById('send').onclick = () => rpd.send('button', ++n);
+  rpd.on((...a) => { document.getElementById('got').textContent = a.join(' '); });
+
+  // mic: getUserMedia gives the signal of the two left inlets
+  navigator.mediaDevices.getUserMedia({ audio: true }).then((s) => {
+    const an = ctx.createAnalyser();
+    ctx.createMediaStreamSource(s).connect(an);
+    const b = new Float32Array(1024), lvl = document.getElementById('lvl');
+    (function meter() {
+      an.getFloatTimeDomainData(b);
+      let m = 0;
+      for (const v of b) m = Math.max(m, Math.abs(v));
+      lvl.style.width = Math.min(100, m * 100) + '%';
+      requestAnimationFrame(meter);
+    })();
+  });
+
+  // Web MIDI: the "rpd" input gets the bytes sent to the right inlet; the "rpd" output's
+  // bytes come out of the right outlet
+  navigator.requestMIDIAccess().then((m) => {
+    for (const i of m.inputs.values()) i.onmidimessage = (e) => { document.getElementById('midi').textContent = 'in: ' + [...e.data].join(' '); };
+    const out = [...m.outputs.values()][0];
+    document.getElementById('note').onclick = () => {
+      out.send([0x90, 60, 100]);
+      setTimeout(() => out.send([0x80, 60, 0]), 300);
+    };
+  });
+</script>
+</body></html>

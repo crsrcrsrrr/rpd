@@ -1749,6 +1749,9 @@ impl Gui {
         if self.piece_poll(e) {
             self.dirty = true;
         }
+        if self.piece_ports(e) {
+            self.dirty = true;
+        }
         if !evs.is_empty() || self.io.poll() {
             self.dirty = true;
         }

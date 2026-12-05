@@ -18,6 +18,8 @@ pub enum Ev {
     /// page audio from one of its audio contexts, stereo interleaved
     Audio(u32, Vec<f32>),
     Silence(u32, usize),
+    /// that stream ended (not an underrun: nothing more is coming for now)
+    AudioEnd(u32),
     Mic,
     /// right-click where the page shows no menu of its own: x, y, link, selection?, editable?
     Menu(f32, f32, String, bool, bool),
@@ -275,8 +277,22 @@ pub struct Browser {
     key: u64,
 }
 
+pub struct Pipes {
+    pub stdin: Option<std::process::ChildStdin>,
+    pub stdout: Option<std::process::ChildStdout>,
+    pub stderr: Option<std::process::ChildStderr>,
+}
+
+/// A temp folder for one browser: rpd-browser-<rpd's pid>-<n> (swept if rpd died).
+pub fn profile_dir() -> PathBuf {
+    static N: AtomicU64 = AtomicU64::new(0);
+    std::env::temp_dir().join(format!("rpd-browser-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
+}
+
 impl Browser {
-    fn start(mut cmd: Command, profile: PathBuf) -> std::io::Result<(Browser, std::process::ChildStderr)> {
+    /// Start a browser process (killed when this is dropped, when rpd exits, and on Linux
+    /// when rpd dies); `profile` is its folder in the temp dir, removed after.
+    pub fn start(mut cmd: Command, profile: PathBuf) -> std::io::Result<(Browser, Pipes)> {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             unsafe { atexit(end_all) };
@@ -295,11 +311,11 @@ impl Browser {
             });
         }
         let mut child = cmd.spawn()?;
-        let err = child.stderr.take().unwrap();
+        let pipes = Pipes { stdin: child.stdin.take(), stdout: child.stdout.take(), stderr: child.stderr.take() };
         static N: AtomicU64 = AtomicU64::new(0);
         let key = N.fetch_add(1, Ordering::Relaxed);
         RUNNING.lock().unwrap_or_else(|e| e.into_inner()).push((key, child, profile));
-        Ok((Browser { key }, err))
+        Ok((Browser { key }, pipes))
     }
 }
 
@@ -316,7 +332,7 @@ impl Drop for Browser {
     }
 }
 
-fn b64_decode(s: &str) -> Vec<u8> {
+pub fn b64_decode(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
     let (mut acc, mut bits) = (0u32, 0);
     for c in s.bytes() {
@@ -354,7 +370,7 @@ pub fn b64_encode(b: &[u8]) -> String {
     s
 }
 
-fn floats(b: &[u8]) -> Vec<f32> {
+pub fn floats(b: &[u8]) -> Vec<f32> {
     b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
 }
 
@@ -369,8 +385,7 @@ pub fn run(url: String, w: u32, h: u32, sr: f64, sh: Arc<Shared>, cmds: Receiver
 
 fn session(url: String, w: u32, h: u32, sr: f64, sh: &Arc<Shared>, cmds: Receiver<Cmd>, evs: &Sender<Ev>) -> Result<(), String> {
     let exe = find_browser().ok_or("no Chromium / Chrome / Edge found (set RPD_BROWSER to one)")?;
-    static N: AtomicU64 = AtomicU64::new(0);
-    let profile = std::env::temp_dir().join(format!("rpd-browser-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let profile = profile_dir();
     let mut cmd = Command::new(&exe);
     cmd
         .args([
@@ -391,7 +406,8 @@ fn session(url: String, w: u32, h: u32, sr: f64, sh: &Arc<Shared>, cmds: Receive
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let (br, err) = Browser::start(cmd, profile).map_err(|e| format!("{}: {}", exe.display(), e))?;
+    let (br, pipes) = Browser::start(cmd, profile).map_err(|e| format!("{}: {}", exe.display(), e))?;
+    let err = pipes.stderr.ok_or("no stderr")?;
     // "DevTools listening on ws://127.0.0.1:<port>/devtools/browser/<id>"
     let mut lines = BufReader::new(err).lines();
     let port: u16 = loop {
@@ -422,7 +438,7 @@ fn session(url: String, w: u32, h: u32, sr: f64, sh: &Arc<Shared>, cmds: Receive
             let _ = ws.lock().unwrap().send(&m);
         }
     };
-    let script = include_str!("inject.js").replace("__SR__", &format!("{}", sr));
+    let script = include_str!("inject.js").replace("__SR__", &format!("{}", sr)).replace("__NATIVE__", "false");
     send("Runtime.addBinding", json!({ "name": "__rpd" }));
     send("Page.enable", json!({}));
     send("Runtime.enable", json!({}));
@@ -474,22 +490,7 @@ fn session(url: String, w: u32, h: u32, sr: f64, sh: &Arc<Shared>, cmds: Receive
                     }
                     Some("Runtime.bindingCalled") if p["name"] == "__rpd" => {
                         let Ok(o) = serde_json::from_str::<Value>(p["payload"].as_str().unwrap_or("")) else { continue };
-                        let ev = match o["t"].as_str() {
-                            Some("a") => Ev::Audio(o["c"].as_u64().unwrap_or(0) as u32, floats(&b64_decode(o["d"].as_str().unwrap_or("")))),
-                            Some("a0") => Ev::Silence(o["c"].as_u64().unwrap_or(0) as u32, o["n"].as_u64().unwrap_or(0) as usize),
-                            Some("m") => Ev::Msg(o["a"].as_array().cloned().unwrap_or_default()),
-                            Some("midi") => Ev::Midi(o["d"].as_array().map(|a| a.iter().filter_map(|x| x.as_u64()).map(|x| x as u8).collect()).unwrap_or_default()),
-                            Some("mic") => Ev::Mic,
-                            Some("ctx") => Ev::Menu(
-                                o["x"].as_f64().unwrap_or(0.0) as f32,
-                                o["y"].as_f64().unwrap_or(0.0) as f32,
-                                o["link"].as_str().unwrap_or("").to_string(),
-                                o["sel"].as_bool().unwrap_or(false),
-                                o["edit"].as_bool().unwrap_or(false),
-                            ),
-                            Some("clip") => Ev::Clip(o["s"].as_str().unwrap_or("").to_string()),
-                            _ => continue,
-                        };
+                        let Some(ev) = page_event(&o) else { continue };
                         if evs.send(ev).is_err() {
                             break;
                         }
@@ -578,4 +579,24 @@ fn decode_png(b: &[u8]) -> Option<(u32, u32, Vec<u32>)> {
         _ => return None,
     };
     Some((info.width, info.height, rgb))
+}
+
+/// What the inject script posted ({t: ...}) as an event for the piece.
+pub fn page_event(o: &Value) -> Option<Ev> {
+    Some(match o["t"].as_str() {
+        Some("a") => Ev::Audio(o["c"].as_u64().unwrap_or(0) as u32, floats(&b64_decode(o["d"].as_str().unwrap_or("")))),
+        Some("a0") => Ev::Silence(o["c"].as_u64().unwrap_or(0) as u32, o["n"].as_u64().unwrap_or(0) as usize),
+        Some("m") => Ev::Msg(o["a"].as_array().cloned().unwrap_or_default()),
+        Some("midi") => Ev::Midi(o["d"].as_array().map(|a| a.iter().filter_map(|x| x.as_u64()).map(|x| x as u8).collect()).unwrap_or_default()),
+        Some("mic") => Ev::Mic,
+        Some("ctx") => Ev::Menu(
+            o["x"].as_f64().unwrap_or(0.0) as f32,
+            o["y"].as_f64().unwrap_or(0.0) as f32,
+            o["link"].as_str().unwrap_or("").to_string(),
+            o["sel"].as_bool().unwrap_or(false),
+            o["edit"].as_bool().unwrap_or(false),
+        ),
+        Some("clip") => Ev::Clip(o["s"].as_str().unwrap_or("").to_string()),
+        _ => return None,
+    })
 }

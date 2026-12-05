@@ -796,6 +796,7 @@ impl Gui {
         let local = self.docs[self.cur].path.parent().map(|p| p.to_path_buf());
         match super::help::find(name, local.as_deref()) {
             Some(p) => self.open(e, &p),
+            None if crate::piece::known(name) => self.toasts.push((format!("'{}' has no help patch", name), Instant::now(), None)),
             None => self.toasts.push((format!("no help for '{}' (is Pd installed? set RPD_PD_DIR)", name), Instant::now(), None)),
         }
     }

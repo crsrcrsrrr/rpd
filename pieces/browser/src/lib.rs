@@ -16,6 +16,7 @@
 //! and one output, both called "rpd".
 
 mod cdp;
+mod cef;
 
 use cdp::{Cmd, Ev, Frame, Shared};
 use rpd_piece::{Atom, Bar, Event, EventKind, NewCtx, Out, Piece, Shape, Ui, View};
@@ -30,6 +31,8 @@ const DARK: u32 = 0x101010;
 const PRIME: usize = 2048;
 
 pub struct Browser {
+    /// the patch's folder: pages named relative to it
+    dir: std::path::PathBuf,
     url: String,
     w: u32,
     h: u32,
@@ -67,6 +70,8 @@ struct Stream {
     primed: bool,
     /// frames to gather before playing: grows by PRIME after each underrun, up to 4 x PRIME
     cushion: usize,
+    /// the page stopped this stream: running dry then isn't an underrun
+    ended: bool,
 }
 
 impl Browser {
@@ -74,7 +79,7 @@ impl Browser {
         match self.audio.iter().position(|s| s.id == id) {
             Some(i) => &mut self.audio[i],
             None => {
-                self.audio.push(Stream { id, q: VecDeque::new(), primed: false, cushion: PRIME });
+                self.audio.push(Stream { id, q: VecDeque::new(), primed: false, cushion: PRIME, ended: false });
                 self.audio.last_mut().unwrap()
             }
         }
@@ -85,7 +90,11 @@ impl Browser {
         let (etx, rx) = channel();
         let sh = self.sh.clone();
         let (url, w, h, sr) = (self.url.clone(), self.w, self.h, self.sr);
-        self.thread = Some(std::thread::spawn(move || cdp::run(url, w, h, sr, sh, crx, etx)));
+        // natively through rpd-cef when it's installed, else headless Chromium
+        self.thread = Some(match cef::find() {
+            Some(exe) => std::thread::spawn(move || cef::run(exe, url, w, h, sr, sh, crx, etx)),
+            None => std::thread::spawn(move || cdp::run(url, w, h, sr, sh, crx, etx)),
+        });
         self.tx = Some(tx);
         self.rx = Some(rx);
     }
@@ -154,6 +163,22 @@ impl Browser {
             }
         }
     }
+}
+
+/// A page named relative to the patch's folder (demo.html, pages/x.html) as a file:// URL;
+/// anything else as given.
+fn local(dir: &std::path::Path, t: &str) -> String {
+    let has_scheme = t.split_once(':').is_some_and(|(s, _)| s.len() > 1 && s.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)));
+    if !has_scheme && !t.starts_with('/') && !t.is_empty() {
+        let p = dir.join(t);
+        if p.is_file() {
+            let p = p.canonicalize().unwrap_or(p);
+            let p = p.to_string_lossy().replace('\\', "/");
+            let p = p.strip_prefix("//?/").unwrap_or(&p).to_string(); // (Windows' long-path prefix)
+            return format!("file://{}{}", if p.starts_with('/') { "" } else { "/" }, p);
+        }
+    }
+    t.to_string()
 }
 
 /// What was typed in the address field as a URL: as is with a scheme (or about:, data:),
@@ -269,11 +294,12 @@ impl Piece for Browser {
     }
 
     fn new(args: &[Atom], cx: &NewCtx) -> Result<Self, String> {
-        let url = args.iter().find_map(|a| a.s()).unwrap_or("about:blank").to_string();
+        let url = local(&cx.dir, args.iter().find_map(|a| a.s()).unwrap_or("about:blank"));
         let mut nums = args.iter().filter_map(|a| a.f());
         let w = nums.next().unwrap_or(480.0).clamp(16.0, 4096.0) as u32;
         let h = nums.next().unwrap_or(320.0).clamp(16.0, 4096.0) as u32;
         let mut b = Browser {
+            dir: cx.dir.clone(),
             url,
             w,
             h,
@@ -332,7 +358,7 @@ impl Piece for Browser {
         let text = |a: &[Atom]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ");
         match sel {
             "url" | "open" if !args.is_empty() => {
-                self.url = text(args);
+                self.url = local(&self.dir, &text(args));
                 self.cmd(Cmd::Go(self.url.clone()));
             }
             "reload" => self.cmd(Cmd::Reload),
@@ -360,8 +386,13 @@ impl Piece for Browser {
         let evs: Vec<Ev> = rx.try_iter().collect();
         for e in evs {
             match e {
-                Ev::Audio(c, f) => self.stream(c).q.extend(f),
+                Ev::Audio(c, f) => {
+                    let s = self.stream(c);
+                    s.ended = false;
+                    s.q.extend(f)
+                }
                 Ev::Silence(c, n) => self.stream(c).q.extend(std::iter::repeat_n(0.0, 2 * n)),
+                Ev::AudioEnd(c) => self.stream(c).ended = true,
                 Ev::Msg(a) => {
                     let atoms: Vec<Atom> = a.iter().map(json_atom).collect();
                     match atoms.first() {
@@ -449,7 +480,9 @@ impl Piece for Browser {
                 if s.q.len() < 2 {
                     // ran dry: wait for a new cushion
                     s.primed = false;
-                    s.cushion = (s.cushion + PRIME).min(PRIME * 4);
+                    if !s.ended {
+                        s.cushion = (s.cushion + PRIME).min(PRIME * 4);
+                    }
                     break;
                 }
                 l[i] += s.q.pop_front().unwrap();
@@ -591,7 +624,7 @@ impl Piece for Browser {
                 "stop" => self.cmd(Cmd::StopLoading),
                 t => {
                     if let Some(a) = t.strip_prefix("go ") {
-                        let u = address(a);
+                        let u = if self.dir.join(a.trim()).is_file() { local(&self.dir, a.trim()) } else { address(a) };
                         if !u.is_empty() {
                             self.url = u.clone();
                             self.cmd(Cmd::Go(u));

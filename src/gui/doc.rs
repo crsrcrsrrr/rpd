@@ -1010,6 +1010,30 @@ impl CanvasD {
         self.reconnect(e, i);
     }
 
+    /// A single-object box whose object changed its inlet/outlet count (a piece): its
+    /// ports follow, and cords to ports that went away are dropped.  True if it changed.
+    pub fn sync_ports(&mut self, e: &mut Engine, i: usize) -> bool {
+        let Some(id) = self.boxes[i].inst.main else { return false };
+        let resized = e.fit_ports(id);
+        let (ni, no) = (e.ninlets(id), e.noutlets(id));
+        let b = &self.boxes[i];
+        if !resized && b.inst.ins.len() == ni && b.inst.outs.len() == no {
+            return false;
+        }
+        let conns = std::mem::take(&mut self.conns);
+        for cn in conns {
+            if (cn.0 == i && cn.1 >= no) || (cn.2 == i && cn.3 >= ni) {
+                disconnect_engine(e, &self.boxes, cn);
+                continue;
+            }
+            self.conns.push(cn);
+        }
+        let b = &mut self.boxes[i];
+        b.inst.ins = (0..ni).map(|k| (id, k)).collect();
+        b.inst.outs = (0..no).map(|k| (id, k)).collect();
+        true
+    }
+
     /// Re-wire the cords of box `i` in the engine, dropping the ones that no longer fit.
     fn reconnect(&mut self, e: &mut Engine, i: usize) {
         let conns = std::mem::take(&mut self.conns);

@@ -7,7 +7,11 @@
   if (window.__rpdInit) return;
   window.__rpdInit = true;
   const SR = __SR__;
-  const post = (o) => { try { __rpd(JSON.stringify(o)); } catch (e) {} };
+  // NATIVE: shown through rpd-cef, which takes the page's audio itself and hears what the page
+  // posts as tagged console messages.  Otherwise headless Chromium, its __rpd binding.
+  const NATIVE = __NATIVE__;
+  const send = NATIVE ? ((d) => (s) => d('\u0001rpd' + s))(console.debug.bind(console)) : (s) => __rpd(s);
+  const post = (o) => { try { send(JSON.stringify(o)); } catch (e) {} };
   const b64 = (buf) => {
     const u = new Uint8Array(buf);
     let s = '';
@@ -122,7 +126,7 @@
     }).catch(() => viaScriptProcessor(ctx, g, id));
     return g;
   };
-  Object.defineProperty(BaseAudioContext.prototype, 'destination', {
+  if (!NATIVE) Object.defineProperty(BaseAudioContext.prototype, 'destination', {
     configurable: true,
     get() {
       if (typeof OfflineAudioContext !== 'undefined' && this instanceof OfflineAudioContext) return realDest(this);
@@ -148,9 +152,11 @@
       if (mctx.state !== 'running') mctx.resume();
     } catch (e) { console.warn('rpd: media not routed', e); }
   };
-  const play = HTMLMediaElement.prototype.play;
-  HTMLMediaElement.prototype.play = function () { route(this); return play.apply(this, arguments); };
-  document.addEventListener('play', (e) => { if (e.target instanceof HTMLMediaElement) route(e.target); }, true);
+  if (!NATIVE) {
+    const play = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function () { route(this); return play.apply(this, arguments); };
+    document.addEventListener('play', (e) => { if (e.target instanceof HTMLMediaElement) route(e.target); }, true);
+  }
 
   // ---- audio in: getUserMedia gives rpd's signal (inlets 1 and 2)
   const q = [];

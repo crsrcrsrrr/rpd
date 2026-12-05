@@ -208,6 +208,13 @@ pub fn find(name: &str, local: Option<&Path>) -> Option<PathBuf> {
             return Some(p);
         }
     }
+    // pieces carry their own: NAME-help.pd beside NAME.rpdp
+    for d in crate::piece::help_dirs() {
+        let p = d.join(file(name));
+        if p.is_file() {
+            return Some(p);
+        }
+    }
     let dirs = help_dirs();
     let stems: Vec<&str> = HELP_NAMES.iter().filter(|(n, _)| *n == name).map(|(_, h)| *h).chain(std::iter::once(name)).collect();
     for stem in stems {

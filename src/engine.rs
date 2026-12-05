@@ -835,6 +835,16 @@ impl Engine {
     pub fn noutlets(&self, id: ObjId) -> usize {
         self.conns[id].len()
     }
+    /// Box `id`'s outlet table to its object's outlet count now (pieces may change it);
+    /// cords from outlets that went away are dropped.  True if it changed.
+    pub fn fit_ports(&mut self, id: ObjId) -> bool {
+        let Some(n) = self.objs.get(id).and_then(|o| o.as_ref()).map(|o| o.noutlets()) else { return false };
+        if self.conns[id].len() == n {
+            return false;
+        }
+        self.conns[id].resize(n, vec![]);
+        true
+    }
     pub fn name(&self, id: ObjId) -> &str {
         &self.info[id].name
     }

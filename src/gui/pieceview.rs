@@ -482,6 +482,19 @@ impl Gui {
         changed
     }
 
+    /// Each frame: piece boxes of the shown patch whose inlets/outlets changed get new ports.
+    pub(super) fn piece_ports(&mut self, e: &mut Engine) -> bool {
+        if self.docs.is_empty() {
+            return false;
+        }
+        let idx: Vec<usize> = (0..self.cv().boxes.len()).filter(|&i| of(e, &self.cv().boxes[i]).is_some()).collect();
+        let mut changed = false;
+        for i in idx {
+            changed |= cvm(&mut self.docs, self.cur).sync_ports(e, i);
+        }
+        changed
+    }
+
     /// The grip drag reached screen point `m`: the new view size, in patch pixels.
     fn grip_to(&mut self, e: &Engine, m: (i32, i32)) {
         let Some((i, id, _, _)) = self.piece_grip else { return };

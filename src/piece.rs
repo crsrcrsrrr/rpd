@@ -77,6 +77,26 @@ fn dirs(dir: &Path, paths: &[PathBuf], w: &World) -> Vec<PathBuf> {
     d
 }
 
+/// Folders that may hold a piece's help patch (NAME-help.pd beside NAME.rpdp): the pieces
+/// folder, its abstraction packs, and the catalog.
+pub fn help_dirs() -> Vec<PathBuf> {
+    let mut d: Vec<PathBuf> = install_dir().into_iter().collect();
+    d.extend(abstraction_dirs());
+    d.extend(catalog_dirs());
+    d
+}
+
+/// The files that go with piece file `p`: NAME-* beside NAME.rpdp (its help patch
+/// NAME-help.pd, pages or samples the help uses).
+fn companions(p: &Path) -> Vec<PathBuf> {
+    let (Some(stem), Some(dir)) = (p.file_stem(), p.parent()) else { return vec![] };
+    let pre = format!("{}-", stem.to_string_lossy());
+    let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
+    let mut v: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|q| q.is_file() && q.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&pre))).collect();
+    v.sort();
+    v
+}
+
 /// The catalog: pieces on offer but not installed -- `pieces/` beside the rpd program (what
 /// a release ships) and `<config>/rpd/catalog` (where pieces/install.sh puts builds).  The
 /// manager's + copies one into the pieces folder.
@@ -275,6 +295,13 @@ pub fn create(name: &str, args: &[Atom], cx: &mut NewCx) -> Option<Result<Box<dy
 }
 
 impl PieceObj {
+    /// The piece's shape now.
+    fn live_shape(&self) -> RShape {
+        let mut sh = RShape::default();
+        unsafe { (self.class.shape)(self.inst, &mut sh) };
+        sh
+    }
+
     fn call(&self, f: impl FnOnce(*const RHost)) -> Sink {
         let mut sink = Sink::default();
         let host = RHost { ctx: &mut sink as *mut Sink as *mut c_void, out: host_out, post: host_post };
@@ -344,11 +371,13 @@ impl PieceObj {
 }
 
 impl Obj for PieceObj {
+    // asked each time: a piece may change its control inlets/outlets as it goes (the
+    // editor follows, Engine::fit_ports); signal counts stay as they were at creation
     fn ninlets(&self) -> usize {
-        self.shape.inlets.max(self.shape.sig_in) as usize
+        self.live_shape().inlets.max(self.shape.sig_in) as usize
     }
     fn noutlets(&self) -> usize {
-        self.shape.outlets.max(self.shape.sig_out) as usize
+        self.live_shape().outlets.max(self.shape.sig_out) as usize
     }
     fn sig_inlets(&self) -> usize {
         self.shape.sig_in as usize
@@ -623,6 +652,12 @@ fn install_with(src: &Path, step: &dyn Fn(f32, &str)) -> Result<Vec<String>, Str
             step(0.5, "installing");
             put(&dest.join(name), &data)?;
             done.push(format!("installed {}", name.to_string_lossy()));
+            // its help patch and what that uses, when they sit beside it
+            for c in companions(src) {
+                if std::fs::copy(&c, dest.join(c.file_name().unwrap())).is_ok() {
+                    done.push(format!("installed {}", c.file_name().unwrap().to_string_lossy()));
+                }
+            }
         }
         "zip" => {
             step(0.2, "unpacking");
@@ -667,6 +702,12 @@ fn install_with(src: &Path, step: &dyn Fn(f32, &str)) -> Result<Vec<String>, Str
                     } else {
                         skipped.push(format!("{} ({})", path, platform_of(body)));
                     }
+                } else if files.iter().any(|(q, b)| {
+                    let qb = q.rsplit('/').next().unwrap_or(q).to_lowercase();
+                    qb.strip_suffix(".rpdp").is_some_and(|stem| low.starts_with(&format!("{}-", stem))) && platform_of(b) == this_platform()
+                }) {
+                    // a piece's companion (NAME-help.pd, NAME-demo.html ...): beside the piece
+                    std::fs::write(dest.join(base), body).map_err(|e| format!("{}: {}", base, e))?;
                 } else if low.ends_with(".pd") {
                     // abstractions and help patches: a pack folder named after the zip
                     let pack = dest.join(src.file_stem().unwrap_or_default());
@@ -704,12 +745,18 @@ fn install_with(src: &Path, step: &dyn Fn(f32, &str)) -> Result<Vec<String>, Str
 /// Delete an installed piece file or abstraction pack (a loaded library keeps running until
 /// rpd restarts).
 pub fn remove(p: &Path) -> Result<(), String> {
-    if p.is_dir() {
+    let dir = p.is_dir();
+    if dir {
         std::fs::remove_dir_all(p)
     } else {
         std::fs::remove_file(p)
     }
     .map_err(|e| format!("{}: {}", p.display(), e))?;
+    if !dir {
+        for c in companions(p) {
+            let _ = std::fs::remove_file(c);
+        }
+    }
     // forget the attempt, so a reinstalled file loads again (after a restart if it was loaded)
     reg(|r| r.files.remove(p));
     Ok(())

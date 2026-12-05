@@ -1,0 +1,12 @@
+[package]
+name = "field"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "[field]: rhythm from a 64 x 64 grid -- emitters send movers across it, sensors bang when hit (an rpd piece)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rpd-piece = { path = "../sdk" }
