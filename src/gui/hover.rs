@@ -31,7 +31,7 @@ impl Gui {
 
     /// Is a card due (for the redraw signature)?
     pub(super) fn hover_ready(&self) -> bool {
-        self.hover.as_ref().map(|h| h.since.elapsed() >= DELAY).unwrap_or(false)
+        self.previews_on && self.hover.as_ref().map(|h| h.since.elapsed() >= DELAY).unwrap_or(false)
     }
 
     pub(super) fn draw_hover(&mut self, e: &Engine) {
@@ -226,7 +226,7 @@ impl Gui {
     }
 
     pub(super) fn cord_hover_ready(&self) -> bool {
-        self.cord_hover.as_ref().is_some_and(|h| h.since.elapsed() >= DELAY && h.view == self.docs[self.cur].view)
+        self.previews_on && self.cord_hover.as_ref().is_some_and(|h| h.since.elapsed() >= DELAY && h.view == self.docs[self.cur].view)
     }
 
     /// For the redraw signature: what the card shows changes.

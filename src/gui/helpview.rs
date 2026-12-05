@@ -71,7 +71,7 @@ const COLUMNS: [&[Section]; 3] = [
             "SOUND",
             &[
                 ("Ctrl+/  Ctrl+.", "DSP on / off"),
-                ("Ctrl+,", "audio & MIDI settings"),
+                ("Ctrl+,", "settings: audio, MIDI, display"),
                 ("VU (top bar)", "click: 2..32 outputs"),
                 ("CTRL", "MIDI / OSC monitor"),
                 ("rest on a cord", "last message / live scope"),

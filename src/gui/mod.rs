@@ -361,6 +361,10 @@ pub struct Gui {
     ctl: ctlmon::CtlMon,
     /// high-DPI drawing (2x), the display setting
     hidpi: bool,
+    /// a dragged cord snaps to the nearest inlet (ghost snap); gui.conf "snap on|off"
+    snap_on: bool,
+    /// resting the pointer on a box or cord shows a preview; gui.conf "previews on|off"
+    previews_on: bool,
     /// while drawing an IEM box: its background as changed at run time
     iem_bg: Option<Color>,
     /// history panel shown
@@ -652,6 +656,8 @@ impl Gui {
             ctl: ctlmon::CtlMon::new(),
             cord_hover: None,
             hidpi,
+            snap_on: Self::conf_get("snap").as_deref() != Some("off"),
+            previews_on: Self::conf_get("previews").as_deref() != Some("off"),
             iem_bg: None,
             hist: false,
             hist_tags: vec![],
@@ -1847,7 +1853,7 @@ impl Gui {
                 self.drag = Drag::TextSel { idx };
             }
             Drag::Connect { src, outlet, .. } => {
-                self.cord_snap = self.snap_inlet(e, src, outlet, p);
+                self.cord_snap = if self.snap_on { self.snap_inlet(e, src, outlet, p) } else { None };
                 self.drag = Drag::Connect { src, outlet, to: p };
             }
             d @ (Drag::Value { .. } | Drag::Draw { .. }) => {
@@ -2224,7 +2230,7 @@ impl Gui {
             }
             Drag::Connect { src, outlet, .. } => {
                 // the ghost's inlet, else the inlet nearest the pointer on the box under it
-                let snap = self.cord_snap.take().or_else(|| self.snap_inlet(e, src, outlet, p));
+                let snap = self.cord_snap.take().or_else(|| if self.snap_on { self.snap_inlet(e, src, outlet, p) } else { None });
                 let target = snap.or_else(|| {
                     let c = self.cv();
                     let dst = self.hit_box(c, p, e)?;
@@ -3251,6 +3257,21 @@ impl Gui {
             return v == "on";
         }
         video.display_dpi(0).map(|(d, _, _)| d > 150.0).unwrap_or(false)
+    }
+
+    /// Ghost snap on / off (saved in gui.conf).
+    pub(super) fn toggle_snap(&mut self) {
+        self.snap_on = !self.snap_on;
+        self.cord_snap = None;
+        Self::conf_set("snap", if self.snap_on { "on" } else { "off" });
+    }
+
+    /// Hover previews on / off (saved in gui.conf).
+    pub(super) fn toggle_previews(&mut self) {
+        self.previews_on = !self.previews_on;
+        self.hover = None;
+        self.cord_hover = None;
+        Self::conf_set("previews", if self.previews_on { "on" } else { "off" });
     }
 
     pub(super) fn toggle_hidpi(&mut self) {

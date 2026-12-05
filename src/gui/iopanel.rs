@@ -16,6 +16,10 @@ pub enum Row {
     Heading(&'static str),
     /// draw at 2x for high-DPI screens (applies and saves at once)
     HiDpi,
+    /// ghost snap of dragged cords (applies and saves at once)
+    Snap,
+    /// hover previews of boxes and cords (applies and saves at once)
+    Previews,
     AudioOn,
     Api,
     OutDev,
@@ -119,7 +123,7 @@ impl Gui {
 
     fn io_rows(&self) -> Vec<Row> {
         let d = self.io.draft.as_ref().unwrap();
-        let mut r = vec![Row::Heading("DISPLAY"), Row::HiDpi, Row::Heading("AUDIO"), Row::AudioOn];
+        let mut r = vec![Row::Heading("DISPLAY"), Row::HiDpi, Row::Snap, Row::Previews, Row::Heading("AUDIO"), Row::AudioOn];
         if self.io.scanning.is_some() {
             r.push(Row::Status("scanning devices and ports...".into()));
         }
@@ -186,6 +190,8 @@ impl Gui {
             Row::InCh => format!("{}", d.nin),
             Row::MidiOn => if d.midi { "on" } else { "off" }.into(),
             Row::HiDpi => format!("{}  (drawing at {}x)", if self.hidpi { "on" } else { "off" }, self.fb.s),
+            Row::Snap => if self.snap_on { "on  (cords snap to inlets)" } else { "off" }.into(),
+            Row::Previews => if self.previews_on { "on  (rest on a box / cord)" } else { "off" }.into(),
             _ => String::new(),
         }
     }
@@ -202,6 +208,8 @@ impl Gui {
             Row::InCh => "in channels",
             Row::MidiOn => "MIDI",
             Row::HiDpi => "high DPI",
+            Row::Snap => "ghost snap",
+            Row::Previews => "hover previews",
             _ => "",
         }
     }
@@ -209,9 +217,11 @@ impl Gui {
     pub(super) fn io_click(&mut self, m: (i32, i32)) {
         self.io_commit_edit();
         let Some(row) = self.io.rows.iter().rev().find(|(y, _)| m.1 >= *y && m.1 < *y + ROW_H).map(|r| r.1.clone()) else { return };
-        if row == Row::HiDpi {
-            self.toggle_hidpi();
-            return;
+        match row {
+            Row::HiDpi => return self.toggle_hidpi(),
+            Row::Snap => return self.toggle_snap(),
+            Row::Previews => return self.toggle_previews(),
+            _ => {}
         }
         let (x0, ..) = self.io.rect;
         let vx = x0 + LABEL_W;
@@ -430,7 +440,7 @@ impl Gui {
                     let v: String = v.chars().take(cols).collect();
                     let vx = x0 + LABEL_W;
                     let numeric = matches!(row, Row::Buf | Row::OutCh | Row::InCh);
-                    let toggle = matches!(row, Row::AudioOn | Row::MidiOn | Row::HiDpi);
+                    let toggle = matches!(row, Row::AudioOn | Row::MidiOn | Row::HiDpi | Row::Snap | Row::Previews);
                     if numeric {
                         self.fb.rect(vx - 4, y + 2, 80, ROW_H - 4, if editing.is_some() { SEL } else { BAR_LINE }, 1);
                         self.font.text(&mut self.fb, vx, ty, &v, if editing.is_some() { SEL } else { FG }, 1);
