@@ -47,7 +47,7 @@ SHOTS = {
     "files_search": ("demo.pd", [], ["key ctrl+shift+F", "wait 2", "click 100 77", "type a", "wait 15"], (0, 0, 420, 300)),
     "files_drop": ("demo.pd", [], ["key ctrl+shift+F", "wait 2", "click 80 126", "wait 2", "click 60 32",
                                    "drag 200 149 700 420", "wait 10"], None),
-    "examples": ("demo.pd", [], [btn("examples"), "wait 3"], (0, 22, 620, 640)),
+    "examples": ("demo.pd", [], [click("examples"), "wait 3"], (0, 22, 620, 640)),
     "obj_search": ("demo.pd", [], ["key ctrl+shift+O", "wait 2", "click 100 77", "type osc", "wait 3"], (0, 0, 420, 260)),
     "afile_range": ("demo.pd", [], ["drag 470 150 610 150", "wait 2"], (400, 50, 700, 230)),
     "split": ("demo.pd", [], [click("split"), "wait 3", "click 190 261", "wait 5"], None),
