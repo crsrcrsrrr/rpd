@@ -1353,19 +1353,31 @@ impl Gui {
     }
 
     fn hit_outlet(&self, c: &CanvasD, p: (i32, i32), e: &Engine) -> Option<(usize, usize)> {
+        // a generous grab zone: the box's bottom OUT_UP pixels plus OUT_BELOW under it, and
+        // OUT_SIDE either side of the outlet
+        const OUT_UP: i32 = 7;
+        const OUT_BELOW: i32 = 4;
+        const OUT_SIDE: i32 = 4;
+        let zone = |g: &Geo| p.0 >= g.x - OUT_SIDE && p.0 < g.x + g.w + OUT_SIDE && p.1 >= g.y + g.h - OUT_UP.min(g.h / 2 + 1) && p.1 < g.y + g.h + OUT_BELOW;
         for i in (0..c.boxes.len()).rev() {
             let Some(g) = self.geo(c, i, e) else { continue };
-            if !g.contains(p) {
+            let inside = g.contains(p);
+            if !inside && !zone(&g) {
                 continue;
             }
-            if g.nout == 0 || p.1 < g.y + g.h - IOH - 2 {
-                return None;
+            if g.nout == 0 || !zone(&g) {
+                if inside {
+                    return None;
+                }
+                continue;
             }
             let k = (0..g.nout).min_by_key(|&k| (g.io_x(k, g.nout) + IOW / 2 - p.0).abs())?;
-            if (g.io_x(k, g.nout) + IOW / 2 - p.0).abs() <= IOW {
+            if (g.io_x(k, g.nout) + IOW / 2 - p.0).abs() <= IOW / 2 + OUT_SIDE {
                 return Some((i, k));
             }
-            return None;
+            if inside {
+                return None;
+            }
         }
         None
     }
@@ -1389,7 +1401,7 @@ impl Gui {
                 let l2 = dx * dx + dy * dy;
                 let t = if l2 > 0.0 { (((px - ax) * dx + (py - ay) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
                 let d = ((ax + t * dx - px).powi(2) + (ay + t * dy - py).powi(2)).sqrt();
-                if d <= 3.0 {
+                if d <= 5.0 {
                     return Some(k);
                 }
             }
