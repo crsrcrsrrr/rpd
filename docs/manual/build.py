@@ -8,12 +8,12 @@ import os, re
 from PIL import Image
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER
-from reportlab.lib.pagesizes import A4
+from reportlab.lib.pagesizes import A4, A5, landscape
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.platypus import (BaseDocTemplate, Frame, Image as RLImage, KeepTogether, NextPageTemplate,
+from reportlab.platypus import (BaseDocTemplate, Frame, FrameBreak, Image as RLImage, KeepTogether, NextPageTemplate,
                                 PageBreak, PageTemplate, Paragraph, Spacer, Table, TableStyle)
 from reportlab.platypus.tableofcontents import TableOfContents
 from reportlab.graphics.shapes import Drawing, Line, Polygon, Rect, String
@@ -23,7 +23,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 SHOTS = os.path.join(HERE, "build", "shots")
 CROPS = os.path.join(HERE, "build", "crops")
 OUT = os.path.join(HERE, "build", "rpd-manual.pdf")
-VERSION = "0.1.0-beta.4"
+VERSION = "0.1.0-beta.5"
 
 # fonts: DejaVu Sans for text, Liberation Mono (rpd's own font) for keys and code
 FONT_DIRS = ["/usr/share/fonts/TTF", "/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/TTF/liberation",
@@ -58,12 +58,25 @@ ST = {
     "cell": ParagraphStyle("cell", fontName="Sans", fontSize=8.5, leading=11.5, textColor=INK),
     "cellb": ParagraphStyle("cellb", fontName="Sans-Bold", fontSize=8.5, leading=11.5, textColor=INK),
     "toc1": ParagraphStyle("toc1", fontName="Sans", fontSize=10, leading=16, leftIndent=0),
-    "title": ParagraphStyle("title", fontName="Sans-Bold", fontSize=40, leading=46, textColor=INK),
+    "title": ParagraphStyle("title", fontName="Sans-Bold", fontSize=34, leading=40, textColor=INK),
     "sub": ParagraphStyle("sub", fontName="Sans", fontSize=14, leading=20, textColor=DIM),
 }
-PAGE_W, PAGE_H = A4
-MARGIN = 18 * mm
+# A5 pages, two side by side on a landscape A4 sheet (print it, cut or fold in the middle)
+PAGE_W, PAGE_H = A5
+SHEET_W, SHEET_H = landscape(A4)
+MARGIN = 14 * mm
 TEXT_W = PAGE_W - 2 * MARGIN
+# the diagrams are drawn at the A4 text width and scaled to fit
+DESIGN_W = A4[0] - 2 * 18 * mm
+
+
+def fit(d):
+    """Scale a diagram drawn DESIGN_W wide to the text width."""
+    k = TEXT_W / DESIGN_W
+    d.width *= k
+    d.height *= k
+    d.scale(k, k)
+    return d
 
 
 def k(s):
@@ -99,7 +112,7 @@ def stack(parts, out, gap=10, bg=(255, 255, 255)):
     return p
 
 
-def fig(path, caption, width=1.0, max_h=150 * mm):
+def fig(path, caption, width=1.0, max_h=110 * mm):
     """A screenshot with a thin frame and a caption, scaled to `width` of the text."""
     if not os.path.isabs(path):
         path = os.path.join(SHOTS, path + ".png")
@@ -158,7 +171,7 @@ def darrow(d, x1, y1, x2, y2, label="", both=False, col=ACCENT, lx=0, ly=4, anch
 
 
 def threads_diagram():
-    W, H = TEXT_W, 300
+    W, H = DESIGN_W, 300
     d = Drawing(W, H)
     bw = 125
     xs = [0, (W - bw) / 2, W - bw]
@@ -182,7 +195,7 @@ def threads_diagram():
     dbox(d, xs[2], 20, bw, 100, "outside rpd", ["sound card / JACK", "MIDI devices", "network (netsend,", "netreceive, OSC)",
                                                  "ffmpeg processes"], head=colors.HexColor("#9a9a9a"), fill=colors.white)
     darrow(d, xs[2] + bw / 2, 120, xs[2] + bw / 2, 180, "", both=True)
-    return d
+    return fit(d)
 
 
 def block_diagram():
@@ -190,7 +203,7 @@ def block_diagram():
              ("MIDI in", ["messages that", "arrived this block"]), ("clocks", ["every clock due", "before the block", "ends, in time order"]),
              ("DSP chain", ["rebuilt if dirty;", "each step: perform", "per channel (Wrap)"]),
              ("after", ["scope, VU, taps,", "auditioned file,", "samples -> ring"])]
-    W, H = TEXT_W, 80
+    W, H = DESIGN_W, 80
     d = Drawing(W, H)
     n = len(steps)
     gap = 10
@@ -200,32 +213,51 @@ def block_diagram():
         dbox(d, x, 5, bw, 70, t, lines)
         if i < n - 1:
             darrow(d, x + bw, 40, x + bw + gap, 40)
-    return d
+    return fit(d)
 
 
 class Doc(BaseDocTemplate):
     def __init__(self, path):
-        super().__init__(path, pagesize=A4, leftMargin=MARGIN, rightMargin=MARGIN, topMargin=MARGIN, bottomMargin=MARGIN,
-                         title="rpd manual", author="s.tonus", subject="rpd %s user manual" % VERSION)
-        frame = Frame(MARGIN, MARGIN, TEXT_W, PAGE_H - 2 * MARGIN, id="f")
-        self.addPageTemplates([PageTemplate("cover", [frame], onPage=self.cover_bg),
-                               PageTemplate("page", [frame], onPage=self.decor)])
+        super().__init__(path, pagesize=(SHEET_W, SHEET_H), leftMargin=MARGIN, rightMargin=MARGIN, topMargin=MARGIN,
+                         bottomMargin=MARGIN, title="rpd manual", author="s.tonus", subject="rpd %s user manual" % VERSION)
+        # one frame per A5 half; text flows left half, right half, next sheet
+        frames = [Frame(x0 + MARGIN, MARGIN, TEXT_W, PAGE_H - 2 * MARGIN, id=fid) for x0, fid in ((0, "L"), (PAGE_W, "R"))]
+        self.addPageTemplates([PageTemplate("cover", frames, onPage=self.cover_bg),
+                               PageTemplate("page", frames, onPage=self.decor)])
+
+    def num(self):
+        """The A5 page number of the half being filled."""
+        return 2 * self.page - (1 if getattr(self, "frame", None) is None or self.frame.id == "L" else 0)
+
+    def fold(self, c):
+        # small marks where the sheet is cut / folded
+        c.setStrokeColor(RULE)
+        c.setLineWidth(0.5)
+        c.line(PAGE_W, 0, PAGE_W, 4 * mm)
+        c.line(PAGE_W, SHEET_H - 4 * mm, PAGE_W, SHEET_H)
 
     def cover_bg(self, c, doc):
         c.saveState()
         c.setFillColor(ACCENT)
         c.rect(0, PAGE_H - 12 * mm, PAGE_W, 12 * mm, fill=1, stroke=0)
+        self.half(c, PAGE_W, 2 * doc.page)
+        self.fold(c)
         c.restoreState()
+
+    def half(self, c, x0, n):
+        c.setStrokeColor(RULE)
+        c.setLineWidth(0.5)
+        c.line(x0 + MARGIN, PAGE_H - MARGIN + 4 * mm, x0 + PAGE_W - MARGIN, PAGE_H - MARGIN + 4 * mm)
+        c.setFont("Sans", 7)
+        c.setFillColor(DIM)
+        c.drawString(x0 + MARGIN, PAGE_H - MARGIN + 6 * mm, "rpd %s  -  user manual" % VERSION)
+        c.drawRightString(x0 + PAGE_W - MARGIN, MARGIN - 8 * mm, str(n))
 
     def decor(self, c, doc):
         c.saveState()
-        c.setStrokeColor(RULE)
-        c.setLineWidth(0.5)
-        c.line(MARGIN, PAGE_H - MARGIN + 4 * mm, PAGE_W - MARGIN, PAGE_H - MARGIN + 4 * mm)
-        c.setFont("Sans", 7.5)
-        c.setFillColor(DIM)
-        c.drawString(MARGIN, PAGE_H - MARGIN + 6 * mm, "rpd %s  -  user manual" % VERSION)
-        c.drawRightString(PAGE_W - MARGIN, MARGIN - 8 * mm, str(doc.page))
+        self.half(c, 0, 2 * doc.page - 1)
+        self.half(c, PAGE_W, 2 * doc.page)
+        self.fold(c)
         c.restoreState()
 
     def afterFlowable(self, f):
@@ -234,7 +266,7 @@ class Doc(BaseDocTemplate):
             key = "s" + re.sub(r"\W+", "-", text)
             self.canv.bookmarkPage(key)
             self.canv.addOutlineEntry(text, key, level=0)
-            self.notify("TOCEntry", (0, text, self.page, key))
+            self.notify("TOCEntry", (0, text, self.num(), key))
 
 
 def H1(t):
@@ -248,18 +280,18 @@ def H2(t):
 def build():
     s = []
     # ------------------------------------------------------------- cover
-    s += [Spacer(1, 30 * mm), P("rpd", "title"), Spacer(1, 4 * mm),
+    s += [Spacer(1, 10 * mm), P("rpd", "title"), Spacer(1, 3 * mm),
           P("a Pure Data engine and patch editor written in Rust", "sub"), Spacer(1, 2 * mm),
-          P("User manual  -  version %s" % VERSION, "sub"), Spacer(1, 12 * mm),
-          fig("demo", "The rpd editor with the manual's demo patch: a synth, a subpatch, an [afile~] player, the scope and the minimap."),
-          Spacer(1, 10 * mm),
+          P("User manual  -  version %s" % VERSION, "sub"), Spacer(1, 8 * mm),
+          fig("demo", "The rpd editor with the manual's demo patch: a synth, a subpatch, an [afile~] player, the scope and the minimap.", max_h=80 * mm),
+          Spacer(1, 4 * mm),
           P("Ported by s.tonus, written with Claude Code (Anthropic). rpd follows the behaviour of Pure Data by Miller "
             "Puckette and others; Gem objects follow Gem by Mark Danks, IOhannes m zmölnig and others. GPL-3.0."),
-          NextPageTemplate("page"), PageBreak()]
+          NextPageTemplate("page"), FrameBreak()]
     # ------------------------------------------------------------- contents
     toc = TableOfContents()
     toc.levelStyles = [ST["toc1"]]
-    s += [P("Contents", "h2"), toc, PageBreak()]
+    s += [P("Contents", "h2"), toc, FrameBreak()]
 
     # ------------------------------------------------------------- 1 intro
     s += [H1("1  What rpd is"),
@@ -276,7 +308,7 @@ def build():
                            "or use Open With in Finder."]], [0.18, 0.82]),
           Spacer(1, 4 * mm),
           P("Press `F1` at any time for every shortcut. The rest of this manual walks through the editor from top to bottom."),
-          PageBreak()]
+          FrameBreak()]
 
     # ------------------------------------------------------------- 2 window
     bar_l = crop("overview", (0, 0, 640, 22), "bar_l")
@@ -307,7 +339,7 @@ def build():
                  ["1x  F1", "zoom; the shortcut overlay", "`Ctrl+=` `Ctrl+-`  `F1`"],
                  ["diamond", "filled when there are unsaved changes; click to save", "`Ctrl+S`"]],
                 [0.2, 0.55, 0.25]),
-          PageBreak()]
+          FrameBreak()]
 
     # ------------------------------------------------------------- 3 editing
     s += [H1("3  Editing patches"),
@@ -320,7 +352,7 @@ def build():
           KeepTogether([H2("Grid"),
                         P("GRID (`Ctrl+G`) shows a 10 px grid; boxes you place or move snap to it."),
                         fig("grid", "The grid shown in edit mode.", 0.45)]),
-          PageBreak()]
+          FrameBreak()]
 
     # ------------------------------------------------------------- 4 cords
     s += [H1("4  Cords"),
@@ -358,7 +390,7 @@ def build():
                           "travel. Gem chains don't flash, since they carry a message every frame. Turn flashes off in the "
                           "settings (DISPLAY, cord flashes)."),
                         fig(crop("glow", (0, 40, 300, 200), "glow_c"), "Clicking [60( in run mode: its cord to [mtof] flashes.", 0.4)]),
-          PageBreak()]
+          FrameBreak()]
 
     # ------------------------------------------------------------- 5 hover, inspector
     s += [H1("5  Previews and the inspector"),
@@ -372,7 +404,7 @@ def build():
           P("`Ctrl+I` (or right-click, Properties) opens the inspector: the selected box's properties, edited in place "
             "and applied to the running patch. Its background is see-through so the patch stays visible."),
           fig("inspector", "The inspector showing [osc~]: position, text, size, inlets and outlets."),
-          PageBreak()]
+          FrameBreak()]
 
     # ------------------------------------------------------------- 6 history
     s += [H1("6  History and branches"),
@@ -383,7 +415,7 @@ def build():
           P("The history is saved next to the patch as <i>name</i>.pd.rpdhist when you save."),
           fig("history", "Two boxes added, both undone, then a different box added: main keeps [print hello] and "
                          "[metro 250]; branch-1 holds [random 8]."),
-          PageBreak()]
+          FrameBreak()]
 
     # ------------------------------------------------------------- 7 files
     s += [H1("7  The FILES panel"),
@@ -408,7 +440,7 @@ def build():
             "player; grabbed by the left half, it's loaded into arrays (one per channel) with a [soundfiler] that "
             "reloads it when the patch opens."),
           fig("files_drop", "hat.wav dragged into the patch as an [afile~] player."),
-          PageBreak()]
+          FrameBreak()]
 
     # ------------------------------------------------------------- 8 obj, afile
     s += [H1("8  Objects, examples and [afile~]"),
@@ -431,7 +463,7 @@ def build():
             "saved in the box (`-loop`, `-range <i>start</i> <i>end</i>` in ms). The rate turns red when the file's "
             "sample rate differs from rpd's."),
           fig("afile_range", "An [afile~] with a play range from 0.5 s to 1.8 s.", 0.6),
-          PageBreak()]
+          FrameBreak()]
 
     # ------------------------------------------------------------- 9 monitoring
     scope_c = crop("scope", (1030, 680, 1280, 800), "scope_c")
@@ -451,7 +483,7 @@ def build():
             "decodes, plus packets on the monitor's own UDP port (9000 unless you click it to change it). You can "
             "check a controller before patching anything."),
           fig("ctrlmon", "The CTRL monitor waiting for MIDI or OSC.", 0.6),
-          PageBreak()]
+          FrameBreak()]
 
     # ------------------------------------------------------------- 10 split, settings
     s += [H1("10  Split view and settings"),
@@ -478,7 +510,7 @@ def build():
             "devices while the patch keeps running; Save makes the settings the defaults. Display settings apply "
             "and save at once."),
           fig("iopanel", "The DISPLAY section with the three switches.", 0.75),
-          PageBreak()]
+          FrameBreak()]
 
     # ------------------------------------------------------------- 11 gem
     s += [H1("11  Gem in the editor"),
@@ -496,7 +528,7 @@ def build():
             "[gemhead]'s own view shows the whole chain. Views update every frame."),
           fig("gem_view", "Views down the chain: [rotateXYZ] shows its rotation, [colorRGB] an upright square in "
                           "its orange, and [cube] the finished cube.", 0.75),
-          PageBreak()]
+          FrameBreak()]
 
     # ------------------------------------------------------------- 12 help
     s += [H1("12  Help, About and the top bar"),
@@ -508,7 +540,7 @@ def build():
           H2("Hiding the top bar"),
           P("Click the triangle in the top left corner to hide the top bar; the same triangle brings it back."),
           fig("nobar", "The top bar hidden: only the triangle remains.", 0.5),
-          PageBreak()]
+          FrameBreak()]
 
     # ------------------------------------------------------------- 13 cli
     s += [H1("13  Command line"),
@@ -534,7 +566,7 @@ def build():
                  ["MIDI", "ALSA, virtual ports \"rpd\"; JACK MIDI", "Windows MIDI devices", "CoreMIDI, virtual ports"],
                  ["Settings", "~/.config/rpd", "%APPDATA%\\rpd", "~/Library/Application Support/rpd"],
                  ["Gem media", "ffmpeg", "ffmpeg on PATH", "ffmpeg (Homebrew)"]], [0.16, 0.28, 0.26, 0.30]),
-          PageBreak()]
+          FrameBreak()]
 
     # ------------------------------------------------------------- 14 architecture
     s += [H1("14  Program architecture"),
@@ -556,7 +588,7 @@ def build():
           P("Without the editor (`-nogui`) the engine runs on the main thread. Batch and render runs (`-batch`, "
             "`-render`) have no devices and no helper threads for file reads, so they compute as fast as possible "
             "and match Pd exactly."),
-          PageBreak(),
+          FrameBreak(),
           H2("The engine"),
           P("<b>Objects.</b> Every object is a `Box<dyn Obj>` in one table, addressed by an `ObjId`. The `Obj` trait "
             "has a method per message kind (float, bang, list, anything, clock, perform for DSP) plus a description "
@@ -587,7 +619,7 @@ def build():
             "the engine follows the system clock. On Linux, rpd is a single JACK client with all its ports, audio "
             "and MIDI, passed through the same kind of lock-free rings. Other MIDI arrives on midir callbacks and "
             "reaches the engine through a channel, delivered at the next block."),
-          PageBreak(),
+          FrameBreak(),
           H2("The editor"),
           P("The editor draws everything itself into an ARGB framebuffer (lines, boxes, Liberation Mono text via "
             "fontdue), then uploads it to SDL as one texture per frame. It redraws only when something it shows "
@@ -625,7 +657,7 @@ def build():
                  ["tests/", "", "gen.py writes the test patches; compare.py runs Pd and rpd and compares"],
                  ["winbuild/, macbuild/", "", "the Windows cross-build (zig, NSIS) and the macOS app (GitHub Actions)"]],
                 [0.24, 0.09, 0.67]),
-          PageBreak()]
+          FrameBreak()]
 
     # ------------------------------------------------------------- credits
     s += [H1("Credits and license"),
