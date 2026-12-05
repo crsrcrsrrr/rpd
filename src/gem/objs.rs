@@ -85,11 +85,12 @@ impl<T: Node> Obj for G<T> {
             if !cx.w.gem.in_frame {
                 return;
             }
+            let own = cx.w.gem.ops.len();
             self.n.render(cx);
             // a viewer shows this stage of the chain: everything up to and including this
             // object, not what the boxes after it do
             let pix = self.n.is_pix();
-            cx.w.gem.mark(self.id, pix);
+            cx.w.gem.mark(self.id, pix, own);
             cx.out(0, gemlist());
             cx.repeat();
             return;
@@ -569,7 +570,7 @@ impl Obj for GemHead {
         let gm = &mut cx.w.gem;
         // a gemhead's viewer: the whole chain
         gm.chain_start = self.start;
-        gm.mark(self.id, false);
+        gm.mark(self.id, false, self.start);
         for mode in [TEXTURE, PROJECTION, MODELVIEW] {
             gm.mode(mode);
             gm.op(Op::Pop);

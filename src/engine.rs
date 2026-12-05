@@ -767,7 +767,8 @@ impl Engine {
                         if n > 0 {
                             if let Some(log) = &mut self.w.cord_log {
                                 // capped: a busy patch between two frames lights what it lights
-                                if log.len() < 8192 {
+                                // Gem chains carry a gemlist every frame: they don't flash
+                                if log.len() < 8192 && &*m.sel != "gemlist" {
                                     log.push((id, k));
                                 }
                                 let t = self.w.time;

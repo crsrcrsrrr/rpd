@@ -162,7 +162,7 @@ pub enum Op {
     Call(&'static str, Vec<f64>),
     /// an object's viewer: its thumbnail is this chain's ops from `start` to here (or the
     /// image, for pix objects)
-    Mark { id: ObjId, start: usize, pix: Option<Arc<Pix>> },
+    Mark { id: ObjId, start: usize, own: usize, pix: Option<Arc<Pix>> },
 }
 
 /// The per-chain state Gem passes down with each gemlist (GemState).
@@ -458,11 +458,12 @@ impl GemWorld {
     }
 
     /// A viewer marker for `id`, if its viewer is on.
-    pub fn mark(&mut self, id: ObjId, pix: bool) {
+    /// `own`: where this object's own ops begin.
+    pub fn mark(&mut self, id: ObjId, pix: bool, own: usize) {
         if self.in_frame && self.viewers.contains(&id) {
             let p = if pix { self.state.pix.clone() } else { None };
             let start = self.chain_start;
-            self.ops.push(Op::Mark { id, start, pix: p });
+            self.ops.push(Op::Mark { id, start, own, pix: p });
         }
     }
 

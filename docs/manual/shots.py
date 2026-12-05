@@ -55,7 +55,7 @@ SHOTS = {
     "iopanel": ("demo.pd", [], ["key ctrl+,", "wait 40"], (340, 22, 1000, 230)),
     "grid": ("demo.pd", [], ["key ctrl+E", click("grid"), "wait 2"], (0, 22, 420, 440)),
     "gem": ("gem.pd", [], ["wait 40"], None),
-    "gem_view": ("gem.pd", [], ["wait 30", "click 438 148", "click 354 187", "wait 40"], (0, 22, 860, 560)),
+    "gem_view": ("gem.pd", [], ["wait 30", "click 429 92", "click 436 262", "click 354 432", "wait 40"], (0, 22, 860, 640)),
     "help": ("demo.pd", [], ["key F1", "wait 2"], None),
     "about": ("demo.pd", [], ["key F1", "wait 2", "key Tab", "wait 2"], None),
     "nobar": ("demo.pd", [], ["click 3 3", "wait 2"], (0, 0, 420, 300)),

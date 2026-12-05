@@ -650,7 +650,7 @@ impl Gpu {
         unsafe {
             let (fbo, _, _, _, _) = self.thumb_fbo(&gl, tw, th);
             for (k, op) in f.ops.iter().enumerate() {
-                let Op::Mark { id, start, pix } = op else { continue };
+                let Op::Mark { id, start, own, pix } = op else { continue };
                 if let Some(p) = pix {
                     out.insert(*id, scale_pix(p));
                     continue;
@@ -686,10 +686,17 @@ impl Gpu {
                     }
                     self.op(&gl, o);
                 }
-                // nothing drawn yet at this stage (a colour, a transform): a reference
-                // square with an "up" tick, in the stage's colour and transform
+                // nothing drawn yet at this stage (a colour, a transform): a flat reference
+                // square with an "up" tick, in the chain's colour, moved only by this
+                // object's own transform, so a [rotate] shows its rotation and a [color]
+                // an upright square
                 if !drew && open.is_empty() {
-                    let r = [
+                    let cam = f.ops[..f.prelude].iter().rev().find(|o| matches!(o, Op::LookAt(_))).cloned();
+                    let mut r = vec![Op::MatrixMode(MODELVIEW), Op::Identity];
+                    r.extend(cam);
+                    r.extend(f.ops[(*own).min(k)..k].iter().filter(|o| matches!(o, Op::Translate(_) | Op::Rotate(_) | Op::Scale(_) | Op::Mult(_))).cloned());
+                    r.extend([
+                        Op::LineWidth(2.0),
                         Op::Begin(0x0002),
                         Op::Vertex([-1.0, -1.0, 0.0]),
                         Op::Vertex([1.0, -1.0, 0.0]),
@@ -700,7 +707,8 @@ impl Gpu {
                         Op::Vertex([0.0, 0.0, 0.0]),
                         Op::Vertex([0.0, 0.6, 0.0]),
                         Op::End,
-                    ];
+                        Op::LineWidth(1.0),
+                    ]);
                     for o in &r {
                         self.op(&gl, o);
                     }

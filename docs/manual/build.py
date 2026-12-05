@@ -338,7 +338,8 @@ def build():
               "ROUTE on (left) and off (right): the [afile~] cords go around the other boxes."),
           KeepTogether([H2("Cord flashes"),
                         P("A control cord that just carried a message glows for a moment, so you can watch messages "
-                          "travel. Turn it off in the settings (DISPLAY, cord flashes)."),
+                          "travel. Gem chains don't flash, since they carry a message every frame. Turn flashes off in the "
+                          "settings (DISPLAY, cord flashes)."),
                         fig(crop("glow", (0, 40, 300, 200), "glow_c"), "Clicking [60( in run mode: its cord to [mtof] flashes.", 0.4)]),
           PageBreak()]
 
@@ -454,11 +455,12 @@ def build():
           P("Each Gem object has a <b>v</b> box next to it. Click it for a live thumbnail of the chain at that "
             "object's stage: everything from [gemhead] up to and including that object, and nothing the boxes "
             "after it do. Open views down a chain to see each step of the process. Where nothing is drawn yet "
-            "(a colour or a transform), the view draws a thin reference square, so you still see the colour and "
-            "the rotation, position and scale set so far. A pix object's view is its image at that stage. The "
+            "(a colour or a transform), the view draws a flat reference square in the chain's colour, moved only "
+            "by that object's own transform: a [rotateXYZ] view shows its rotation, a [colorRGB] view an upright "
+            "square in its colour. A pix object's view is its image at that stage. The "
             "[gemhead]'s own view shows the whole chain. Views update every frame."),
-          fig("gem_view", "At [colorRGB] nothing is drawn yet: the reference square shows the orange colour and the "
-                          "rotation from [rotateXYZ]. At [cube] the cube itself appears."),
+          fig("gem_view", "Views down the chain: [rotateXYZ] shows its rotation, [colorRGB] an upright square in "
+                          "its orange, and [cube] the finished cube.", 0.75),
           PageBreak()]
 
     # ------------------------------------------------------------- 12 help
