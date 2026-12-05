@@ -6,8 +6,8 @@ and comes with its own SDL patch editor and a Gem-style OpenGL renderer.
 
 Ported by s.tonus, written with Claude Code (Anthropic).
 
-> **Status: beta (v0.1.0-beta.1).** Linux is the main platform. The Windows build
-> is cross-compiled and has had less testing.
+> **Status: beta (v0.1.0-beta.1).** Linux is the main platform. The Windows build is
+> cross-compiled and the macOS build comes from GitHub Actions; both have had less testing.
 
 ---
 
@@ -20,7 +20,7 @@ Ported by s.tonus, written with Claude Code (Anthropic).
 | Version | 0.1.0-beta.1 |
 | Language | Rust, about 40,000 lines, no C code of its own |
 | Patch format | Pure Data `.pd` (Pd 0.57), read and written |
-| Platforms | Linux x86_64, Windows 10/11 x64 |
+| Platforms | Linux x86_64, Windows 10/11 x64, macOS 11+ (Apple Silicon and Intel) |
 | License | GPL-3.0 |
 | Binary | one executable: engine, editor and renderer together |
 
@@ -71,13 +71,13 @@ Covered families:
 
 ### Audio and MIDI I/O
 
-| | Linux | Windows |
-|---|---|---|
-| Audio APIs | JACK (one client named "rpd", ports `out_N`/`in_N`), ALSA | WASAPI (default), **ASIO** |
-| Sample formats from devices | any: float, or 8/16/32/64-bit integer | any (ASIO drivers usually give 32-bit integers) |
-| MIDI | ALSA sequencer with virtual ports named "rpd"; JACK MIDI on JACK | Windows MIDI devices (loopMIDI for connecting programs) |
-| No-device modes | `-nosound` (system clock), `-batch`, `-render file.wav seconds` | same |
-| Settings | editor I/O panel, saved in `~/.config/rpd/io.conf` | same panel, saved in `%APPDATA%\rpd\io.conf` |
+| | Linux | Windows | macOS |
+|---|---|---|---|
+| Audio APIs | JACK (one client named "rpd", ports `out_N`/`in_N`), ALSA | WASAPI (default), **ASIO** | CoreAudio |
+| Sample formats from devices | any: float, or 8/16/32/64-bit integer | any (ASIO drivers usually give 32-bit integers) | any |
+| MIDI | ALSA sequencer with virtual ports named "rpd"; JACK MIDI on JACK | Windows MIDI devices (loopMIDI for connecting programs) | CoreMIDI, virtual ports "rpd in" / "rpd out" |
+| No-device modes | `-nosound` (system clock), `-batch`, `-render file.wav seconds` | same | same |
+| Settings | editor I/O panel, saved in `~/.config/rpd/io.conf` | same panel, saved in `%APPDATA%\rpd\io.conf` | same panel, saved in `~/Library/Application Support/rpd/io.conf` |
 
 ### Sound files
 
@@ -92,7 +92,7 @@ Covered families:
 | | |
 |---|---|
 | Rendering | SDL2, drawn in software, with a HiDPI option |
-| Editing | place, connect, move, copy, paste and duplicate; grid snap; routed and 45° cords; zoom |
+| Editing | place, connect, move, copy, paste and duplicate; grid snap; routed and 45° cords; zoom; drop a `.pd` file on the window to open it |
 | History | undo/redo with named branches, and a history panel |
 | Panels | file browser (opens patches, auditions sounds, converts to WAV), object list, inspector, scopes, control monitor, minimap, CPU and memory gauges (Linux) |
 | Help | F1: the keys in three columns, plus an About page with all credits; object help opens Pd's own help patches |
@@ -128,14 +128,16 @@ Covered families:
 |---|---|
 | Linux runtime | SDL2, ALSA (libasound), JACK (optional, loaded when used), Liberation Mono font, ffmpeg (optional, for Gem images and video), OpenGL 2.1 for Gem |
 | Windows runtime | 64-bit Windows 10/11; `SDL2.dll` and the font are included; an ASIO driver for ASIO; ffmpeg on the PATH for Gem images and video |
-| Building | Rust (stable), SDL2 and JACK development files; for Windows, see `winbuild/README.md` |
+| macOS runtime | macOS 11 or later; SDL2 and the font are inside `rpd.app`; ffmpeg (`brew install ffmpeg`) for Gem images and video |
+| Building | Rust (stable), SDL2 and JACK development files; for Windows, see `winbuild/README.md`; for macOS, `macbuild/build-app.sh` on a Mac (or the GitHub Actions workflow) |
 
 ### Known limits
 
 - Not multichannel yet: `delwrite~`, `tabsend~`/`tabplay~`, `readsf~`/`writesf~`, `fft~`.
 - No loading of compiled Pd externals (`.pd_linux`, `.dll`); abstractions work.
 - Whether the Gem window is docked isn't saved in the patch.
-- No JACK on Windows, and Windows has no virtual MIDI ports.
+- No JACK on Windows or macOS, and Windows has no virtual MIDI ports.
+- The macOS app is ad-hoc signed, not notarized: the first time, open it with right-click > Open.
 
 ---
 
@@ -144,6 +146,9 @@ Covered families:
 **Windows:** download `rpd-0.1.0-beta.1-windows-x64-setup.exe` from Releases. It adds
 Start-menu entries ("rpd", "rpd (ASIO)"), an optional desktop shortcut, an optional
 `.pd` file association, and an uninstaller. A portable zip is also provided.
+
+**macOS:** download `rpd-0.1.0-beta.1-macos-arm64.dmg` (Apple Silicon) or `-macos-x86_64.dmg`
+(Intel) and drag rpd.app to Applications. The first time, right-click it and choose Open.
 
 **Linux:** unpack `rpd-0.1.0-beta.1-linux-x86_64.tar.gz` and run `./rpd`, or build it:
 

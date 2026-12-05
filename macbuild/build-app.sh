@@ -10,6 +10,8 @@ VER=${RPD_VERSION:-$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
 TARGET=${1:-$(rustc -vV | sed -n 's/^host: //p')}
 case "$TARGET" in aarch64-*) ARCH=arm64 ;; x86_64-*) ARCH=x86_64 ;; *) ARCH=$TARGET ;; esac
 export MACOSX_DEPLOYMENT_TARGET=11.0
+# sdl2-sys bundles SDL2 with an old cmake_minimum_required, which CMake 4 refuses otherwise
+export CMAKE_POLICY_VERSION_MINIMUM=3.5
 CARGO_PROFILE_RELEASE_DEBUG=0 cargo build --release --locked --target "$TARGET"
 
 APP="$M/stage/rpd.app"
