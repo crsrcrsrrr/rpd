@@ -21,7 +21,7 @@ pub struct Ends {
     pub midi_out: Option<rtrb::Producer<u8>>,
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod imp {
     use super::*;
     use jack::{AudioIn, AudioOut, Client, ClientOptions, Control, MidiIn, MidiOut, Port, PortFlags, ProcessScope, RawMidi};
@@ -247,11 +247,11 @@ mod imp {
     }
 
 }
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub use imp::*;
 
-/// No JACK here (Windows): rpd uses cpal's WASAPI / ASIO instead.
-#[cfg(not(unix))]
+/// No JACK here (Windows, macOS): rpd uses cpal's WASAPI / ASIO / CoreAudio instead.
+#[cfg(not(target_os = "linux"))]
 mod imp {
     use super::*;
     pub struct Opened {
@@ -270,7 +270,7 @@ mod imp {
     #[allow(dead_code)]
     fn _uses(_: Live, _: Ordering) {}
 }
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 pub use imp::*;
 
 /// Queue a MIDI message as one chunk (header and bytes appear to the reader together).

@@ -1665,6 +1665,18 @@ impl Gui {
         }
         match ev {
             Event::Quit { .. } => self.try_quit(e),
+            // a patch dropped on the window (on macOS also Finder's "Open With rpd")
+            Event::DropFile { filename, .. } => {
+                let p = PathBuf::from(&filename);
+                if p.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("pd")) {
+                    match self.docs.iter().position(|d| d.path == p) {
+                        Some(i) => self.switch(i),
+                        None => self.open(e, &p),
+                    }
+                } else {
+                    e.w.error(&format!("{}: not a patch (.pd)", filename));
+                }
+            }
             Event::Window { win_event: WindowEvent::Moved(..), .. } => {
                 self.frame_dt = refresh_interval(self.canvas.window());
             }

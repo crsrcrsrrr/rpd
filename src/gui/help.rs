@@ -165,6 +165,14 @@ fn pd_dirs() -> Vec<PathBuf> {
     for d in ["/usr/lib/pd", "/usr/local/lib/pd", "/usr/lib/puredata", "/usr/local/lib/puredata", "/opt/homebrew/lib/pd", "/Applications/Pd.app/Contents/Resources"] {
         v.push(PathBuf::from(d));
     }
+    // Pd for macOS: /Applications/Pd-0.57-0.app (any Pd*.app, newest name first)
+    #[cfg(target_os = "macos")]
+    if let Ok(rd) = std::fs::read_dir("/Applications") {
+        let mut apps: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("Pd") && n.ends_with(".app"))).collect();
+        apps.sort();
+        apps.reverse();
+        v.extend(apps.into_iter().map(|a| a.join("Contents").join("Resources")));
+    }
     // Pd for Windows' installer: %ProgramFiles%\Pd (and the 32-bit folder)
     #[cfg(windows)]
     for k in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {

@@ -249,12 +249,16 @@ fn default_paths() -> Vec<PathBuf> {
     let mut v = vec![];
     if let Some(home) = paths::home() {
         v.push(home.join("Documents").join("Pd").join("externals"));
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        v.push(home.join("Library").join("Pd"));
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             v.push(home.join(".local/lib/pd/extra"));
             v.push(home.join("pd-externals"));
         }
     }
+    #[cfg(target_os = "macos")]
+    v.push(PathBuf::from("/Library/Pd"));
     #[cfg(windows)]
     {
         // Pd for Windows: %APPDATA%\Pd, %CommonProgramFiles%\Pd, %ProgramFiles%\Pd\extra
@@ -269,7 +273,7 @@ fn default_paths() -> Vec<PathBuf> {
             v.push(d.join("Pd").join("extra"));
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         v.push(PathBuf::from("/usr/local/lib/pd-externals"));
         v.push(PathBuf::from("/usr/lib/pd/extra"));

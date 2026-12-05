@@ -1,0 +1,57 @@
+name: macOS build
+
+on:
+  push:
+    branches: [macos]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  app:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+          rustup default stable
+          cmake --version
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+      - name: Build rpd.app and .dmg
+        run: |
+          VER=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+          case "$GITHUB_REF" in refs/tags/v*) VER=${GITHUB_REF#refs/tags/v} ;; esac
+          RPD_VERSION=$VER macbuild/build-app.sh ${{ matrix.target }}
+      - name: Smoke test
+        run: |
+          B=macbuild/stage/rpd.app/Contents/MacOS/rpd
+          $B -h | head -3
+          printf '#N canvas 0 0 300 200 12;\n#X obj 10 10 loadbang;\n#X obj 10 40 print ok;\n#X obj 10 70 osc~ 440;\n#X obj 10 100 snapshot~;\n#X connect 0 0 1 0;\n#X connect 0 0 3 0;\n#X connect 2 0 3 0;\n' > smoke.pd
+          $B -nogui -nostdin -batch -time 1 smoke.pd
+          $B -nogui -nostdin -render smoke.wav 1 smoke.pd && ls -la smoke.wav
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rpd-macos-${{ matrix.target }}
+          path: macbuild/dist/*.dmg
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${GITHUB_REF#refs/tags/}" macbuild/dist/*.dmg --clobber

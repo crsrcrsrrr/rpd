@@ -13,9 +13,14 @@ sdl2 = { version = "0.37", features = ["unsafe_textures"] }
 fontdue = "0.9"
 symphonia = { version = "0.6.1", default-features = false, features = ["all", "opt-simd"] }
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 cpal = { version = "0.15", features = ["jack"] }
 jack = "0.11"
+
+# macOS: CoreAudio; SDL2 built from source and linked in, so rpd.app needs no Homebrew
+[target.'cfg(target_os = "macos")'.dependencies]
+cpal = "0.15"
+sdl2 = { version = "0.37", features = ["unsafe_textures", "bundled", "static-link"] }
 
 # Windows: WASAPI, plus ASIO (built against Steinberg's ASIO SDK, used under GPLv3;
 # point CPAL_ASIO_DIR at it -- see winbuild/README)

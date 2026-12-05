@@ -282,7 +282,7 @@ impl Font {
         // next to the program first (the Windows build ships the font there), then the system
         let mut cands: Vec<String> = vec![];
         if let Some(d) = crate::paths::exe_dir() {
-            for f in ["LiberationMono-Regular.ttf", "fonts/LiberationMono-Regular.ttf"] {
+            for f in ["LiberationMono-Regular.ttf", "fonts/LiberationMono-Regular.ttf", "../Resources/LiberationMono-Regular.ttf"] {
                 cands.push(d.join(f).to_string_lossy().into_owned());
             }
         }
@@ -295,7 +295,13 @@ impl Font {
             }
         }
         let mut path = cands.into_iter().find(|p| std::path::Path::new(p).is_file());
-        #[cfg(unix)]
+        #[cfg(target_os = "macos")]
+        for p in ["/Library/Fonts/LiberationMono-Regular.ttf", "/System/Library/Fonts/Supplemental/Courier New.ttf"] {
+            if path.is_none() && std::path::Path::new(p).is_file() {
+                path = Some(p.to_string());
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
         if path.is_none() {
             // ask fontconfig
             if let Ok(o) = std::process::Command::new("fc-match").args(["-f", "%{file}", "Liberation Mono"]).output() {

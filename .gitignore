@@ -8,3 +8,5 @@
 /winbuild/stage
 /winbuild/dist
 /winbuild/hello
+/macbuild/stage
+/macbuild/dist
