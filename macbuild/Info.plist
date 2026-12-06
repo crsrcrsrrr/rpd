@@ -8,6 +8,8 @@
 	<string>rpd</string>
 	<key>CFBundleIdentifier</key>
 	<string>io.github.crsrcrsrrr.rpd</string>
+	<key>CFBundleIconFile</key>
+	<string>rpd</string>
 	<key>CFBundleExecutable</key>
 	<string>rpd</string>
 	<key>CFBundlePackageType</key>

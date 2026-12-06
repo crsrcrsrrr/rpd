@@ -722,7 +722,16 @@ impl Gui {
         let sdl = sdl2::init()?;
         let video = sdl.video()?;
         let hidpi = Self::load_hidpi(&video);
-        let window = video.window("rpd", 900, 650).resizable().allow_highdpi().position_centered().build().map_err(|e| e.to_string())?;
+        #[allow(unused_mut)]
+        let mut window = video.window("rpd", 900, 650).resizable().allow_highdpi().position_centered().build().map_err(|e| e.to_string())?;
+        // the window / taskbar icon (macOS takes rpd.app's icon instead)
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut px = include_bytes!("../../icon/rpd-64.rgba").to_vec();
+            if let Ok(s) = sdl2::surface::Surface::from_data(&mut px, 64, 64, 64 * 4, sdl2::pixels::PixelFormatEnum::RGBA32) {
+                window.set_icon(s);
+            };
+        }
         let frame_dt = refresh_interval(&window);
         // light up cords as messages pass
         e.w.cord_log = Some(vec![]);

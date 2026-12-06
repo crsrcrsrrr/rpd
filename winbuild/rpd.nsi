@@ -24,6 +24,8 @@ VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "FileDescription" "rpd installer"
 VIAddVersionKey "LegalCopyright" "GPLv3 (see COPYING.txt)"
 
+!define MUI_ICON "${STAGE}\rpd.ico"
+!define MUI_UNICON "${STAGE}\rpd.ico"
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TEXT "This installs rpd ${VERSION}, a Pure Data engine and patch editor written in Rust, with ASIO and WASAPI audio.$\r$\n$\r$\nClick Next to continue."
 !insertmacro MUI_PAGE_WELCOME
@@ -61,6 +63,7 @@ Section "rpd (required)" SecCore
   File "${STAGE}\SDL2.dll"
   File "${STAGE}\LiberationMono-Regular.ttf"
   File "${STAGE}\DejaVuSansMono.ttf"
+  File "${STAGE}\rpd.ico"
   File "${STAGE}\README-windows.txt"
   File "${STAGE}\COPYING.txt"
   File "${STAGE}\LICENSES.txt"
@@ -73,7 +76,7 @@ Section "rpd (required)" SecCore
   WriteRegStr HKLM "${UNINST_KEY}" "DisplayName" "rpd"
   WriteRegStr HKLM "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKLM "${UNINST_KEY}" "Publisher" "s.tonus"
-  WriteRegStr HKLM "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\rpd.exe"
+  WriteRegStr HKLM "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\rpd.ico"
   WriteRegStr HKLM "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKLM "${UNINST_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegStr HKLM "${UNINST_KEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
@@ -87,8 +90,8 @@ Section "Start menu shortcuts" SecMenu
   CreateDirectory "$SMPROGRAMS\rpd"
   ; start in the user's Documents; the console window opens minimized
   SetOutPath "$DOCUMENTS"
-  CreateShortcut "$SMPROGRAMS\rpd\rpd.lnk" "$INSTDIR\rpd.exe" "" "$INSTDIR\rpd.exe" 0 SW_SHOWMINIMIZED
-  CreateShortcut "$SMPROGRAMS\rpd\rpd (ASIO).lnk" "$INSTDIR\rpd.exe" "-asio" "$INSTDIR\rpd.exe" 0 SW_SHOWMINIMIZED
+  CreateShortcut "$SMPROGRAMS\rpd\rpd.lnk" "$INSTDIR\rpd.exe" "" "$INSTDIR\rpd.ico" 0 SW_SHOWMINIMIZED
+  CreateShortcut "$SMPROGRAMS\rpd\rpd (ASIO).lnk" "$INSTDIR\rpd.exe" "-asio" "$INSTDIR\rpd.ico" 0 SW_SHOWMINIMIZED
   CreateShortcut "$SMPROGRAMS\rpd\Uninstall rpd.lnk" "$INSTDIR\uninstall.exe"
   SetOutPath "$INSTDIR"
 SectionEnd
@@ -96,7 +99,7 @@ SectionEnd
 Section /o "Desktop shortcut" SecDesk
   SetShellVarContext all
   SetOutPath "$DOCUMENTS"
-  CreateShortcut "$DESKTOP\rpd.lnk" "$INSTDIR\rpd.exe" "" "$INSTDIR\rpd.exe" 0 SW_SHOWMINIMIZED
+  CreateShortcut "$DESKTOP\rpd.lnk" "$INSTDIR\rpd.exe" "" "$INSTDIR\rpd.ico" 0 SW_SHOWMINIMIZED
   SetOutPath "$INSTDIR"
 SectionEnd
 
@@ -108,7 +111,7 @@ Section /o "Open .pd files with rpd" SecAssoc
   ${EndIf}
   WriteRegStr HKCR ".pd" "" "rpd.patch"
   WriteRegStr HKCR "rpd.patch" "" "Pure Data patch"
-  WriteRegStr HKCR "rpd.patch\DefaultIcon" "" "$INSTDIR\rpd.exe,0"
+  WriteRegStr HKCR "rpd.patch\DefaultIcon" "" "$INSTDIR\rpd.ico"
   WriteRegStr HKCR "rpd.patch\shell\open\command" "" '"$INSTDIR\rpd.exe" "%1"'
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 SectionEnd
@@ -126,6 +129,7 @@ Section "Uninstall"
   Delete "$INSTDIR\SDL2.dll"
   Delete "$INSTDIR\LiberationMono-Regular.ttf"
   Delete "$INSTDIR\DejaVuSansMono.ttf"
+  Delete "$INSTDIR\rpd.ico"
   Delete "$INSTDIR\README-windows.txt"
   Delete "$INSTDIR\COPYING.txt"
   Delete "$INSTDIR\LICENSES.txt"
