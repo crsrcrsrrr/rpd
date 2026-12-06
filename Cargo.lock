@@ -1524,6 +1524,69 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "mi-beads"
+version = "0.1.0"
+dependencies = [
+ "mi-build",
+ "mi-common",
+]
+
+[[package]]
+name = "mi-build"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "mi-common"
+version = "0.1.0"
+dependencies = [
+ "rpd-piece",
+ "te-common",
+]
+
+[[package]]
+name = "mi-elements"
+version = "0.1.0"
+dependencies = [
+ "mi-build",
+ "mi-common",
+]
+
+[[package]]
+name = "mi-plaits"
+version = "0.1.0"
+dependencies = [
+ "mi-build",
+ "mi-common",
+]
+
+[[package]]
+name = "mi-rings"
+version = "0.1.0"
+dependencies = [
+ "mi-build",
+ "mi-common",
+]
+
+[[package]]
+name = "mi-tides2"
+version = "0.1.0"
+dependencies = [
+ "mi-build",
+ "mi-common",
+]
+
+[[package]]
+name = "mi-warps"
+version = "0.1.0"
+dependencies = [
+ "mi-build",
+ "mi-common",
+]
+
+[[package]]
 name = "midir"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

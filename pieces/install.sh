@@ -11,7 +11,9 @@ filters="ladder ota diode sk svf steiner cmos polivoks lpg dual"
 oscs="saw tri dco cmos wien"
 # the early test equipment: one crate (te-NAME) and one class (te.NAME~) each
 tes="bfo scope meter analyzer counter strobe distortion"
-cargo build --release -p browser -p field -p chaos -p stat -p ndi -p noise -p cir -p dmx -p mptrack -p shady $(for f in $filters; do printf -- "-p af-%s " "$f"; done) $(for f in $oscs; do printf -- "-p ao-%s " "$f"; done) $(for f in $tes; do printf -- "-p te-%s " "$f"; done)
+# the Mutable Instruments modules: one crate (mi-NAME) and one class (mi.NAME~) each
+mis="plaits rings elements tides2 warps beads"
+cargo build --release -p browser -p field -p chaos -p stat -p ndi -p noise -p cir -p dmx -p mptrack -p shady $(for f in $filters; do printf -- "-p af-%s " "$f"; done) $(for f in $oscs; do printf -- "-p ao-%s " "$f"; done) $(for f in $tes; do printf -- "-p te-%s " "$f"; done) $(for f in $mis; do printf -- "-p mi-%s " "$f"; done)
 case "$(uname -s)" in
     Darwin) cfg="$HOME/Library/Application Support"; pre=lib; ext=dylib ;;
     MINGW*|MSYS*|CYGWIN*) cfg="$APPDATA"; pre=; ext=dll ;;
@@ -35,6 +37,9 @@ for f in $oscs; do
 done
 for f in $tes; do
     pairs="$pairs te_$f:te.$f~:pieces/testgear/$f"
+done
+for f in $mis; do
+    pairs="$pairs mi_$f:mi.$f~:pieces/mi/$f"
 done
 for pair in $pairs; do
     set -- $(echo "$pair" | tr ':' ' ')

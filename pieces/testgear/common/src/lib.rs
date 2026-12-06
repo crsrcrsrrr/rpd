@@ -362,10 +362,10 @@ pub struct Canvas {
 }
 
 impl Canvas {
-    fn new() -> Canvas {
+    pub fn new() -> Canvas {
         Canvas { w: 0, h: 0, px: Vec::new(), sc: 1, clip: Rect { x0: 0, y0: 0, x1: 0, y1: 0 } }
     }
-    fn resize(&mut self, w: usize, h: usize) {
+    pub fn resize(&mut self, w: usize, h: usize) {
         (self.w, self.h) = (w, h);
         self.px.clear();
         self.px.resize(w * h, 0);

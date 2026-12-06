@@ -33,6 +33,10 @@ done
 for f in bfo scope meter analyzer counter strobe distortion; do
     PIECES="$PIECES te-$f:te.$f~:pieces/testgear/$f:te-testgear"
 done
+# Mutable Instruments modules: crate mi-NAME, class mi.NAME~, in pieces/mi/NAME, each its own download
+for f in plaits rings elements tides2 warps beads; do
+    PIECES="$PIECES mi-$f:mi.$f~:pieces/mi/$f"
+done
 # MediaPipe hands / gestures / pose / face (its models are built in)
 PIECES="$PIECES mptrack:mediapipe:pieces/mediapipe:mediapipe"
 

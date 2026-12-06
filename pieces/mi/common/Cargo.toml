@@ -1,0 +1,10 @@
+[package]
+name = "mi-common"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "the shared part of the mi.* pieces (Mutable Instruments modules): the box, the panel, resampling"
+
+[dependencies]
+rpd-piece = { path = "../../sdk" }
+te-common = { path = "../../testgear/common" }

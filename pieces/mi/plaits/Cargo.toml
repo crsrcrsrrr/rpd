@@ -1,0 +1,19 @@
+[package]
+name = "mi-plaits"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "[mi.plaits~]: Mutable Instruments Plaits, its own DSP code (an rpd piece)"
+build = "build.rs"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mi-common = { path = "../common" }
+
+[build-dependencies]
+mi-build = { path = "../build" }
+
+[features]
+model-only = []

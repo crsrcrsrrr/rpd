@@ -1,0 +1,9 @@
+[package]
+name = "mi-build"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "build.rs helper of the mi.* pieces: compiles Mutable Instruments' C++ (pieces/mi/eurorack) and a module's shim"
+
+[dependencies]
+cc = "1"
