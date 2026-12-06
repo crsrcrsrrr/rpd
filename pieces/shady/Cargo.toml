@@ -1,0 +1,19 @@
+[package]
+name = "shady"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "[shady.*]: shaders as dataflow -- picture boxes fused into one GPU shader, and point boxes (GPU attribute buffers passed by reference) drawn into pictures (an rpd piece family)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rpd-piece = { path = "../sdk" }
+wgpu = "31"
+pollster = "0.4"
+bytemuck = "1"
+png = "0.17"
+
+[features]
+model-only = []
