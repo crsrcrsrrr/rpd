@@ -1,0 +1,16 @@
+[package]
+name = "noise"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "ten kinds of noise as signal objects: white pink brown blue violet grey velvet dust lfsr step (an rpd piece)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rpd-piece = { path = "../sdk" }
+
+[features]
+# just the generators (no library entry): for tests
+model-only = []

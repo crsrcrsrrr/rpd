@@ -1,0 +1,18 @@
+#N canvas 100 80 700 520 12;
+#X text 20 14 [noise.violet~] +6 dB an octave: white \, differentiated \, about 0.2 RMS, f 85;
+#X obj 20 250 noise.violet~;
+#X msg 260 180 seed 42;
+#X msg 345 180 seed 7;
+#X text 420 180 same seed: same noise, f 26;
+#X obj 20 320 *~ 0.1;
+#X obj 20 355 clip~ -0.25 0.25;
+#X obj 20 400 dac~;
+#X msg 120 400 \; pd dsp 1;
+#X text 190 330 quiet: gain 0.1 and a hard limit, f 34;
+#X text 20 450 the other kinds: noise.white~ noise.pink~ noise.brown~ noise.blue~ noise.grey~ noise.velvet~ noise.dust~ noise.lfsr~ noise.step~, f 85;
+#X connect 2 0 1 0;
+#X connect 3 0 1 0;
+#X connect 1 0 5 0;
+#X connect 5 0 6 0;
+#X connect 6 0 7 0;
+#X connect 6 0 7 1;
