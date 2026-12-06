@@ -128,6 +128,15 @@ for c in $crates; do
         strip --strip-unneeded "$stage/$bundle/cef/libcef.so" "$stage/$bundle/cef/rpd-cef"
         echo "added the CEF runtime from $rt"
     fi
+    # macOS: rpd-cef.app (the CEF framework and helper apps inside), as cef/rpd-cef.app
+    if [ "$c" = browser ] && [ "$os" = macos ] && [ -z "$target" ]; then
+        pieces/cefhost/install.sh >/dev/null
+        app="$HOME/Library/Application Support/rpd/cef/rpd-cef.app"
+        mkdir -p "$stage/$bundle/cef"
+        rm -rf "$stage/$bundle/cef/rpd-cef.app"
+        cp -R "$app" "$stage/$bundle/cef/"
+        echo "added rpd-cef.app from $app"
+    fi
     # (a bundle's zip is written again with each of its pieces: the last holds them all)
     python3 - "$stage/$zip" "$stage/$bundle" <<'EOF'
 import os, sys, zipfile

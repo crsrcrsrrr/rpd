@@ -124,6 +124,9 @@ wrap_app! {
                 cl.append_switch(Some(&cs("disable-background-timer-throttling")));
                 cl.append_switch(Some(&cs("disable-renderer-backgrounding")));
                 cl.append_switch(Some(&cs("hide-scrollbars")));
+                // macOS: no Keychain prompt for the cookie store's key
+                #[cfg(target_os = "macos")]
+                cl.append_switch(Some(&cs("use-mock-keychain")));
             }
         }
         fn render_process_handler(&self) -> Option<RenderProcessHandler> {
@@ -474,7 +477,79 @@ fn input(method: &str, p: &Value) {
     }
 }
 
+/// macOS: CEF is a framework in the app bundle, loaded at run time, and the browser process
+/// needs an NSApplication that speaks Chromium's CrAppControlProtocol.  The bundle
+/// (pieces/cefhost/install.sh): rpd-cef.app/Contents/MacOS/rpd-cef, the framework in
+/// Contents/Frameworks, and beside it "rpd-cef Helper.app" and its (GPU), (Renderer),
+/// (Plugin), (Alerts) twins, whose executables are this same program.
+#[cfg(target_os = "macos")]
+mod mac {
+    use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, Bool, ClassBuilder, Sel};
+    use objc2::{msg_send, sel};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static SENDING: AtomicBool = AtomicBool::new(false);
+
+    /// a helper process: run from "rpd-cef Helper (...).app"
+    pub fn is_helper() -> bool {
+        std::env::current_exe().ok().and_then(|e| e.file_name().map(|n| n.to_string_lossy().contains(" Helper"))).unwrap_or(false)
+    }
+
+    /// Load the CEF framework (it stays loaded for the life of the process).
+    pub fn load_cef(helper: bool) {
+        let exe = std::env::current_exe().expect("exe path");
+        let loader = cef::library_loader::LibraryLoader::new(&exe, helper);
+        if !loader.load() {
+            eprintln!("rpd-cef: couldn't load the CEF framework (is rpd-cef inside rpd-cef.app?)");
+            std::process::exit(1);
+        }
+        std::mem::forget(loader);
+    }
+
+    extern "C-unwind" fn is_handling(_this: &AnyObject, _cmd: Sel) -> Bool {
+        Bool::new(SENDING.load(Ordering::Relaxed))
+    }
+    extern "C-unwind" fn set_handling(_this: &AnyObject, _cmd: Sel, v: Bool) {
+        SENDING.store(v.as_bool(), Ordering::Relaxed);
+    }
+    extern "C-unwind" fn send_event(this: &AnyObject, _cmd: Sel, event: *mut AnyObject) {
+        let was = SENDING.swap(true, Ordering::Relaxed);
+        let sup = AnyClass::get(c"NSApplication").unwrap();
+        unsafe {
+            let _: () = msg_send![super(this, sup), sendEvent: event];
+        }
+        SENDING.store(was, Ordering::Relaxed);
+    }
+
+    /// NSApp as an NSApplication subclass conforming to CefAppProtocol (registered after the
+    /// framework is loaded, which is where the protocols live); no Dock icon, no menu bar.
+    pub fn init_app() {
+        let ns_app = AnyClass::get(c"NSApplication").expect("AppKit");
+        let mut b = ClassBuilder::new(c"RpdCefApplication", ns_app).expect("class");
+        for p in [c"CrAppProtocol", c"CrAppControlProtocol", c"CefAppProtocol"] {
+            if let Some(p) = AnyProtocol::get(p) {
+                b.add_protocol(p);
+            }
+        }
+        unsafe {
+            b.add_method(sel!(isHandlingSendEvent), is_handling as extern "C-unwind" fn(_, _) -> _);
+            b.add_method(sel!(setHandlingSendEvent:), set_handling as extern "C-unwind" fn(_, _, _));
+            b.add_method(sel!(sendEvent:), send_event as extern "C-unwind" fn(_, _, _));
+        }
+        let cls = b.register();
+        unsafe {
+            let app: *mut AnyObject = msg_send![cls, sharedApplication];
+            // NSApplicationActivationPolicyProhibited: a background process
+            let _: Bool = msg_send![app, setActivationPolicy: 2isize];
+        }
+    }
+}
+
 fn main() {
+    #[cfg(target_os = "macos")]
+    let helper = mac::is_helper();
+    #[cfg(target_os = "macos")]
+    mac::load_cef(helper);
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
     let args = args::Args::new();
     let mut app = RpdApp::new(Rph::new());
@@ -482,6 +557,13 @@ fn main() {
     let code = execute_process(Some(args.as_main_args()), Some(&mut app), std::ptr::null_mut());
     if code >= 0 {
         std::process::exit(code);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if helper {
+            std::process::exit(1);
+        }
+        mac::init_app();
     }
     if let Some((w, h)) = std::env::var("RPD_CEF_SIZE").ok().and_then(|s| {
         let mut it = s.split_whitespace().filter_map(|x| x.parse::<i32>().ok());

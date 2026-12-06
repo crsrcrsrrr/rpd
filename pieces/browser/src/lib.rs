@@ -1,7 +1,8 @@
 //! [browser~ <url> <width> <height>]: a web page in an rpd box (an rpd piece).
 //!
-//! The page runs in a headless Chromium / Chrome / Edge / Brave (found on the PATH or in
-//! the usual install places; RPD_BROWSER overrides) and is drawn as the box; in run mode
+//! The page runs in rpd-cef (pieces/cefhost: CEF off-screen, shipped with the piece on
+//! Linux and macOS), else in a headless Chromium / Chrome / Edge / Brave (found on the PATH
+//! or in the usual install places; RPD_BROWSER overrides), and is drawn as the box; in run mode
 //! the box takes the mouse, and the keys after a click on it.
 //!
 //! Inlets:  1 signal L + messages, 2 signal R, 3 MIDI bytes (like [midiout]; a list = one

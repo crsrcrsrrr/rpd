@@ -705,7 +705,10 @@ fn install_with(src: &Path, step: &dyn Fn(f32, &str)) -> Result<Vec<String>, Str
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
-                        if !rel.contains('.') || rel.ends_with(".so") || rel.contains(".so.") {
+                        // programs and libraries: by the file's own name, since on macOS the
+                        // folders have dots (rpd-cef.app/Contents/MacOS/rpd-cef, *.framework)
+                        let name = rel.rsplit('/').next().unwrap_or(rel);
+                        if !name.contains('.') || name.ends_with(".so") || name.contains(".so.") || name.ends_with(".dylib") {
                             let _ = std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755));
                         }
                     }

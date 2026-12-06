@@ -14,7 +14,14 @@ use std::time::Duration;
 /// Where rpd-cef is: $RPD_CEF (a path; "off" to never use it), else the user's data folder
 /// (rpd/cef/rpd-cef), else a cef folder beside rpd.
 pub fn find() -> Option<PathBuf> {
-    let exe = if cfg!(windows) { "rpd-cef.exe" } else { "rpd-cef" };
+    // macOS: CEF needs rpd-cef inside its app bundle (framework and helper apps beside it)
+    let exe = if cfg!(windows) {
+        "rpd-cef.exe"
+    } else if cfg!(target_os = "macos") {
+        "rpd-cef.app/Contents/MacOS/rpd-cef"
+    } else {
+        "rpd-cef"
+    };
     if let Some(p) = std::env::var_os("RPD_CEF").filter(|p| !p.is_empty()) {
         let p = PathBuf::from(p);
         return (p.to_str() != Some("off") && p.is_file()).then_some(p);
