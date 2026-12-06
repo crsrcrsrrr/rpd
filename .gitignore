@@ -12,3 +12,5 @@
 /macbuild/dist
 docs/manual/build/
 __pycache__/
+# Arduino build output (arduino-cli compile)
+/pieces/dmx/firmware/*/build

@@ -1,0 +1,12 @@
+#N canvas 0 50 760 520 12;
+#X text 20 14 [dmx.grid] - [dmx] (see its help) with the 512 channels as a grid: 32 a row \, every 8th column a touch brighter. Drag a cell up/down (Shift: fine) \, wheel = 1 step (Shift: 16) \, right-click: blackout / all full / find devices / reconnect. The values are kept in the patch when you save.;
+#X obj 20 130 dmx.grid;
+#X obj 20 370 print dmx.grid;
+#X msg 420 130 ch 1 255 128 64;
+#X msg 420 160 blackout;
+#X msg 420 190 open artnet;
+#X text 420 220 changes made on the grid come out as ch <n> <value>;
+#X connect 1 0 2 0;
+#X connect 3 0 1 0;
+#X connect 4 0 1 0;
+#X connect 5 0 1 0;

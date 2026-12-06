@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 filters="ladder ota diode sk svf steiner cmos polivoks lpg dual"
 # the analog oscillators: one crate (ao-NAME) and one class (ao.NAME~) each
 oscs="saw tri dco cmos wien"
-cargo build --release -p browser -p field -p chaos -p stat -p ndi -p noise -p cir -p mediapipe $(for f in $filters; do printf -- "-p af-%s " "$f"; done) $(for f in $oscs; do printf -- "-p ao-%s " "$f"; done)
+cargo build --release -p browser -p field -p chaos -p stat -p ndi -p noise -p cir -p dmx -p mediapipe $(for f in $filters; do printf -- "-p af-%s " "$f"; done) $(for f in $oscs; do printf -- "-p ao-%s " "$f"; done)
 case "$(uname -s)" in
     Darwin) cfg="$HOME/Library/Application Support"; pre=lib; ext=dylib ;;
     MINGW*|MSYS*|CYGWIN*) cfg="$APPDATA"; pre=; ext=dll ;;
@@ -18,7 +18,7 @@ esac
 dest="${1:-$cfg/rpd/catalog}"
 mkdir -p "$dest"
 # library, class it makes, its folder
-pairs="browser:browser~:pieces/browser field:field:pieces/field chaos:chaos~:pieces/chaos stat:stat:pieces/stat ndi:ndi.send~:pieces/ndi ndi:ndi.receive~:pieces/ndi cir:cir~:pieces/cir mediapipe:mediapipe:pieces/mediapipe"
+pairs="browser:browser~:pieces/browser field:field:pieces/field chaos:chaos~:pieces/chaos stat:stat:pieces/stat ndi:ndi.send~:pieces/ndi ndi:ndi.receive~:pieces/ndi cir:cir~:pieces/cir dmx:dmx:pieces/dmx dmx:dmx.grid:pieces/dmx mediapipe:mediapipe:pieces/mediapipe"
 for k in white pink brown blue violet grey velvet dust lfsr step; do
     pairs="$pairs noise:noise.$k~:pieces/noise"
 done

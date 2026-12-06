@@ -1,0 +1,14 @@
+[package]
+name = "dmx"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "[dmx] / [dmx.grid]: DMX512 lights through an ESP32-S3 + MAX485 (rpd-dmx firmware), over USB or WiFi (Art-Net) (an rpd piece)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rpd-piece = { path = "../sdk" }
+# no libudev: ports are found through sysfs on Linux
+serialport = { version = "4", default-features = false }
