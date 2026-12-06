@@ -14,6 +14,7 @@ mod patch;
 mod piece;
 mod piecearrays;
 mod piece_server;
+mod platform;
 mod sound;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};

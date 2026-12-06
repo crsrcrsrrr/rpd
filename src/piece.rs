@@ -154,6 +154,12 @@ fn probe(p: &Path, register: bool) -> Result<Vec<Meta>, String> {
 }
 
 fn load(p: &Path, register: bool) -> Result<Vec<Meta>, String> {
+    // a library for another platform: say so, rather than the loader's own words
+    if let Ok(h) = crate::platform::head(p) {
+        if crate::platform::of_library(&h).is_some() {
+            crate::platform::check_library(&h)?;
+        }
+    }
     let entry = unsafe { dl::open(p)? };
     crate::frametap::found(p);
     crate::piecearrays::found(p);
@@ -618,23 +624,13 @@ pub fn start_install(files: Vec<PathBuf>) -> Job {
 }
 
 /// Which platform a library is built for, from its first bytes.
-fn platform_of(b: &[u8]) -> &'static str {
-    match b {
-        [0x7f, b'E', b'L', b'F', ..] => "linux",
-        [b'M', b'Z', ..] => "windows",
-        [0xcf, 0xfa, 0xed, 0xfe, ..] | [0xce, 0xfa, 0xed, 0xfe, ..] | [0xca, 0xfe, 0xba, 0xbe, ..] => "macos",
-        _ => "unknown",
-    }
+/// The platforms a library is for, in words ("macos-x86_64 + macos-aarch64").
+fn platform_of(b: &[u8]) -> String {
+    crate::platform::of_library(b).map(|v| v.join(" + ")).unwrap_or_else(|| "unknown".into())
 }
 
-fn this_platform() -> &'static str {
-    if cfg!(windows) {
-        "windows"
-    } else if cfg!(target_os = "macos") {
-        "macos"
-    } else {
-        "linux"
-    }
+fn runs_here(b: &[u8]) -> bool {
+    crate::platform::check_library(b).is_ok()
 }
 
 /// Write `data` as `dest`, never in place: a library rpd has loaded keeps running from the
@@ -667,9 +663,8 @@ fn install_with(src: &Path, step: &dyn Fn(f32, &str)) -> Result<Vec<String>, Str
     let mut done = vec![];
     match ext.as_str() {
         "rpdp" => {
-            let p = platform_of(&data);
-            if p != this_platform() {
-                return Err(format!("{}: built for {}, not {}", src.display(), p, this_platform()));
+            if let Err(e) = crate::platform::check_library(&data) {
+                return Err(format!("{}: {}", src.display(), e));
             }
             let name = src.file_name().unwrap();
             step(0.5, "installing");
@@ -721,7 +716,7 @@ fn install_with(src: &Path, step: &dyn Fn(f32, &str)) -> Result<Vec<String>, Str
                 }
                 let low = base.to_lowercase();
                 if low.ends_with(".rpdp") {
-                    if platform_of(body) == this_platform() {
+                    if runs_here(body) {
                         if !libs.iter().any(|l| l.0 == base) {
                             libs.push((base.to_string(), body));
                         }
@@ -730,7 +725,7 @@ fn install_with(src: &Path, step: &dyn Fn(f32, &str)) -> Result<Vec<String>, Str
                     }
                 } else if files.iter().any(|(q, b)| {
                     let qb = q.rsplit('/').next().unwrap_or(q).to_lowercase();
-                    qb.strip_suffix(".rpdp").is_some_and(|stem| low.starts_with(&format!("{}-", stem))) && platform_of(b) == this_platform()
+                    qb.strip_suffix(".rpdp").is_some_and(|stem| low.starts_with(&format!("{}-", stem))) && runs_here(b)
                 }) {
                     // a piece's companion (NAME-help.pd, NAME-demo.html ...): beside the piece
                     std::fs::write(dest.join(base), body).map_err(|e| format!("{}: {}", base, e))?;
@@ -756,7 +751,7 @@ fn install_with(src: &Path, step: &dyn Fn(f32, &str)) -> Result<Vec<String>, Str
                 return Err(if skipped.is_empty() {
                     format!("{}: no .rpdp or .pd inside", src.display())
                 } else {
-                    format!("{}: no {} build inside (has {})", src.display(), this_platform(), skipped.join(", "))
+                    format!("{}: no {} build inside (has {})", src.display(), crate::platform::this(), skipped.join(", "))
                 });
             }
         }

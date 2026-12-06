@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 pub const DEFAULT: &str = "https://github.com/crsrcrsrrr/rpd/releases/download/pieces";
 pub const INDEX: &str = "pieces.txt";
 
-/// A piece the server offers for this platform.
+/// A piece the server offers (for one platform).
 #[derive(Clone, Debug)]
 pub struct Remote {
     pub name: String,
@@ -39,14 +39,42 @@ pub fn base(conf: Option<String>) -> String {
 
 /// This build's platform name, as the index spells it.
 pub fn platform() -> String {
-    let os = if cfg!(windows) {
-        "windows"
-    } else if cfg!(target_os = "macos") {
-        "macos"
-    } else {
-        "linux"
-    };
-    format!("{}-{}", os, std::env::consts::ARCH)
+    crate::platform::this()
+}
+
+/// What the server has for a piece here: the build for this platform, or why there's none.
+#[derive(Clone, Debug)]
+pub enum Offer {
+    Here(Remote),
+    /// no build for this platform: the platforms it is built for
+    Elsewhere(Remote, Vec<String>),
+}
+
+/// The index's pieces matched to platform `me`, one offer a name (in the index's order):
+/// an exact build first, else one that runs here (universal, OS-only, any).
+pub fn offers(all: &[Remote], me: &str) -> Vec<Offer> {
+    let mut names: Vec<&str> = vec![];
+    for r in all {
+        if !names.contains(&r.name.as_str()) {
+            names.push(&r.name);
+        }
+    }
+    let me_n = crate::platform::normalize(me);
+    names
+        .into_iter()
+        .map(|n| {
+            let builds: Vec<&Remote> = all.iter().filter(|r| r.name == n).collect();
+            let exact = builds.iter().find(|r| crate::platform::normalize(&r.platform) == me_n);
+            match exact.or_else(|| builds.iter().find(|r| crate::platform::matches(&r.platform, me))) {
+                Some(r) => Offer::Here((*r).clone()),
+                None => {
+                    let mut ps: Vec<String> = builds.iter().map(|r| r.platform.clone()).collect();
+                    ps.dedup();
+                    Offer::Elsewhere(builds[0].clone(), ps)
+                }
+            }
+        })
+        .collect()
 }
 
 pub fn parse_index(text: &str) -> Vec<Remote> {
@@ -96,12 +124,12 @@ pub fn download_dir() -> PathBuf {
     d
 }
 
-/// The index, fetched on a thread: None while it runs, then the pieces for this platform
-/// or why it couldn't be read.
+/// The index, fetched on a thread: None while it runs, then what it offers here (see
+/// `offers`) or why it couldn't be read.
 #[derive(Clone)]
 pub struct Fetch {
     pub base: String,
-    pub result: Arc<Mutex<Option<Result<Vec<Remote>, String>>>>,
+    pub result: Arc<Mutex<Option<Result<Vec<Offer>, String>>>>,
 }
 
 impl Fetch {
@@ -115,8 +143,7 @@ impl Fetch {
                 .and_then(|_| {
                 let t = std::fs::read_to_string(&dest).map_err(|e| e.to_string())?;
                 let _ = std::fs::remove_file(&dest);
-                let me = platform();
-                Ok(parse_index(&t).into_iter().filter(|p| p.platform == me).collect())
+                Ok(offers(&parse_index(&t), &platform()))
             });
             *r.lock().unwrap() = Some(res);
         });
@@ -157,6 +184,22 @@ mod tests {
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].file, "field-linux-x86_64.zip");
         assert_eq!(v[0].about, "A rhythm field");
+    }
+
+    #[test]
+    fn offers_match_platform() {
+        let t = "a\t1\taudio\tmacos-aarch64\ta-mac.zip\t\na\t1\taudio\tlinux-x86_64\ta-lin.zip\t\n\
+                 b\t1\taudio\tlinux-x86_64\tb.zip\t\nb\t1\taudio\twindows-x86_64\tbw.zip\t\n\
+                 c\t1\taudio\tmacos-universal\tc.zip\t\nd\t1\tabstraction\tany\td.zip\t\n";
+        let o = offers(&parse_index(t), "macos-aarch64");
+        assert_eq!(o.len(), 4);
+        assert!(matches!(&o[0], Offer::Here(r) if r.file == "a-mac.zip"));
+        assert!(matches!(&o[1], Offer::Elsewhere(r, ps) if r.name == "b" && ps == &vec!["linux-x86_64".to_string(), "windows-x86_64".to_string()]));
+        assert!(matches!(&o[2], Offer::Here(r) if r.file == "c.zip"));
+        assert!(matches!(&o[3], Offer::Here(r) if r.file == "d.zip"));
+        let o = offers(&parse_index(t), "linux-x86_64");
+        assert!(matches!(&o[0], Offer::Here(r) if r.file == "a-lin.zip"));
+        assert!(matches!(&o[2], Offer::Elsewhere(..)));
     }
 
     #[test]

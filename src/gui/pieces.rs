@@ -33,6 +33,8 @@ enum Hit {
     Close,
     Install(PathBuf),
     Remove(PathBuf),
+    /// a piece with no build for this machine (or one that can't load): why
+    Unavailable(String),
     Inside,
     Outside,
 }
@@ -71,8 +73,12 @@ impl Gui {
                 let res = f.result.lock().unwrap().clone().unwrap();
                 match res {
                     // online pieces nobody has here yet (installed or in the catalog)
-                    Ok(remote) => {
-                        for r in remote {
+                    Ok(offers) => {
+                        for o in offers {
+                            let (r, elsewhere) = match o {
+                                crate::piece_server::Offer::Here(r) => (r, None),
+                                crate::piece_server::Offer::Elsewhere(r, ps) => (r, Some(ps)),
+                            };
                             if list.iter().any(|x| x.name == r.name) {
                                 continue;
                             }
@@ -86,7 +92,8 @@ impl Gui {
                                 icon: None,
                                 path: PathBuf::from(crate::piece_server::url_of(&f.base, &r)),
                                 installed: false,
-                                error: None,
+                                // listed, but + only says why it can't be installed
+                                error: elsewhere.map(|ps| format!("no build for this machine ({}): built for {}", crate::piece_server::platform(), ps.join(", "))),
                             });
                         }
                     }
@@ -151,7 +158,11 @@ impl Gui {
             let Ok(i) = r else { continue };
             if Self::in_rect(m, self.pcs_button(ry)) {
                 let en = &list[i];
-                return if en.installed { Hit::Remove(en.path.clone()) } else { Hit::Install(en.path.clone()) };
+                return match &en.error {
+                    Some(e) if !en.installed => Hit::Unavailable(format!("{}: {}", en.name, e)),
+                    _ if en.installed => Hit::Remove(en.path.clone()),
+                    _ => Hit::Install(en.path.clone()),
+                };
             }
         }
         Hit::Inside
@@ -170,6 +181,10 @@ impl Gui {
             Hit::Install(p) => {
                 self.pcs.confirm = None;
                 self.pcs_install(vec![p]);
+            }
+            Hit::Unavailable(why) => {
+                self.pcs.confirm = None;
+                self.pcs_report(format!("error: {}", why));
             }
             Hit::Remove(p) => {
                 if self.pcs.confirm.as_ref() == Some(&p) {
@@ -349,6 +364,7 @@ impl Gui {
                     let name_col = if en.installed { FG } else { DIM };
                     self.font.text(&mut self.fb, tx, yy + 4, &en.name, name_col, 1);
                     let about = match &en.error {
+                        Some(err) if !en.installed && crate::piece_server::is_url(&en.path) => err.clone(),
                         Some(err) => format!("can't load: {}", err),
                         None if en.installed => en.about.clone(),
                         None if crate::piece_server::is_url(&en.path) => en.about.clone(),
@@ -364,7 +380,8 @@ impl Gui {
                     self.font.text(&mut self.fb, tx, yy + 4 + LH + 2, &about, DIM, 1);
                     // + / -
                     let confirm = self.pcs.confirm.as_ref() == Some(&en.path);
-                    let label = if !en.installed { "+" } else if confirm { "remove?" } else { "-" };
+                    let unavailable = !en.installed && en.error.is_some();
+                    let label = if unavailable { "n/a" } else if !en.installed { "+" } else if confirm { "remove?" } else { "-" };
                     let on = Self::in_rect(hot, b);
                     if on || confirm {
                         self.fb.fill(b.0, b.1, b.2, b.3, if confirm { FG } else { SEL });
