@@ -9,6 +9,83 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "af-cmos"
+version = "0.1.0"
+dependencies = [
+ "af-common",
+]
+
+[[package]]
+name = "af-common"
+version = "0.1.0"
+dependencies = [
+ "rpd-piece",
+]
+
+[[package]]
+name = "af-diode"
+version = "0.1.0"
+dependencies = [
+ "af-common",
+]
+
+[[package]]
+name = "af-dual"
+version = "0.1.0"
+dependencies = [
+ "af-common",
+]
+
+[[package]]
+name = "af-ladder"
+version = "0.1.0"
+dependencies = [
+ "af-common",
+]
+
+[[package]]
+name = "af-lpg"
+version = "0.1.0"
+dependencies = [
+ "af-common",
+]
+
+[[package]]
+name = "af-ota"
+version = "0.1.0"
+dependencies = [
+ "af-common",
+]
+
+[[package]]
+name = "af-polivoks"
+version = "0.1.0"
+dependencies = [
+ "af-common",
+]
+
+[[package]]
+name = "af-sk"
+version = "0.1.0"
+dependencies = [
+ "af-common",
+]
+
+[[package]]
+name = "af-steiner"
+version = "0.1.0"
+dependencies = [
+ "af-common",
+]
+
+[[package]]
+name = "af-svf"
+version = "0.1.0"
+dependencies = [
+ "af-common",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -300,6 +377,13 @@ name = "cfg_aliases"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
+
+[[package]]
+name = "chaos"
+version = "0.1.0"
+dependencies = [
+ "rpd-piece",
+]
 
 [[package]]
 name = "clang-sys"
@@ -1879,6 +1963,14 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
+
+[[package]]
+name = "stat"
+version = "0.1.0"
+dependencies = [
+ "rpd-piece",
+ "serde_json",
+]
 
 [[package]]
 name = "strength_reduce"

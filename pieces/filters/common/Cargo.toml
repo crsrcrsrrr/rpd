@@ -1,0 +1,9 @@
+[package]
+name = "af-common"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "the shared part of the af.* analog filter pieces: oversampling, the box (messages, view, response curve)"
+
+[dependencies]
+rpd-piece = { path = "../../sdk" }

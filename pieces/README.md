@@ -7,6 +7,9 @@ boxes. `PCS` in the editor's top bar opens the pieces manager.
 |---|---|
 | `pieces/sdk` | the `rpd-piece` crate: the C interface rpd loads, and a Rust trait over it |
 | `pieces/browser` | `[browser~]`: a web page in a box, with its audio, messages and MIDI |
+| `pieces/field` | `[field]`: a rhythm field (signals, emitters, sensors on a grid) |
+| `pieces/chaos` | `[chaos~]`: chaotic systems (Lorenz, Rossler, Chua, Thomas, Halvorsen, Duffing, logistic, Henon) as signals, with a bang on x's crossings |
+| `pieces/filters` | the analog filters, one piece each: `[af.ladder~]` (transistor ladder), `[af.ota~]` (OTA cascade), `[af.diode~]` (diode ladder), `[af.sk~]` (Sallen-Key / Korg35), `[af.svf~]` (SEM-style state variable), `[af.steiner~]` (Steiner-Parker), `[af.cmos~]` (Wasp-style CMOS), `[af.polivoks~]` (slewing op-amps), `[af.lpg~]` (vactrol low pass gate), `[af.dual~]` (HPF into LPF, CS-80 style); `filters/common` is their shared box, view and oversampling |
 | `pieces/install.sh` | builds the pieces in this repository and puts them in the catalog, `<config>/rpd/catalog` |
 | `pieces/publish.sh` | builds pieces and publishes them on the piece server |
 | `src/piece_server.rs` | rpd's side of the piece server: reading its index, downloading |

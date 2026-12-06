@@ -1,0 +1,16 @@
+[package]
+name = "af-polivoks"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "[af.polivoks~]: an analog filter model (an rpd piece)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+af-common = { path = "../common" }
+
+[features]
+# just the model (no library entry): for tests and other crates
+model-only = []

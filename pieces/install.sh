@@ -5,7 +5,9 @@
 # Usage: pieces/install.sh [destination folder]  (e.g. ~/.config/rpd/pieces to install directly)
 set -e
 cd "$(dirname "$0")/.."
-cargo build --release -p browser -p field
+# the analog filters: one crate (af-NAME) and one class (af.NAME~) each
+filters="ladder ota diode sk svf steiner cmos polivoks lpg dual"
+cargo build --release -p browser -p field -p chaos -p stat $(for f in $filters; do printf -- "-p af-%s " "$f"; done)
 case "$(uname -s)" in
     Darwin) cfg="$HOME/Library/Application Support"; pre=lib; ext=dylib ;;
     MINGW*|MSYS*|CYGWIN*) cfg="$APPDATA"; pre=; ext=dll ;;
@@ -13,15 +15,19 @@ case "$(uname -s)" in
 esac
 dest="${1:-$cfg/rpd/catalog}"
 mkdir -p "$dest"
-# crate -> class it makes
-for pair in "browser browser~" "field field"; do
-    set -- $pair
+# library, class it makes, its folder
+pairs="browser:browser~:pieces/browser field:field:pieces/field chaos:chaos~:pieces/chaos stat:stat:pieces/stat"
+for f in $filters; do
+    pairs="$pairs af_$f:af.$f~:pieces/filters/$f"
+done
+for pair in $pairs; do
+    set -- $(echo "$pair" | tr ':' ' ')
     # copy then rename: a running rpd that has the old file loaded keeps using it safely
     cp "target/release/$pre$1.$ext" "$dest/.$2.rpdp.new"
     mv -f "$dest/.$2.rpdp.new" "$dest/$2.rpdp"
     echo "$dest/$2.rpdp"
     # its help patch and what that uses (NAME-*), from pieces/<crate>/help
-    for f in pieces/$1/help/"$2"-*; do
+    for f in "$3"/help/"$2"-*; do
         [ -f "$f" ] && cp "$f" "$dest/" && echo "$dest/$(basename "$f")"
     done
 done

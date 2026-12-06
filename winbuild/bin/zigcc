@@ -25,6 +25,21 @@ out = []
 for x in a:
     if x == "-lgcc_eh":
         out.append("-lunwind")
+    elif x.endswith(".def"):
+        # a cdylib's export list (rustc passes -Wl,list.def), which zig cc rejects: its
+        # names go to the linker as -export: directives in a .drectve section instead
+        d = x[4:] if x.startswith("-Wl,") else x
+        names = []
+        for line in open(d):
+            t = line.strip()
+            if t and t.upper() not in ("EXPORTS",) and not t.upper().startswith("LIBRARY") and not t.startswith(";"):
+                names.append(t.split()[0].strip('"'))
+        asm = d[:-4] + "-exports.s"
+        with open(asm, "w") as f:
+            f.write('.section .drectve,"yni"\n')
+            for n in names:
+                f.write('.ascii " -export:%s"\n' % n)
+        out.append(asm)
     elif x.startswith("-l") and not x.startswith("-l:"):
         p = find(x[2:])
         out.append(p if p else x)

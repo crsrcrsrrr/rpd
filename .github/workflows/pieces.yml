@@ -1,0 +1,52 @@
+name: Pieces (macOS)
+
+# Builds the pieces on macOS (Apple Silicon and Intel) and publishes them to the piece
+# server (the "pieces" release) with pieces/publish.sh.  Linux and Windows pieces are
+# published from Linux (Windows cross-built: RPD_TARGET=x86_64-pc-windows-gnu).
+on:
+  workflow_dispatch:
+    inputs:
+      crates:
+        description: "crates to publish (empty: all of pieces/publish.sh's PIECES)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+# publish.sh reads pieces.txt and uploads it whole: never two runs at once
+concurrency:
+  group: piece-server
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    strategy:
+      fail-fast: false
+      # one at a time, for the same reason
+      max-parallel: 1
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+          rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: pieces-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+      - name: Build and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+        run: pieces/publish.sh ${{ github.event.inputs.crates }}

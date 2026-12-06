@@ -2231,6 +2231,22 @@ impl Piece for Field {
     const CATEGORY: &'static str = "audio";
     const ABOUT: &'static str = "rhythm field: emitters, redirectors and sensors on a 32 x 32 grid";
 
+    /// a dotted square: the field's grid of square dots
+    fn icon() -> Option<Vec<u32>> {
+        let n = rpd_piece::ICON;
+        let mut v = vec![0u32; n * n];
+        // 7 x 7 dots, 2 pixels each, every 4 pixels, centred
+        let o = (n - (6 * 4 + 2)) / 2;
+        for j in 0..7 {
+            for i in 0..7 {
+                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    v[(o + j * 4 + dy) * n + o + i * 4 + dx] = 0xffffff;
+                }
+            }
+        }
+        Some(v)
+    }
+
     fn new(args: &[Atom], cx: &NewCtx) -> Result<Self, String> {
         let mut f = Field::blank(if cx.sr > 0.0 { cx.sr } else { 48000.0 }, cx.live);
         for a in args {

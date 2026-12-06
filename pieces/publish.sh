@@ -9,12 +9,21 @@
 #             RPD_PIECE_SERVER=file://DIR rpd, or host DIR on any web server)
 # Each run updates only this platform's lines; run it on each platform (or in CI) to add
 # the others.  Needs gh (logged in) for uploading.
+#   RPD_TARGET=x86_64-pc-windows-gnu  cross-builds the pieces for Windows from Linux (with
+#             winbuild/env.sh: zig as the linker) and publishes those instead; the native
+#             build of the same pieces gives the names and descriptions for the index.
 set -e
 cd "$(dirname "$0")/.."
 REPO=crsrcrsrrr/rpd
 TAG=pieces
-# crate -> class it makes
-PIECES="browser:browser~ field:field"
+# crate:class it makes[:its folder, if not pieces/<crate>[:bundle]].  Pieces with the same
+# bundle go in one zip (<bundle>-<platform>.zip), which each of their index lines names:
+# installing any of them installs them all.
+PIECES="browser:browser~ field:field chaos:chaos~ stat:stat"
+# the analog filters: crate af-NAME, class af.NAME~, in pieces/filters/NAME, one download
+for f in ladder ota diode sk svf steiner cmos polivoks lpg dual; do
+    PIECES="$PIECES af-$f:af.$f~:pieces/filters/$f:af-filters"
+done
 
 local_dir=
 if [ "$1" = "--local" ]; then
@@ -32,6 +41,18 @@ esac
 arch=$(uname -m)
 [ "$arch" = arm64 ] && arch=aarch64
 [ "$arch" = amd64 ] && arch=x86_64
+# the native library names (for reading the pieces' info), before a cross target changes them
+npre=$pre; next=$ext
+target="${RPD_TARGET:-}"
+if [ -n "$target" ]; then
+    case "$target" in
+        *windows*) os=windows; pre=; ext=dll ;;
+        *apple*) os=macos; pre=lib; ext=dylib ;;
+        *linux*) os=linux; pre=lib; ext=so ;;
+        *) echo "RPD_TARGET: unknown target $target" >&2; exit 1 ;;
+    esac
+    arch=${target%%-*}
+fi
 platform="$os-$arch"
 
 stage=$(mktemp -d)
@@ -45,6 +66,18 @@ done
 [ -n "$crates" ] || { echo "nothing to publish (known: $PIECES)" >&2; exit 1; }
 
 cargo build --release -p rpd $(for c in $crates; do printf -- '-p %s ' "$c"; done)
+libdir=target/release
+if [ -n "$target" ]; then
+    if [ "$os" = windows ]; then
+        # in a subshell: env.sh switches rustc and the target folder
+        (W="$PWD/winbuild" && . winbuild/env.sh && CARGO_PROFILE_RELEASE_DEBUG=0 \
+            cargo build --release --target "$target" $(for c in $crates; do printf -- '-p %s ' "$c"; done))
+        libdir="winbuild/target/$target/release"
+    else
+        cargo build --release --target "$target" $(for c in $crates; do printf -- '-p %s ' "$c"; done)
+        libdir="target/$target/release"
+    fi
+fi
 
 # the current index: from the folder, or from the release (empty if there is none yet)
 if [ -n "$local_dir" ]; then
@@ -58,30 +91,38 @@ touch "$stage/old.txt"
 : > "$stage/new.txt"
 files=
 for c in $crates; do
-    class=$(echo " $PIECES " | tr ' ' '\n' | grep "^$c:" | cut -d: -f2)
-    lib="target/release/$pre$c.$ext"
-    version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' "pieces/$c/Cargo.toml" | head -1)
-    zip="$c-$platform.zip"
-    mkdir -p "$stage/$c"
-    cp "$lib" "$stage/$c/$class.rpdp"
-    for f in pieces/$c/help/"$class"-*; do
-        [ -f "$f" ] && cp "$f" "$stage/$c/"
+    entry=$(echo " $PIECES " | tr ' ' '\n' | grep "^$c:")
+    class=$(echo "$entry" | cut -d: -f2)
+    dir=$(echo "$entry" | cut -d: -f3)
+    [ -n "$dir" ] || dir="pieces/$c"
+    bundle=$(echo "$entry" | cut -d: -f4)
+    [ -n "$bundle" ] || bundle="$c"
+    # the library file is named after the crate, - as _
+    lib="$libdir/$pre$(echo "$c" | tr - _).$ext"
+    nlib="target/release/$npre$(echo "$c" | tr - _).$next"
+    version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$dir/Cargo.toml" | head -1)
+    zip="$bundle-$platform.zip"
+    mkdir -p "$stage/$bundle"
+    cp "$lib" "$stage/$bundle/$class.rpdp"
+    for f in "$dir"/help/"$class"-*; do
+        [ -f "$f" ] && cp "$f" "$stage/$bundle/"
     done
     # [browser~] ships with rpd-cef and its CEF runtime (in cef/, unpacked beside the pieces)
     if [ "$c" = browser ] && [ "$os" = linux ]; then
         pieces/cefhost/install.sh >/dev/null
         data="${XDG_DATA_HOME:-$HOME/.local/share}/rpd/cef"
         rt=$(dirname "$(readlink -f "$data/rpd-cef")")
-        mkdir -p "$stage/$c/cef/locales"
+        mkdir -p "$stage/$bundle/cef/locales"
         for f in rpd-cef libcef.so libvk_swiftshader.so libvulkan.so.1 vk_swiftshader_icd.json icudtl.dat \
                  v8_context_snapshot.bin resources.pak chrome_100_percent.pak chrome_200_percent.pak CREDITS.html; do
-            cp "$rt/$f" "$stage/$c/cef/"
+            cp "$rt/$f" "$stage/$bundle/cef/"
         done
-        cp "$rt"/locales/en-US*.pak "$stage/$c/cef/locales/"
-        strip --strip-unneeded "$stage/$c/cef/libcef.so" "$stage/$c/cef/rpd-cef"
+        cp "$rt"/locales/en-US*.pak "$stage/$bundle/cef/locales/"
+        strip --strip-unneeded "$stage/$bundle/cef/libcef.so" "$stage/$bundle/cef/rpd-cef"
         echo "added the CEF runtime from $rt"
     fi
-    python3 - "$stage/$zip" "$stage/$c" <<'EOF'
+    # (a bundle's zip is written again with each of its pieces: the last holds them all)
+    python3 - "$stage/$zip" "$stage/$bundle" <<'EOF'
 import os, sys, zipfile
 root = sys.argv[2]
 with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as z:
@@ -90,9 +131,9 @@ with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as z:
             p = os.path.join(d, f)
             z.write(p, os.path.relpath(p, root))
 EOF
-    files="$files $stage/$zip"
+    case " $files " in *" $stage/$zip "*) ;; *) files="$files $stage/$zip" ;; esac
     # name, category and description come from the piece itself
-    ./target/release/rpd -pieceinfo "$stage/$c/$class.rpdp" | while IFS="$(printf '\t')" read -r name cat about; do
+    ./target/release/rpd -pieceinfo "$nlib" | while IFS="$(printf '\t')" read -r name cat about; do
         printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$version" "$cat" "$platform" "$zip" "$about" >> "$stage/new.txt"
     done
     echo "packed $zip ($class $version)"

@@ -1,0 +1,16 @@
+[package]
+name = "stat"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "[stat]: live data into the patch -- stock prices (more sources to come) (an rpd piece)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rpd-piece = { path = "../sdk" }
+serde_json = "1"
+
+[features]
+model-only = []
