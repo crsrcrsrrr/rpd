@@ -2760,6 +2760,62 @@ dependencies = [
 ]
 
 [[package]]
+name = "te-analyzer"
+version = "0.1.0"
+dependencies = [
+ "te-common",
+]
+
+[[package]]
+name = "te-bfo"
+version = "0.1.0"
+dependencies = [
+ "te-common",
+]
+
+[[package]]
+name = "te-common"
+version = "0.1.0"
+dependencies = [
+ "rpd-piece",
+]
+
+[[package]]
+name = "te-counter"
+version = "0.1.0"
+dependencies = [
+ "te-common",
+]
+
+[[package]]
+name = "te-distortion"
+version = "0.1.0"
+dependencies = [
+ "te-common",
+]
+
+[[package]]
+name = "te-meter"
+version = "0.1.0"
+dependencies = [
+ "te-common",
+]
+
+[[package]]
+name = "te-scope"
+version = "0.1.0"
+dependencies = [
+ "te-common",
+]
+
+[[package]]
+name = "te-strobe"
+version = "0.1.0"
+dependencies = [
+ "te-common",
+]
+
+[[package]]
 name = "thiserror"
 version = "1.0.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"

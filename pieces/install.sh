@@ -9,7 +9,9 @@ cd "$(dirname "$0")/.."
 filters="ladder ota diode sk svf steiner cmos polivoks lpg dual"
 # the analog oscillators: one crate (ao-NAME) and one class (ao.NAME~) each
 oscs="saw tri dco cmos wien"
-cargo build --release -p browser -p field -p chaos -p stat -p ndi -p noise -p cir -p dmx -p mediapipe $(for f in $filters; do printf -- "-p af-%s " "$f"; done) $(for f in $oscs; do printf -- "-p ao-%s " "$f"; done)
+# the early test equipment: one crate (te-NAME) and one class (te.NAME~) each
+tes="bfo scope meter analyzer counter strobe distortion"
+cargo build --release -p browser -p field -p chaos -p stat -p ndi -p noise -p cir -p dmx -p mediapipe $(for f in $filters; do printf -- "-p af-%s " "$f"; done) $(for f in $oscs; do printf -- "-p ao-%s " "$f"; done) $(for f in $tes; do printf -- "-p te-%s " "$f"; done)
 case "$(uname -s)" in
     Darwin) cfg="$HOME/Library/Application Support"; pre=lib; ext=dylib ;;
     MINGW*|MSYS*|CYGWIN*) cfg="$APPDATA"; pre=; ext=dll ;;
@@ -27,6 +29,9 @@ for f in $filters; do
 done
 for f in $oscs; do
     pairs="$pairs ao_$f:ao.$f~:pieces/oscillators/$f"
+done
+for f in $tes; do
+    pairs="$pairs te_$f:te.$f~:pieces/testgear/$f"
 done
 for pair in $pairs; do
     set -- $(echo "$pair" | tr ':' ' ')

@@ -1,0 +1,16 @@
+[package]
+name = "te-analyzer"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "[te.analyzer~]: early electronic test equipment (an rpd piece)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+te-common = { path = "../common" }
+
+[features]
+# just the instrument (no library entry): for tests and other crates
+model-only = []

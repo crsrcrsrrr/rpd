@@ -29,6 +29,10 @@ done
 for f in saw tri dco cmos wien; do
     PIECES="$PIECES ao-$f:ao.$f~:pieces/oscillators/$f:ao-oscillators"
 done
+# the early test equipment: crate te-NAME, class te.NAME~, in pieces/testgear/NAME, one download
+for f in bfo scope meter analyzer counter strobe distortion; do
+    PIECES="$PIECES te-$f:te.$f~:pieces/testgear/$f:te-testgear"
+done
 # MediaPipe hands / gestures / pose / face (its models are built in)
 PIECES="$PIECES mediapipe:mediapipe"
 
