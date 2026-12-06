@@ -4,7 +4,7 @@
 //! shader at full size (up to 8K) and reads back a small preview for the box.
 
 use crate::graph::{self, Frame, Snap, MAX_POINTS, MAX_SIDE, MAX_TEX};
-use crate::ops::{Fam, OPS, PRELUDE};
+use crate::ops::{gen_count, Fam, OPS, PRELUDE};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
@@ -58,9 +58,22 @@ struct PtsState {
     uni: wgpu::Buffer,
 }
 
+/// [shady.particle]: its own P, V and Life, kept from frame to frame (a ring of `cap` slots)
+struct PartState {
+    cap: u32,
+    p: Arc<wgpu::Buffer>,
+    v: Arc<wgpu::Buffer>,
+    life: Arc<wgpu::Buffer>,
+    uni: wgpu::Buffer,
+    /// the next slot to fill, and the part of a particle owed from the last frame
+    head: u32,
+    carry: f32,
+}
+
 struct PrState {
     size: (u32, u32),
     view: wgpu::TextureView,
+    depth: wgpu::TextureView,
     uni: wgpu::Buffer,
 }
 
@@ -93,6 +106,16 @@ pub struct Gpu {
     pts_layout: wgpu::PipelineLayout,
     pr_bgl: wgpu::BindGroupLayout,
     pr_pipe: wgpu::RenderPipeline,
+    part_bgl: wgpu::BindGroupLayout,
+    part_pipe: wgpu::ComputePipeline,
+    parts: HashMap<u64, PartState>,
+    /// [shady.pcloud]: (cloud number, P, Color)
+    clouds: HashMap<u64, (u64, Arc<wgpu::Buffer>, Option<Arc<wgpu::Buffer>>)>,
+    /// prender solid: opaque dots with a depth buffer
+    pr_solid: wgpu::RenderPipeline,
+    /// seconds since the last frame
+    dt: f32,
+    last_t: Option<f32>,
     blit_bgl: wgpu::BindGroupLayout,
     blit_pipe: wgpu::RenderPipeline,
     pts: HashMap<u64, PtsState>,
@@ -122,7 +145,7 @@ fn sampler() -> wgpu::BindingType {
 }
 
 const PTS_HEAD: &str = r#"
-struct U { k: vec4f, s: vec4f }
+struct U { k: vec4f, s: vec4f, k2: vec4f }
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var<storage, read> pin: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> pout: array<vec4f>;
@@ -133,6 +156,7 @@ struct R { a: vec4f, b: vec4f }
 @group(0) @binding(0) var<uniform> r: R;
 @group(0) @binding(1) var<storage, read> P: array<vec4f>;
 @group(0) @binding(2) var<storage, read> C: array<vec4f>;
+@group(0) @binding(3) var<storage, read> L: array<vec4f>;
 struct V { @builtin(position) pos: vec4f, @location(0) q: vec2f, @location(1) c: vec4f }
 @vertex fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> V {
     var corners = array<vec2f, 6>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0), vec2f(-1.0, 1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0));
@@ -140,9 +164,32 @@ struct V { @builtin(position) pos: vec4f, @location(0) q: vec2f, @location(1) c:
     let p = P[ii];
     var c = vec4f(1.0);
     if (r.a.z > 0.5) { c = C[ii]; }
-    let half = vec2f(r.a.x / r.b.x, r.a.x / r.b.y);
     var o: V;
-    o.pos = vec4f(p.x / r.a.y + q.x * half.x, p.y + q.y * half.y, 0.0, 1.0);
+    // particles: dead ones aren't drawn, the rest fade as they age
+    if (r.a.w > 0.5) {
+        let l = L[ii].x;
+        if (l < 0.0 || l >= 1.0) {
+            o.pos = vec4f(2.0, 2.0, 2.0, 1.0);
+            o.q = q;
+            o.c = vec4f(0.0);
+            return o;
+        }
+        c = vec4f(c.rgb * (1.0 - l) * min(l * 20.0, 1.0), c.a);
+    }
+    // perspective: the eye on +z, persp 1 / its distance; nearer dots are bigger
+    var k = 1.0;
+    if (r.b.z > 0.0) {
+        let d = 1.0 - p.z * r.b.z;
+        if (d < 0.05) {
+            o.pos = vec4f(2.0, 2.0, 2.0, 1.0);
+            o.q = q;
+            o.c = vec4f(0.0);
+            return o;
+        }
+        k = 1.0 / d;
+    }
+    let half = vec2f(r.a.x / r.b.x, r.a.x / r.b.y) * k;
+    o.pos = vec4f(p.x / r.a.y * k + q.x * half.x, p.y * k + q.y * half.y, clamp(0.5 - p.z * 0.1, 0.0, 1.0), 1.0);
     o.q = q;
     o.c = c;
     return o;
@@ -152,6 +199,64 @@ struct V { @builtin(position) pos: vec4f, @location(0) q: vec2f, @location(1) c:
     if (d > 1.0) { discard; }
     let a = 1.0 - smoothstep(0.5, 1.0, d);
     return vec4f(v.c.rgb * a, a);
+}
+@fragment fn fs_solid(v: V) -> @location(0) vec4f {
+    let d = dot(v.q, v.q);
+    if (d > 1.0) { discard; }
+    return vec4f(v.c.rgb * (1.0 - 0.35 * d), 1.0);
+}
+"#;
+
+/// [shady.particle]: spawn `e.y` particles from slot `e.x` on, move the living ones
+const PARTICLE: &str = r#"
+struct U { k: vec4f, k2: vec4f, s: vec4f, e: vec4u }
+// k: rate life speed gravity   k2: drag turb   s: t dt   e: head spawn emitters cap
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var<storage, read> pem: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> pp: array<vec4f>;
+@group(0) @binding(3) var<storage, read_write> pv: array<vec4f>;
+@group(0) @binding(4) var<storage, read_write> pl: array<vec4f>;
+fn rnd(x: u32) -> f32 {
+    var h = x * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    h = (h >> 22u) ^ h;
+    return f32(h) / 4294967295.0;
+}
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3u) {
+    let i = g.x;
+    let cap = u.e.w;
+    if (i >= cap) { return; }
+    let dt = u.s.y;
+    if ((i + cap - u.e.x) % cap < u.e.y) {
+        // born this frame, somewhere along the frame
+        let seed = i * 9781u + u32(u.s.x * 977.0) * 6271u;
+        var at = vec3f(0.0);
+        if (u.e.z > 0u) {
+            at = pem[min(u32(rnd(seed) * f32(u.e.z)), u.e.z - 1u)].xyz;
+        }
+        let z = rnd(seed + 1u) * 2.0 - 1.0;
+        let a = rnd(seed + 2u) * 6.2831853;
+        let r = sqrt(max(1.0 - z * z, 0.0));
+        let d = vec3f(r * cos(a), r * sin(a), z) * (0.5 + 0.5 * rnd(seed + 3u)) * u.k.z;
+        let born = rnd(seed + 4u) * dt;
+        pp[i] = vec4f(at + d * born, 1.0);
+        pv[i] = vec4f(d, 0.0);
+        pl[i] = vec4f(born / max(u.k.y, 0.001), 0.0, 0.0, 0.0);
+        return;
+    }
+    var l = pl[i].x;
+    if (l < 0.0 || l >= 1.0) { return; }
+    var q = pp[i].xyz;
+    var v = pv[i].xyz;
+    let s = q * 1.5 + vec3f(0.0, 0.0, u.s.x * 0.3);
+    let turb = vec3f(snoise(s), snoise(s + vec3f(17.1, 3.3, 0.0)), snoise(s + vec3f(5.7, 31.7, 0.0)));
+    v += (vec3f(0.0, u.k.w, 0.0) + turb * u.k2.y) * dt;
+    v *= max(1.0 - u.k2.x * dt, 0.0);
+    q += v * dt;
+    l += dt / max(u.k.y, 0.001);
+    pp[i] = vec4f(q, 1.0);
+    pv[i] = vec4f(v, 0.0);
+    pl[i] = vec4f(l, 0.0, 0.0, 0.0);
 }
 "#;
 
@@ -259,11 +364,40 @@ impl Gpu {
         let vs = wgpu::ShaderStages::VERTEX;
         let pr_bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("shady prender"),
-            entries: &[bgl_entry(0, vs, uniform()), bgl_entry(1, vs, storage(true)), bgl_entry(2, vs, storage(true))],
+            entries: &[bgl_entry(0, vs, uniform()), bgl_entry(1, vs, storage(true)), bgl_entry(2, vs, storage(true)), bgl_entry(3, vs, storage(true))],
         });
         let pr_layout = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("shady prender"), bind_group_layouts: &[Some(&pr_bgl)], immediate_size: 0 });
         let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
         let pr_pipe = render_pipe(&dev, &pr_layout, PRENDER, Some(wgpu::BlendState { color: add, alpha: add }))?;
+        let pr_solid = pipe_with(&dev, &pr_layout, PRENDER, None, "fs_solid", true)?;
+
+        let part_bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shady particle"),
+            entries: &[
+                bgl_entry(0, cs, uniform()),
+                bgl_entry(1, cs, storage(true)),
+                bgl_entry(2, cs, storage(false)),
+                bgl_entry(3, cs, storage(false)),
+                bgl_entry(4, cs, storage(false)),
+            ],
+        });
+        let part_layout = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("shady particle"), bind_group_layouts: &[Some(&part_bgl)], immediate_size: 0 });
+        let part_pipe = {
+            let scope = dev.push_error_scope(wgpu::ErrorFilter::Validation);
+            let m = dev.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("shady.particle"), source: wgpu::ShaderSource::Wgsl(format!("{}{}", PRELUDE, PARTICLE).into()) });
+            let p = dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("shady.particle"),
+                layout: Some(&part_layout),
+                module: &m,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            if let Some(e) = pollster::block_on(scope.pop()) {
+                return Err(format!("[shady.particle]: {}", e));
+            }
+            p
+        };
 
         let blit_bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("shady blit"),
@@ -288,6 +422,13 @@ impl Gpu {
             pts_layout,
             pr_bgl,
             pr_pipe,
+            part_bgl,
+            part_pipe,
+            parts: HashMap::new(),
+            clouds: HashMap::new(),
+            pr_solid,
+            dt: 1.0 / 60.0,
+            last_t: None,
             blit_bgl,
             blit_pipe,
             pts: HashMap::new(),
@@ -308,14 +449,21 @@ impl Gpu {
             self.outs.clear();
             self.prs.clear();
             self.pts.clear();
+            self.parts.clear();
+            self.clouds.clear();
+            self.last_t = None;
             return false;
         }
         let snap = graph::snapshot();
         // forget the GPU state of boxes that are gone
         self.outs.retain(|id, _| snap.contains_key(id));
         self.pts.retain(|id, _| snap.contains_key(id));
+        self.parts.retain(|id, _| snap.contains_key(id));
+        self.clouds.retain(|id, _| snap.contains_key(id));
         self.prs.retain(|(p, o), _| snap.contains_key(p) && snap.contains_key(o));
         let t = self.t0.elapsed().as_secs_f32();
+        self.dt = self.last_t.map_or(1.0 / 60.0, |l| (t - l).clamp(0.0, 0.1));
+        self.last_t = Some(t);
         let mut cooked = HashMap::new();
         for (id, fr) in outs {
             let start = Instant::now();
@@ -343,7 +491,7 @@ impl Gpu {
         for &pr in &g.tex {
             let p = &snap[&pr];
             let pts = self.cook(snap, p.inputs[0], t, &mut enc, cooked, &mut vec![])?;
-            self.prender(pr, id, w, h, p.params.first().copied().unwrap_or(6.0), &pts, &mut enc);
+            self.prender(pr, id, w, h, &p.params, &pts, &mut enc);
         }
 
         let pipe = self.pic_pipe(&g.src)?;
@@ -506,19 +654,20 @@ impl Gpu {
         let input = if o.handles > 0 { self.cook(snap, n.inputs[0], t, enc, cooked, stack)? } else { Pts::default() };
         stack.pop();
         let prm = |k: usize| n.params.get(k).copied().unwrap_or(0.0);
-        let count = if o.handles == 0 {
-            // a generator: [shady.pgrid]
-            ((prm(0).max(1.0) as u64) * (prm(1).max(1.0) as u64)).min(MAX_POINTS as u64) as u32
-        } else {
-            input.count
-        };
+        if o.name == "shady.particle" {
+            return Ok(self.particle(id, n, t, &input, enc, cooked));
+        }
+        if o.name == "shady.pcloud" {
+            return Ok(self.pcloud(id, n, cooked));
+        }
+        let count = if o.handles == 0 { gen_count(o, &n.params).min(MAX_POINTS as u64) as u32 } else { input.count };
         let mut attrs = input.attrs.clone();
         if count > 0 {
             let pipe = self.pts_pipe(n.op)?;
             let st = self.pts.entry(id).or_insert_with(|| PtsState {
                 count: 0,
                 out: Arc::new(self.dev.create_buffer(&wgpu::BufferDescriptor { label: None, size: 16, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false })),
-                uni: self.dev.create_buffer(&wgpu::BufferDescriptor { label: Some("shady pts"), size: 32, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
+                uni: self.dev.create_buffer(&wgpu::BufferDescriptor { label: Some("shady pts"), size: 48, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
             });
             if st.count != count {
                 st.count = count;
@@ -529,7 +678,7 @@ impl Gpu {
                     mapped_at_creation: false,
                 }));
             }
-            let u = [prm(0), prm(1), prm(2), prm(3), t, count as f32, 0.0, 0.0];
+            let u = [prm(0), prm(1), prm(2), prm(3), t, count as f32, 0.0, 0.0, prm(4), prm(5), prm(6), prm(7)];
             self.q.write_buffer(&st.uni, 0, bytemuck::cast_slice(&u));
             let pin = input.attrs.get("P").map(|(b, _)| b.as_entire_binding()).unwrap_or(self.dummy_buf.as_entire_binding());
             let bg = self.dev.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -549,21 +698,107 @@ impl Gpu {
             }
             attrs.insert(o.writes, (st.out.clone(), id));
         }
-        let info = format!(
-            "{} points: {}",
-            count,
-            attrs.iter().map(|(k, (_, from))| format!("{} {}", k, if *from == id { "new" } else { "(r)" })).collect::<Vec<_>>().join(", ")
-        );
-        graph::set_info(id, &info);
-        let p = Pts { count, attrs };
-        cooked.insert(id, p.clone());
-        Ok(p)
+        Ok(done(id, Pts { count, attrs }, cooked))
     }
 
-    fn prender(&mut self, pr: u64, out: u64, w: u32, h: u32, size: f32, pts: &Pts, enc: &mut wgpu::CommandEncoder) {
+    /// [shady.pcloud]: its cloud on the GPU (uploaded when a new one is loaded).
+    fn pcloud(&mut self, id: u64, n: &Snap, cooked: &mut HashMap<u64, Pts>) -> Pts {
+        use wgpu::util::DeviceExt;
+        let Some(c) = &n.cloud else {
+            self.clouds.remove(&id);
+            return done(id, Pts::default(), cooked);
+        };
+        if self.clouds.get(&id).is_none_or(|s| s.0 != c.0) {
+            let up = |label: &str, d: &[[f32; 4]]| {
+                Arc::new(self.dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytemuck::cast_slice(d), usage: wgpu::BufferUsages::STORAGE }))
+            };
+            let p = up("shady.pcloud P", &c.1.p);
+            let col = c.1.c.as_ref().map(|k| up("shady.pcloud Color", k));
+            self.clouds.insert(id, (c.0, p, col));
+        }
+        let (_, p, col) = &self.clouds[&id];
+        let mut attrs = BTreeMap::new();
+        attrs.insert("P", (p.clone(), id));
+        if let Some(k) = col {
+            attrs.insert("Color", (k.clone(), id));
+        }
+        done(id, Pts { count: c.1.p.len() as u32, attrs }, cooked)
+    }
+
+    /// One step of [shady.particle].
+    fn particle(&mut self, id: u64, n: &Snap, t: f32, input: &Pts, enc: &mut wgpu::CommandEncoder, cooked: &mut HashMap<u64, Pts>) -> Pts {
+        let prm = |k: usize| n.params.get(k).copied().unwrap_or(0.0);
+        let cap = (prm(6).max(1.0) as u64).min(MAX_POINTS as u64) as u32;
+        let dev = &self.dev;
+        let buf = |label: &str, fill: Option<f32>| {
+            let b = dev.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: cap as u64 * 16, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: fill.is_some() });
+            if let Some(f) = fill {
+                b.slice(..).get_mapped_range_mut().map(|mut m| m.copy_from_slice(bytemuck::cast_slice(&vec![f; cap as usize * 4]))).ok();
+                b.unmap();
+            }
+            Arc::new(b)
+        };
+        if self.parts.get(&id).is_none_or(|s| s.cap != cap) {
+            // every slot starts dead (Life 2)
+            let st = PartState {
+                cap,
+                p: buf("shady.particle P", None),
+                v: buf("shady.particle V", None),
+                life: buf("shady.particle Life", Some(2.0)),
+                uni: dev.create_buffer(&wgpu::BufferDescriptor { label: Some("shady.particle"), size: 64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
+                head: 0,
+                carry: 0.0,
+            };
+            self.parts.insert(id, st);
+        }
+        let dt = self.dt;
+        let st = self.parts.get_mut(&id).unwrap();
+        let want = prm(0).max(0.0) * dt + st.carry;
+        let spawn = (want.floor() as u64).min(cap as u64) as u32;
+        st.carry = (want - spawn as f32).min(1.0);
+        let emitters = if input.attrs.contains_key("P") { input.count } else { 0 };
+        let f = |x: f32| x.to_bits();
+        let u: [u32; 16] = [
+            f(prm(0)), f(prm(1)), f(prm(2)), f(prm(3)),
+            f(prm(4)), f(prm(5)), 0, 0,
+            f(t), f(dt), 0, 0,
+            st.head, spawn, emitters, cap,
+        ];
+        st.head = (st.head + spawn) % cap;
+        self.q.write_buffer(&st.uni, 0, bytemuck::cast_slice(&u));
+        let pem = input.attrs.get("P").filter(|_| emitters > 0).map(|(b, _)| b.as_entire_binding()).unwrap_or(self.dummy_buf.as_entire_binding());
+        let bg = self.dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shady.particle"),
+            layout: &self.part_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: st.uni.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: pem },
+                wgpu::BindGroupEntry { binding: 2, resource: st.p.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: st.v.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: st.life.as_entire_binding() },
+            ],
+        });
+        {
+            let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("shady.particle"), timestamp_writes: None });
+            cp.set_pipeline(&self.part_pipe);
+            cp.set_bind_group(0, &bg, &[]);
+            cp.dispatch_workgroups(cap.div_ceil(64), 1, 1);
+        }
+        // the particles are their own points: the emitter's attributes don't pass through
+        let mut attrs = BTreeMap::new();
+        attrs.insert("P", (st.p.clone(), id));
+        attrs.insert("V", (st.v.clone(), id));
+        attrs.insert("Life", (st.life.clone(), id));
+        done(id, Pts { count: cap, attrs }, cooked)
+    }
+
+    fn prender(&mut self, pr: u64, out: u64, w: u32, h: u32, params: &[f32], pts: &Pts, enc: &mut wgpu::CommandEncoder) {
+        let prm = |k: usize, d: f32| params.get(k).copied().unwrap_or(d);
+        let (size, persp, solid) = (prm(0, 6.0), prm(1, 0.0).max(0.0), prm(2, 0.0) > 0.5);
         let st = self.prs.entry((pr, out)).or_insert_with(|| PrState {
             size: (0, 0),
             view: self.dummy_view.clone(),
+            depth: self.dummy_view.clone(),
             uni: self.dev.create_buffer(&wgpu::BufferDescriptor { label: Some("shady prender"), size: 32, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
         });
         if st.size != (w, h) {
@@ -580,11 +815,24 @@ impl Gpu {
                 texture_binding_view_dimension: None,
             });
             st.view = t.create_view(&Default::default());
+            let d = self.dev.create_texture(&wgpu::TextureDescriptor {
+                label: Some("shady prender depth"),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            st.depth = d.create_view(&Default::default());
         }
         let p = pts.attrs.get("P");
         let c = pts.attrs.get("Color");
+        let life = pts.attrs.get("Life");
         // size: pixels at 1080 high, so a patch looks the same at any size
-        let u = [size.max(0.5) * h as f32 / 1080.0, w as f32 / h as f32, c.is_some() as u32 as f32, 0.0, w as f32, h as f32, 0.0, 0.0];
+        let u = [size.max(0.5) * h as f32 / 1080.0, w as f32 / h as f32, c.is_some() as u32 as f32, life.is_some() as u32 as f32, w as f32, h as f32, persp, 0.0];
         self.q.write_buffer(&st.uni, 0, bytemuck::cast_slice(&u));
         let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("shady prender"),
@@ -594,7 +842,11 @@ impl Gpu {
                 resolve_target: None,
                 ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
             })],
-            depth_stencil_attachment: None,
+            depth_stencil_attachment: solid.then(|| wgpu::RenderPassDepthStencilAttachment {
+                view: &st.depth,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                stencil_ops: None,
+            }),
             timestamp_writes: None,
             occlusion_query_set: None,
             multiview_mask: None,
@@ -608,16 +860,35 @@ impl Gpu {
                     wgpu::BindGroupEntry { binding: 0, resource: st.uni.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: p.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 2, resource: c.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: life.map(|(b, _)| b).unwrap_or(p).as_entire_binding() },
                 ],
             });
-            rp.set_pipeline(&self.pr_pipe);
+            rp.set_pipeline(if solid { &self.pr_solid } else { &self.pr_pipe });
             rp.set_bind_group(0, &bg, &[]);
             rp.draw(0..6, 0..pts.count);
         }
     }
 }
 
+/// Note what a points box made ("P new, V (r)") and keep its points for this frame.
+fn done(id: u64, p: Pts, cooked: &mut HashMap<u64, Pts>) -> Pts {
+    let info = format!(
+        "{} points: {}",
+        p.count,
+        p.attrs.iter().map(|(k, (_, from))| format!("{} {}", k, if *from == id { "new" } else { "(r)" })).collect::<Vec<_>>().join(", ")
+    );
+    graph::set_info(id, &info);
+    cooked.insert(id, p.clone());
+    p
+}
+
 fn render_pipe(dev: &wgpu::Device, layout: &wgpu::PipelineLayout, src: &str, blend: Option<wgpu::BlendState>) -> Result<wgpu::RenderPipeline, String> {
+    pipe_with(dev, layout, src, blend, "fs", false)
+}
+
+const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+fn pipe_with(dev: &wgpu::Device, layout: &wgpu::PipelineLayout, src: &str, blend: Option<wgpu::BlendState>, fs: &str, depth: bool) -> Result<wgpu::RenderPipeline, String> {
     let scope = dev.push_error_scope(wgpu::ErrorFilter::Validation);
     let m = dev.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("shady"), source: wgpu::ShaderSource::Wgsl(src.into()) });
     let p = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -625,11 +896,17 @@ fn render_pipe(dev: &wgpu::Device, layout: &wgpu::PipelineLayout, src: &str, ble
         layout: Some(layout),
         vertex: wgpu::VertexState { module: &m, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
         primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: None,
+        depth_stencil: depth.then(|| wgpu::DepthStencilState {
+            format: DEPTH,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {
             module: &m,
-            entry_point: Some("fs"),
+            entry_point: Some(fs),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState { format: FMT, blend, write_mask: wgpu::ColorWrites::ALL })],
         }),

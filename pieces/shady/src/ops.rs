@@ -26,10 +26,10 @@ pub struct Op {
     pub fam: Fam,
     /// handle inlets (cords from other shady boxes), before the parameter inlets
     pub handles: usize,
-    /// parameter names and defaults (at most 4)
+    /// parameter names and defaults (pictures: at most 4, points: at most 8)
     pub params: &'static [(&'static str, f32)],
     pub about: &'static str,
-    /// Pts: the attribute it writes
+    /// Pts: the attribute it writes ([shady.particle]: P, plus V and Life)
     pub writes: &'static str,
     pub code: &'static str,
 }
@@ -42,6 +42,15 @@ impl Op {
         } else {
             n
         }
+    }
+}
+
+/// How many points a generator (a points box with no input) makes.
+pub fn gen_count(op: &Op, params: &[f32]) -> u64 {
+    let p = |k: usize| params.get(k).copied().unwrap_or(0.0).max(1.0) as u64;
+    match op.name {
+        "shady.pgrid" => p(0) * p(1),
+        _ => p(0),
     }
 }
 
@@ -217,8 +226,8 @@ pub const OPS: &[Op] = &[
         name: "shady.prender",
         fam: Fam::Prender,
         handles: 1,
-        params: &[("size", 6.0)],
-        about: "shady: draw points into a picture (size: dot width in pixels at 1080p; scales with the output)",
+        params: &[("size", 6.0), ("persp", 0.0), ("solid", 0.0)],
+        about: "shady: draw points into a picture (size: dot width in pixels at 1080p; persp: perspective, 0 flat; solid 1: opaque dots, nearest in front, else glowing)",
         writes: "",
         code: "return textureSampleLevel(TEX, smp, vec2f(uv.x, 1.0 - uv.y), 0.0);",
     },
@@ -259,6 +268,56 @@ pub const OPS: &[Op] = &[
         writes: "Color",
         code: "let q = pin[i].xyz;
     pout[i] = vec4f(mix(vec3f(1.0), clamp(q * 0.5 + 0.5, vec3f(0.0), vec3f(1.0)), u.k.x), 1.0);",
+    },
+    // 18
+    Op {
+        name: "shady.pcircle",
+        fam: Fam::Pts,
+        handles: 0,
+        params: &[("count", 360.0), ("radius", 0.6)],
+        about: "shady points: a circle (writes P)",
+        writes: "P",
+        code: "let n = max(u32(u.k.x), 1u);
+    let a = 6.2831853 * f32(i) / f32(n);
+    pout[i] = vec4f(cos(a) * u.k.y, sin(a) * u.k.y, 0.0, 1.0);",
+    },
+    // 19
+    Op {
+        name: "shady.particle",
+        fam: Fam::Pts,
+        handles: 1,
+        params: &[("rate", 3000.0), ("life", 3.0), ("speed", 0.4), ("gravity", -0.2), ("drag", 0.3), ("turb", 0.6), ("max", 100000.0)],
+        about: "shady points: particles born at the input's points (or the middle) each second, moved by gravity, drag and turbulence (writes P, V, Life)",
+        writes: "P",
+        code: "",
+    },
+    // 20
+    Op {
+        name: "shady.pcloud",
+        fam: Fam::Pts,
+        handles: 0,
+        params: &[],
+        about: "shady points: a point cloud from a file (PLY, OBJ, XYZ / PTS / CSV), centred to fit (writes P, Color)",
+        writes: "P",
+        code: "",
+    },
+    // 21
+    Op {
+        name: "shady.ptransform",
+        fam: Fam::Pts,
+        handles: 1,
+        params: &[("rx", 0.0), ("ry", 0.0), ("rz", 0.0), ("scale", 1.0), ("spin", 20.0)],
+        about: "shady points: turn (degrees about x, y, z), scale, and spin about y (degrees a second)",
+        writes: "P",
+        code: "let q = pin[i];
+    let ax = radians(u.k.x);
+    let ay = radians(u.k.y + u.s.x * u.k2.x);
+    let az = radians(u.k.z);
+    var p = q.xyz * u.k.w;
+    p = vec3f(p.x, p.y * cos(ax) - p.z * sin(ax), p.y * sin(ax) + p.z * cos(ax));
+    p = vec3f(p.x * cos(ay) + p.z * sin(ay), p.y, -p.x * sin(ay) + p.z * cos(ay));
+    p = vec3f(p.x * cos(az) - p.y * sin(az), p.x * sin(az) + p.y * cos(az), p.z);
+    pout[i] = vec4f(p, q.w);",
     },
 ];
 

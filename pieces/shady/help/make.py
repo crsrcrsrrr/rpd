@@ -57,11 +57,77 @@ text(150, Y+640, "<- saved <file> when a save is written", 50)
 text(20, Y+740, "PICTURES (left column): a sine pattern \\, turned \\, cut out by a pentagon \\, mirrored into 6 slices. All of it runs as one fragment shader - changing a number doesn't recompile it \\, changing a cord does.")
 text(20, Y+790, "POINTS (right column): a 64 x 36 grid (P) \\, moved by noise (a new P \\, the grid's other attributes by reference) \\, coloured by place (a new Color \\, P by reference) \\, drawn as dots. Dot size is in pixels at 1080 high and scales with the output.")
 text(420, Y+420, "<- the preview (the render is full size). Other picture boxes: solid r g b \\, noise scale speed \\, gradient speed \\, scale amount \\, color r g b \\, invert amount \\, mix / add / mult amount (two pictures).", 34)
-text(20, Y+850, "Each [shady.out] renders about 60 times a second on its own thread (wgpu: Metal \\, Vulkan or DirectX 12). Shader errors and loops are posted by [shady.out].")
+text(20, Y+850, "3D: particles \\, point clouds from files \\, turning points and perspective are in the help of [shady.particle] and [shady.pcloud]. Each [shady.out] renders about 60 times a second on its own thread (wgpu: Metal \\, Vulkan or DirectX 12). Shader errors and loops are posted by [shady.out].")
 open(os.path.join(D, "shady.out-help.pd"), "w").write("#N canvas 60 40 900 1000 12;\n" + "\n".join(objs + conns) + "\n")
+
+
+# ---- particles and point clouds: the help of the 3D point boxes
+objs.clear(); conns.clear()
+text(20, 10, "[shady.particle] keeps its own points from frame to frame: each second it gives birth to rate particles at its input's points (or the middle) \\, then moves them by gravity \\, drag and turbulence until they are life seconds old. It writes P \\, V (velocity) and Life (0 born .. 1 dead) - [shady.prender] fades particles as they age and leaves out dead ones.")
+text(20, 82, "[shady.pcloud file] loads a point cloud: PLY (ascii or binary \\, with or without faces) \\, OBJ vertices \\, or text (XYZ \\, PTS \\, CSV: x y z and maybe r g b a line) - centred and scaled to fit -1..1 \\, with its colours if it has them. [shady.ptransform] turns it (rx ry rz in degrees) \\, scales it and spins it about y. [shady.prender size persp solid] draws in perspective (persp 0: flat) and solid 1 draws opaque dots \\, nearest in front.")
+text(20, 172, "PARAMETERS (these messages go to the [r ...] boxes below)")
+y = 196
+row(y, ["tf spin 0", "tf spin 60", "tf rx 0", "tf rx 70", "tf scale 1.4"]); y += 50
+row(y, ["pr1 persp 0", "pr1 persp 0.6", "pr1 solid 0", "pr1 solid 1", "pr1 size 2"]); y += 50
+row(y, ["pa rate 500", "pa rate 30000", "pa gravity 0", "pa gravity -1", "pa turb 0"]); y += 50
+row(y, ["pa turb 2", "pa life 1", "pa life 6", "pa speed 1", "ci radius 0.2"]); y += 50
+row(y, ["cl open shady.pcloud-demo.ply", "cl print", "pa print", "out save cloud.png"]); y += 50
+row(y, ["out size 1920 1080", "out size 3840 2160", "out size 7680 4320"]); y += 70
+
+Y = y
+# a point cloud
+r = add(f"#X obj 20 {Y} r cl;")
+cl = add(f"#X obj 20 {Y+40} shady.pcloud shady.pcloud-demo.ply;"); c(r, 0, cl, 0)
+r = add(f"#X obj 240 {Y+80} r tf;")
+tf = add(f"#X obj 20 {Y+120} shady.ptransform 20 0 0 1 30;"); c(cl, 0, tf, 0); c(r, 0, tf, 0)
+r = add(f"#X obj 240 {Y+160} r pr1;")
+pr1 = add(f"#X obj 20 {Y+200} shady.prender 3 0.4 1;"); c(tf, 0, pr1, 0); c(r, 0, pr1, 0)
+# particles from a circle
+X = 440
+r = add(f"#X obj {X} {Y} r ci;")
+ci = add(f"#X obj {X} {Y+40} shady.pcircle 300 0.5;"); c(r, 0, ci, 0)
+r = add(f"#X obj {X+260} {Y+80} r pa;")
+pa = add(f"#X obj {X} {Y+120} shady.particle 6000 3 0.3 -0.3 0.3 0.8;"); c(ci, 0, pa, 0); c(r, 0, pa, 0)
+pc = add(f"#X obj {X} {Y+160} shady.pcolor;"); c(pa, 0, pc, 0)
+pr2 = add(f"#X obj {X} {Y+200} shady.prender 4;"); c(pc, 0, pr2, 0)
+sm = add(f"#X obj 20 {Y+260} shady.add 1;"); c(pr1, 0, sm, 0); c(pr2, 0, sm, 1)
+r = add(f"#X obj 240 {Y+300} r out;")
+out = add(f"#X obj 20 {Y+340} shady.out;"); c(sm, 0, out, 0); c(r, 0, out, 0)
+p = add(f"#X obj 20 {Y+560} print shady;"); c(out, 0, p, 0)
+text(150, Y+560, "<- saved <file> when a save is written", 50)
+text(420, Y+340, "<- the cloud (a trefoil knot \\, 40000 points) turning in perspective \\, with particles born on a circle drifting through it. The particles' print shows P \\, V and Life new \\, and the pcolor after them Color new with P \\, V and Life passed by reference.", 34)
+text(20, Y+610, "The particles go on while the patch is open (a new max empties them). max is how many can live at once (100000 unless given): more is more GPU work.")
+three = "#N canvas 60 40 900 1000 12;\n" + "\n".join(objs + conns) + "\n"
+
+# the sample cloud: a trefoil knot tube, coloured along its length
+import math, struct
+pts = []
+N = 40000
+for i in range(N):
+    t = 2 * math.pi * i / N * 1.0
+    u = (i * 0.61803398875) % 1.0 * 2 * math.pi
+    def knot(t):
+        return (math.sin(t) + 2 * math.sin(2 * t), math.cos(t) - 2 * math.cos(2 * t), -math.sin(3 * t))
+    a, b = knot(t), knot(t + 1e-3)
+    tg = [b[k] - a[k] for k in range(3)]; l = math.sqrt(sum(x * x for x in tg)); tg = [x / l for x in tg]
+    up = (0.0, 0.0, 1.0)
+    n1 = [tg[1] * up[2] - tg[2] * up[1], tg[2] * up[0] - tg[0] * up[2], tg[0] * up[1] - tg[1] * up[0]]
+    l = math.sqrt(sum(x * x for x in n1)) or 1.0; n1 = [x / l for x in n1]
+    n2 = [tg[1] * n1[2] - tg[2] * n1[1], tg[2] * n1[0] - tg[0] * n1[2], tg[0] * n1[1] - tg[1] * n1[0]]
+    r = 0.45
+    q = [a[k] + r * (math.cos(u) * n1[k] + math.sin(u) * n2[k]) for k in range(3)]
+    h = i / N
+    col = [int(255 * (0.5 + 0.5 * math.cos(2 * math.pi * (h + o)))) for o in (0.0, 0.33, 0.67)]
+    pts.append((q, col))
+head = f"ply\nformat binary_little_endian 1.0\nelement vertex {N}\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n".encode()
+body = b"".join(struct.pack("<fffBBB", *q, *col) for q, col in pts)
+open(os.path.join(D, "shady.pcloud-demo.ply"), "wb").write(head + body)
 
 import re
 src = open(os.path.join(D, "..", "src", "ops.rs")).read()
+overview = open(os.path.join(D, "shady.out-help.pd")).read()
 for name in re.findall(r'name: "(shady\.[a-z]+)"', src):
-    if name != "shady.out":
-        open(os.path.join(D, f"{name}-help.pd"), "w").write(open(os.path.join(D, "shady.out-help.pd")).read())
+    if name == "shady.out":
+        continue
+    pd = three if name in ("shady.particle", "shady.pcircle", "shady.pcloud", "shady.ptransform") else overview
+    open(os.path.join(D, f"{name}-help.pd"), "w").write(pd)

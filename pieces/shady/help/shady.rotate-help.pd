@@ -54,7 +54,7 @@
 #X text 20 1294 PICTURES (left column): a sine pattern \, turned \, cut out by a pentagon \, mirrored into 6 slices. All of it runs as one fragment shader - changing a number doesn't recompile it \, changing a cord does., f 118;
 #X text 20 1344 POINTS (right column): a 64 x 36 grid (P) \, moved by noise (a new P \, the grid's other attributes by reference) \, coloured by place (a new Color \, P by reference) \, drawn as dots. Dot size is in pixels at 1080 high and scales with the output., f 118;
 #X text 420 974 <- the preview (the render is full size). Other picture boxes: solid r g b \, noise scale speed \, gradient speed \, scale amount \, color r g b \, invert amount \, mix / add / mult amount (two pictures)., f 34;
-#X text 20 1404 Each [shady.out] renders about 60 times a second on its own thread (wgpu: Metal \, Vulkan or DirectX 12). Shader errors and loops are posted by [shady.out]., f 118;
+#X text 20 1404 3D: particles \, point clouds from files \, turning points and perspective are in the help of [shady.particle] and [shady.pcloud]. Each [shady.out] renders about 60 times a second on its own thread (wgpu: Metal \, Vulkan or DirectX 12). Shader errors and loops are posted by [shady.out]., f 118;
 #X connect 30 0 31 0;
 #X connect 31 0 33 0;
 #X connect 32 0 33 0;

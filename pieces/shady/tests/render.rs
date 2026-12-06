@@ -123,3 +123,84 @@ fn shader_errors_are_reported_not_fatal() {
     g.frame();
     assert!(f.lock().unwrap().err.contains("prender"), "{}", f.lock().unwrap().err);
 }
+
+/// a point cloud (spun, in perspective, solid dots) and particles from a circle, added
+#[test]
+fn particles_and_clouds() {
+    let mut g = match Gpu::new() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    // cords, refreshed every frame as the boxes' ticks do in rpd
+    let mut links: Vec<(u64, usize, Option<u64>)> = vec![];
+    fn link(l: &mut Vec<(u64, usize, Option<u64>)>, a: u64, k: usize, b: Option<u64>) {
+        graph::set_input(a, k, b);
+        l.push((a, k, b));
+    }
+    // a sphere of 20000 coloured points
+    let n = 20000;
+    let (mut p, mut c) = (vec![], vec![]);
+    for i in 0..n {
+        let z = 1.0 - 2.0 * (i as f32 + 0.5) / n as f32;
+        let a = i as f32 * 2.399963;
+        let r = (1.0 - z * z).sqrt();
+        p.push([r * a.cos() * 3.0, r * a.sin() * 3.0, z * 3.0]);
+        c.push([(128.0 + 127.0 * z) as u8, 90, (128.0 - 127.0 * z) as u8]);
+    }
+    let f = std::env::temp_dir().join("shady-sphere-test.ply");
+    shady::cloud::write_ply(&f, &p, &c).unwrap();
+    let mut cl = shady::cloud::load(&f).unwrap();
+    cl.fit();
+    let cloud = add("shady.pcloud", &[]);
+    graph::with(cloud, |n| n.cloud = Some(Arc::new((1, cl))));
+    let tf = add("shady.ptransform", &[20.0, 0.0, 0.0, 0.6, 30.0]);
+    link(&mut links, tf, 0, Some(cloud));
+    let pr1 = add("shady.prender", &[4.0, 0.4, 1.0]);
+    link(&mut links, pr1, 0, Some(tf));
+
+    let circ = add("shady.pcircle", &[200.0, 0.5]);
+    let part = add("shady.particle", &[20000.0, 2.0, 0.3, -0.2, 0.3, 0.6, 50000.0]);
+    link(&mut links, part, 0, Some(circ));
+    let pc = add("shady.pcolor", &[]);
+    link(&mut links, pc, 0, Some(part));
+    let pr2 = add("shady.prender", &[5.0]);
+    link(&mut links, pr2, 0, Some(pc));
+
+    let sum = add("shady.add", &[]);
+    link(&mut links, sum, 0, Some(pr1));
+    link(&mut links, sum, 1, Some(pr2));
+    let (o1, fr) = out(1920, 1080, sum);
+    let (o2, f8) = out(7680, 4320, sum);
+    links.push((o1, 0, Some(sum)));
+    links.push((o2, 0, Some(sum)));
+    let png = std::env::temp_dir().join("shady-particles-8k-test.png");
+    let _ = std::fs::remove_file(&png);
+    for k in 0..40 {
+        // a second of frames, then save one
+        if k == 30 {
+            f8.lock().unwrap().save = Some(png.to_string_lossy().into_owned());
+        }
+        for &(a, k, b) in &links {
+            graph::set_input(a, k, b);
+        }
+        assert!(g.frame());
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    let fr = fr.lock().unwrap();
+    assert!(fr.err.is_empty(), "{}", fr.err);
+    let lit = fr.px.iter().filter(|&&p| p != 0).count();
+    assert!(lit > fr.px.len() / 20, "mostly black: {} of {}", lit, fr.px.len());
+    eprintln!("1080p cloud + particles: {:.1} ms; 8K: {:.1} ms", fr.ms, f8.lock().unwrap().ms);
+    let info = |id| graph::with(id, |n| n.info.clone()).unwrap();
+    assert_eq!(info(part), "50000 points: Life new, P new, V new");
+    assert_eq!(info(pc), "50000 points: Color new, Life (r), P (r), V (r)");
+    assert_eq!(info(cloud), "20000 points: Color new, P new");
+    assert_eq!(info(tf), "20000 points: Color (r), P new");
+    for _ in 0..200 {
+        if f8.lock().unwrap().saved.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(f8.lock().unwrap().saved.take().expect("no save").is_ok());
+}

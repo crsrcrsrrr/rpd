@@ -49,15 +49,18 @@ pub struct Node {
     /// [shady.out]: the box's width (the preview is made that wide)
     pub view: u32,
     pub frame: Option<Arc<Mutex<Frame>>>,
+    /// [shady.pcloud]: the loaded cloud, numbered so the GPU knows when it changes
+    pub cloud: Option<Arc<(u64, crate::cloud::Cloud)>>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Snap {
     pub op: usize,
     pub params: Vec<f32>,
     pub inputs: Vec<Option<u64>>,
     pub size: (u32, u32),
     pub view: u32,
+    pub cloud: Option<Arc<(u64, crate::cloud::Cloud)>>,
 }
 
 fn reg() -> MutexGuard<'static, HashMap<u64, Node>> {
@@ -70,7 +73,7 @@ pub fn add(op: usize, params: Vec<f32>) -> u64 {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let o = &OPS[op];
     let frame = (o.fam == Fam::Out).then(|| Arc::new(Mutex::new(Frame::default())));
-    reg().insert(id, Node { op, params, inputs: vec![None; o.handles], info: String::new(), size: (1920, 1080), view: 320, frame });
+    reg().insert(id, Node { op, params, inputs: vec![None; o.handles], info: String::new(), size: (1920, 1080), view: 320, frame, cloud: None });
     id
 }
 
@@ -105,7 +108,7 @@ pub fn snapshot() -> HashMap<u64, Snap> {
         .iter()
         .map(|(&id, n)| {
             let inputs = n.inputs.iter().map(|i| i.filter(|(_, t)| now.duration_since(*t) < STALE).map(|(s, _)| s)).collect();
-            (id, Snap { op: n.op, params: n.params.clone(), inputs, size: n.size, view: n.view })
+            (id, Snap { op: n.op, params: n.params.clone(), inputs, size: n.size, view: n.view, cloud: n.cloud.clone() })
         })
         .collect()
 }
@@ -234,7 +237,7 @@ mod tests {
     use crate::ops::find;
 
     fn node(op: &str, params: &[f32], inputs: &[Option<u64>]) -> Snap {
-        Snap { op: find(op).unwrap(), params: params.to_vec(), inputs: inputs.to_vec(), size: (64, 36), view: 64 }
+        Snap { op: find(op).unwrap(), params: params.to_vec(), inputs: inputs.to_vec(), size: (64, 36), view: 64, cloud: None }
     }
 
     pub fn sample() -> HashMap<u64, Snap> {

@@ -4,6 +4,7 @@
 //! [shady.prender].  Cords between shady boxes carry `shady <id>`; numbers into the other
 //! inlets (or `name value`) set the parameters.
 
+pub mod cloud;
 pub mod gpu;
 pub mod graph;
 pub mod ops;
@@ -78,7 +79,8 @@ fn common(id: u64, opi: usize, inlet: usize, sel: &str, args: &[Atom], o: &mut O
     if sel == "print" {
         let (params, info) = graph::with(id, |n| (n.params.clone(), n.info.clone())).unwrap_or_default();
         let ps: Vec<String> = op.params.iter().zip(&params).map(|((n, _), v)| format!("{} {}", n, v)).collect();
-        o.post(&format!("[{}] {}{}{}", op.name, ps.join(", "), if info.is_empty() { "" } else { "; " }, info));
+        let all: Vec<String> = [ps.join(", "), info].into_iter().filter(|s| !s.is_empty()).collect();
+        o.post(&format!("[{}] {}", op.name, all.join("; ")));
         return;
     }
     // "name value"
@@ -277,6 +279,99 @@ impl Piece for ShadyOut {
     }
 }
 
+const CLOUD: usize = op("shady.pcloud");
+
+/// [shady.pcloud file]: a point cloud from a file, loaded in the background.
+pub struct ShadyCloud {
+    id: u64,
+    beat: Instant,
+    dir: PathBuf,
+    /// what the last load came to, to post
+    done: Arc<Mutex<Option<Result<String, String>>>>,
+}
+
+impl Drop for ShadyCloud {
+    fn drop(&mut self) {
+        graph::remove(self.id);
+    }
+}
+
+impl ShadyCloud {
+    fn open(&self, name: &str) {
+        let p = PathBuf::from(name);
+        let p = if p.is_absolute() { p } else { self.dir.join(p) };
+        let (id, done) = (self.id, self.done.clone());
+        std::thread::spawn(move || {
+            static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let r = cloud::load(&p).map(|mut c| {
+                let all = c.p.len();
+                c.thin(graph::MAX_POINTS as usize);
+                c.fit();
+                let n = c.p.len();
+                let colour = if c.c.is_some() { "with colours" } else { "no colours" };
+                graph::with(id, |nd| nd.cloud = Some(Arc::new((SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed), c))));
+                if n < all {
+                    format!("{} points of {} ({}), from {}", n, all, colour, p.display())
+                } else {
+                    format!("{} points ({}), from {}", n, colour, p.display())
+                }
+            });
+            *done.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.map_err(|e| format!("{}: {}", p.display(), e)));
+        });
+    }
+}
+
+impl Piece for ShadyCloud {
+    const NAME: &'static str = "shady.pcloud";
+    const CATEGORY: &'static str = "multimedia";
+    const ABOUT: &'static str = OPS[CLOUD].about;
+
+    fn new(args: &[Atom], cx: &NewCtx) -> Result<Self, String> {
+        let c = ShadyCloud { id: graph::add(CLOUD, vec![]), beat: Instant::now() - graph::BEAT, dir: cx.dir.clone(), done: Default::default() };
+        let name = args.iter().filter_map(Atom::s).collect::<Vec<_>>().join(" ");
+        if !name.is_empty() {
+            c.open(&name);
+        }
+        Ok(c)
+    }
+
+    fn shape(&self) -> Shape {
+        Shape { inlets: 1, outlets: 1, sig_in: 0, sig_out: 0, tick: 1 }
+    }
+
+    fn msg(&mut self, inlet: usize, sel: &str, args: &[Atom], o: &mut Out) {
+        match sel {
+            "open" => {
+                let name = args.iter().filter_map(Atom::s).collect::<Vec<_>>().join(" ");
+                if name.is_empty() {
+                    o.error("[shady.pcloud]: open <file> (PLY, OBJ, XYZ, PTS, CSV)");
+                } else {
+                    self.open(&name);
+                }
+            }
+            "clear" => {
+                graph::with(self.id, |n| n.cloud = None);
+            }
+            "print" | "shady" => common(self.id, CLOUD, inlet, sel, args, o),
+            "bang" => {}
+            _ => o.error(&format!("[shady.pcloud]: no method for '{}' (takes: open file, clear, print)", sel)),
+        }
+    }
+
+    fn tick(&mut self, o: &mut Out) {
+        if let Some(r) = self.done.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            match r {
+                Ok(s) => o.post(&format!("[shady.pcloud]: {}", s)),
+                Err(e) => o.error(&format!("[shady.pcloud]: can't load {}", e)),
+            }
+        }
+        if self.beat.elapsed() >= graph::BEAT {
+            self.beat = Instant::now();
+            o.send(0, "shady", &[Atom::F(self.id as f32)]);
+        }
+    }
+}
+
 macro_rules! defs {
     ($($t:ident = $n:literal),* $(,)?) => {
         $(
@@ -306,10 +401,13 @@ defs!(
     Pgrid = "shady.pgrid",
     Pnoise = "shady.pnoise",
     Pcolor = "shady.pcolor",
+    Pcircle = "shady.pcircle",
+    Particle = "shady.particle",
+    Ptransform = "shady.ptransform",
 );
 
 // every class in OPS has a box type above: keep the two in step
-const _: () = assert!(OPS.len() == 18);
+const _: () = assert!(OPS.len() == 22);
 const _: () = assert!(matches!(OPS[OUT].fam, Fam::Out));
 
 export!(
@@ -331,4 +429,8 @@ export!(
     Shady<Pgrid>,
     Shady<Pnoise>,
     Shady<Pcolor>,
+    Shady<Pcircle>,
+    Shady<Particle>,
+    Shady<Ptransform>,
+    ShadyCloud,
 );
