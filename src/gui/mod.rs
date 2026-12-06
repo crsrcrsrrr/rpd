@@ -528,7 +528,7 @@ pub struct Gui {
     gauges: gauges::Gauges,
     /// route cords around boxes (Ctrl+J)
     routing: bool,
-    /// the pieces (extension) manager is open: PCS in the top bar
+    /// the pieces (extension) manager is open: PCS+ in the top bar
     pub pieces: bool,
     /// the pieces manager's state
     pcs: pieces::Pieces,
@@ -562,6 +562,9 @@ pub struct Gui {
     hover: Option<hover::Hover>,
     /// (layout key, path of each cord) for the shown canvas
     routes: std::cell::RefCell<(u64, std::rc::Rc<Vec<Vec<(i32, i32)>>>)>,
+    /// routed cords by what they depend on (their ends and the boxes near them): a cord is
+    /// routed again only when one of those moved
+    route_cache: std::cell::RefCell<HashMap<u64, Vec<(i32, i32)>>>,
 }
 
 /// Test hook: RPD_GUI_SCRIPT=<file> drives the editor from a list of commands
@@ -889,6 +892,7 @@ impl Gui {
             io_request: None,
             hover: None,
             routes: std::cell::RefCell::new((0, std::rc::Rc::new(vec![]))),
+            route_cache: std::cell::RefCell::new(HashMap::new()),
             script: std::env::var("RPD_GUI_SCRIPT").ok().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| Script {
                 lines: t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect(),
                 pos: 0,
@@ -1087,6 +1091,33 @@ impl Gui {
 
     /// Move the selection by a pointer movement of (dx, dy).  With the grid on, the anchor box
     /// lands on grid points and the others keep their places relative to it.
+    /// Boxes never sit on top of each other: if one of `moved` overlaps another box (or comes
+    /// closer than a few pixels), the group moves together, keeping its layout, to the nearest
+    /// place where none does (on the grid's steps).
+    fn unoverlap(&mut self, e: &Engine, moved: &[usize]) {
+        const GAP: i32 = 4;
+        let c = self.cv();
+        let rect = |i: usize| self.geo(c, i, e).map(|g| (g.x, g.y, g.x + g.w, g.y + g.h));
+        let mine: Vec<(i32, i32, i32, i32)> = moved.iter().filter(|&&i| i < c.boxes.len()).filter_map(|&i| rect(i)).collect();
+        let others: Vec<(i32, i32, i32, i32)> = (0..c.boxes.len()).filter(|i| !moved.contains(i)).filter_map(rect).collect();
+        let hit = |d: (i32, i32)| mine.iter().any(|m| others.iter().any(|o| m.0 + d.0 < o.2 + GAP && o.0 < m.2 + d.0 + GAP && m.1 + d.1 < o.3 + GAP && o.1 < m.3 + d.1 + GAP));
+        if mine.is_empty() || !hit((0, 0)) {
+            return;
+        }
+        // the nearest free offset, up to 60 grid steps away
+        let mut cands: Vec<(i32, i32)> = (-60..=60).flat_map(|x| (-60..=60).map(move |y| (x, y))).filter(|&d| d != (0, 0)).collect();
+        cands.sort_by_key(|&(x, y)| (x * x + y * y, y.abs(), x));
+        let Some((dx, dy)) = cands.into_iter().map(|(x, y)| (x * GRID, y * GRID)).find(|&d| !hit(d)) else { return };
+        let c = cvm(&mut self.docs, self.cur);
+        for &i in moved {
+            if let Some(b) = c.boxes.get_mut(i) {
+                b.x += dx;
+                b.y += dy;
+            }
+        }
+        self.docs[self.cur].dirty = true;
+    }
+
     fn move_sel(&mut self, dx: i32, dy: i32) {
         let (dx, dy) = match (self.grid, self.snap_anchor) {
             (true, Some((a, raw))) if a < self.cv().boxes.len() => {
@@ -1653,21 +1684,99 @@ impl Gui {
             }
         }
         let rects: Vec<Option<route::Rect>> = geos.iter().zip(&wired).map(|(g, &w)| g.as_ref().filter(|_| w).map(|g| (g.x, g.y, g.x + g.w, g.y + g.h))).collect();
-        let paths: Vec<Vec<(i32, i32)>> = c
+        // boxes by grid cell, to find the ones near a cord quickly
+        const CELL: i32 = 200;
+        let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        for (i, r) in rects.iter().enumerate() {
+            if let Some(r) = r {
+                for cx in r.0.div_euclid(CELL)..=r.2.div_euclid(CELL) {
+                    for cy in r.1.div_euclid(CELL)..=r.3.div_euclid(CELL) {
+                        grid.entry((cx, cy)).or_default().push(i);
+                    }
+                }
+            }
+        }
+        // each cord: its ends, its own boxes and the other boxes near it, plus a key over them
+        struct Job {
+            a: (i32, i32),
+            b: (i32, i32),
+            obstacles: Vec<route::Rect>,
+            own: Vec<route::Rect>,
+            key: u64,
+        }
+        let jobs: Vec<Option<Job>> = c
             .conns
             .iter()
             .map(|&cn| {
-                let (Some(Some(ga)), Some(Some(gb))) = (geos.get(cn.0), geos.get(cn.2)) else { return vec![] };
+                let (Some(Some(ga)), Some(Some(gb))) = (geos.get(cn.0), geos.get(cn.2)) else { return None };
                 let a = (ga.io_x(cn.1, ga.nout) + IOW / 2, ga.y + ga.h);
                 let b = (gb.io_x(cn.3, gb.nin) + IOW / 2, gb.y);
                 if !self.routing {
-                    return vec![a, b];
+                    return Some(Job { a, b, obstacles: vec![], own: vec![], key: 0 });
                 }
-                let obstacles: Vec<route::Rect> = rects.iter().enumerate().filter(|(i, _)| *i != cn.0 && *i != cn.2).filter_map(|(_, r)| *r).collect();
+                // (route() looks no further than 200 px past the cord's ends)
+                let span = (a.0.min(b.0) - 220, a.1.min(b.1) - 220, a.0.max(b.0) + 220, a.1.max(b.1) + 220);
+                let mut ids: Vec<usize> = vec![];
+                for cx in span.0.div_euclid(CELL)..=span.2.div_euclid(CELL) {
+                    for cy in span.1.div_euclid(CELL)..=span.3.div_euclid(CELL) {
+                        if let Some(v) = grid.get(&(cx, cy)) {
+                            ids.extend(v.iter().copied());
+                        }
+                    }
+                }
+                ids.sort_unstable();
+                ids.dedup();
+                let obstacles: Vec<route::Rect> = ids
+                    .into_iter()
+                    .filter(|&i| i != cn.0 && i != cn.2)
+                    .filter_map(|i| rects[i])
+                    .filter(|r| r.2 > span.0 && r.0 < span.2 && r.3 > span.1 && r.1 < span.3)
+                    .collect();
                 let own: Vec<route::Rect> = [cn.0, cn.2].iter().filter_map(|&i| rects.get(i).copied().flatten()).collect();
-                route::route(a, b, &obstacles, &own)
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (a, b, &obstacles, &own).hash(&mut h);
+                Some(Job { a, b, obstacles, own, key: h.finish() })
             })
             .collect();
+        let mut cache = self.route_cache.borrow_mut();
+        // the cords not routed before (or whose surroundings changed), routed on all cores
+        let todo: Vec<usize> = (0..jobs.len()).filter(|&k| jobs[k].as_ref().is_some_and(|j| self.routing && !cache.contains_key(&j.key))).collect();
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16);
+        let fresh: Vec<(u64, Vec<(i32, i32)>)> = if todo.len() < 8 || threads < 2 {
+            todo.iter().map(|&k| { let j = jobs[k].as_ref().unwrap(); (j.key, route::route(j.a, j.b, &j.obstacles, &j.own)) }).collect()
+        } else {
+            // dealt out in turn: neighbouring cords (often all hard or all easy) spread out
+            std::thread::scope(|sc| {
+                let hs: Vec<_> = (0..threads)
+                    .map(|n| {
+                        let (jobs, todo) = (&jobs, &todo);
+                        sc.spawn(move || todo.iter().skip(n).step_by(threads).map(|&k| { let j = jobs[k].as_ref().unwrap(); (j.key, route::route(j.a, j.b, &j.obstacles, &j.own)) }).collect::<Vec<_>>())
+                    })
+                    .collect();
+                hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+            })
+        };
+        cache.extend(fresh);
+        let paths: Vec<Vec<(i32, i32)>> = jobs
+            .iter()
+            .map(|j| match j {
+                None => vec![],
+                Some(j) if !self.routing => vec![j.a, j.b],
+                Some(j) => cache.get(&j.key).cloned().unwrap_or_else(|| vec![j.a, j.b]),
+            })
+            .collect();
+        // keep only what this patch uses now, so the cache doesn't grow while boxes move
+        let used: std::collections::HashSet<u64> = jobs.iter().flatten().map(|j| j.key).collect();
+        if cache.len() > 4 * used.len() + 64 {
+            cache.retain(|k, _| used.contains(k));
+        }
+        drop(cache);
+        let mut paths = paths;
+        if self.routing {
+            // parallel runs side by side, not on top of each other
+            let src: Vec<(usize, usize)> = c.conns.iter().map(|cn| (cn.0, cn.1)).collect();
+            route::separate(&mut paths, &src);
+        }
         let paths = std::rc::Rc::new(paths);
         *self.routes.borrow_mut() = (key, paths.clone());
         paths
@@ -2457,7 +2566,7 @@ impl Gui {
     }
 
     fn down(&mut self, e: &mut Engine, m: (i32, i32), clicks: u8, ctrl: bool) {
-        // the pieces manager (the top bar stays usable: PCS closes it too)
+        // the pieces manager (the top bar stays usable: PCS+ closes it too)
         if self.pieces && m.1 >= self.top() {
             self.pcs_click(m);
             return;
@@ -2863,6 +2972,9 @@ impl Gui {
                         self.insert_on_cord(e, b, cn);
                     }
                 }
+                // not dropped on top of another box
+                let sel = self.sel.clone();
+                self.unoverlap(e, &sel);
                 // as in Pd (canvas_mouseup): after a click or a move, a box selected on its
                 // own has its text activated, all of it selected (typing replaces it)
                 if let &[i] = self.sel.as_slice() {
@@ -3192,12 +3304,16 @@ impl Gui {
                 }
             }
             self.touched(e);
+            // its text may have made it wider: not over its neighbours
+            self.unoverlap(e, &[i]);
             let c = cvm(&mut self.docs, self.cur);
             if !was_sub && c.boxes[i].kind == Kind::Sub {
                 // a new [pd] opens, as in Pd
                 self.docs[self.cur].view.push(i);
                 self.reset_view_state();
             }
+        } else {
+            self.unoverlap(e, &[i]);
         }
         self.autopatch = None;
         self.insert_into = None;
@@ -3676,6 +3792,8 @@ impl Gui {
 
     fn paste_text(&mut self, e: &mut Engine, t: &str) {
         let new = cvm(&mut self.docs, self.cur).paste(e, t, 10, 10);
+        // a pasted / duplicated group goes beside what is there, not on top
+        self.unoverlap(e, &new);
         self.sel = new;
         self.sel_conn = None;
         self.touched(e);
@@ -4155,6 +4273,19 @@ impl Gui {
                                 self.fb.line_alpha(tx(s[0].0) as f32, ty(s[0].1) as f32, tx(s[1].0) as f32, ty(s[1].1) as f32, FG, 5.0 * z as f32, 0.45 * a);
                             }
                         }
+                    }
+                }
+                // the cord under the pointer: a glow round it
+                if self.cord_hover.as_ref().is_some_and(|h| h.conn == k && h.view == d.view) {
+                    for s in path.windows(2) {
+                        self.fb.line_alpha(tx(s[0].0) as f32, ty(s[0].1) as f32, tx(s[1].0) as f32, ty(s[1].1) as f32, FG, w + 6.0 * z as f32, 0.35);
+                    }
+                }
+                // a black mask under the cord: where it crosses a cord drawn before it, it
+                // passes over with a gap each side (not at its ends, where cords fan out)
+                if path.len() > 3 {
+                    for s in path[1..path.len() - 1].windows(2) {
+                        self.fb.line(tx(s[0].0) as f32, ty(s[0].1) as f32, tx(s[1].0) as f32, ty(s[1].1) as f32, BG, w + 4.0 * z as f32);
                     }
                 }
                 for s in path.windows(2) {
@@ -4983,10 +5114,10 @@ impl Gui {
         let mut x = zx - BAR_GAP;
         let mut v = vec![];
         let items = [
-            ("PCS", self.pieces, BarBtn::Pieces),
+            ("PCS+", self.pieces, BarBtn::Pieces),
             ("SPLIT", self.split, BarBtn::Split),
-            ("MAP", self.minimap, BarBtn::Map),
             ("SCOPE", self.scope, BarBtn::Scope),
+            ("MAP", self.minimap, BarBtn::Map),
             ("CTRL", self.ctl.on, BarBtn::Ctl),
             ("HIST", self.hist, BarBtn::Hist),
             ("I/O", self.io.open, BarBtn::Io),

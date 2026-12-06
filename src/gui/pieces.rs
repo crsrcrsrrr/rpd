@@ -1,4 +1,4 @@
-//! The pieces manager (PCS in the top bar): a window in the middle of the screen listing
+//! The pieces manager (PCS+ in the top bar): a window in the middle of the screen listing
 //! pieces by category (audio, abstraction, system, multimedia, development, electronics,
 //! etc).  Each row: a square thumbnail, the name, a short description, and + to install a
 //! catalog piece or - to remove an installed one (click - twice).  Dropping a .rpdp or
@@ -247,6 +247,37 @@ impl Gui {
         self.pcs.job.as_ref().map(|j| (j.progress.lock().unwrap().0 * 1000.0) as u32 + j.done() as u32).unwrap_or(0) + fetched
     }
 
+    /// The full description of the row under the pointer, word-wrapped in a box beside it
+    /// (kept inside the manager's window).
+    fn pcs_tip(&mut self, name: &str, about: &str, area: (i32, i32, i32, i32)) {
+        let (ax, ay, aw, ah) = area;
+        let cols = ((aw - 2 * PAD - 16) / CW).clamp(10, 60) as usize;
+        let mut lines = vec![name.to_string()];
+        let mut cur = String::new();
+        for word in about.split_whitespace() {
+            if !cur.is_empty() && cur.chars().count() + 1 + word.chars().count() > cols {
+                lines.push(std::mem::take(&mut cur));
+            }
+            if !cur.is_empty() {
+                cur.push(' ');
+            }
+            cur.push_str(word);
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+        let w = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as i32 * CW + 16;
+        let h = lines.len() as i32 * LH + 12;
+        let (mx, my) = self.mouse;
+        let tx = (mx + 14).min(ax + aw - w - 4).max(ax + 4);
+        let ty = if my + 18 + h <= ay + ah - 4 { my + 18 } else { (my - h - 8).max(ay + 4) };
+        self.fb.fill(tx, ty, w, h, rgb(30, 30, 30));
+        self.fb.rect(tx, ty, w, h, DIM, 1);
+        for (k, l) in lines.iter().enumerate() {
+            self.font.text(&mut self.fb, tx + 8, ty + 6 + k as i32 * LH, l, if k == 0 { FG } else { DIM }, 1);
+        }
+    }
+
     fn pcs_thumb(&mut self, en: &Entry, x: i32, y: i32) {
         let s = THUMB;
         self.fb.fill(x, y, s, s, rgb(28, 28, 28));
@@ -278,7 +309,7 @@ impl Gui {
         self.fb.fill_alpha(0, self.top(), w, h - self.top(), rgb(0, 0, 0), 0.6);
         self.fb.fill(x, y, bw, bh, rgb(16, 16, 16));
         self.fb.rect(x, y, bw, bh, DIM, 1);
-        self.font.text(&mut self.fb, x + PAD, y + PAD, "PIECES", FG, 1);
+        self.font.text(&mut self.fb, x + PAD, y + PAD, "Pieces - rpd extensions", FG, 1);
         self.font.text(&mut self.fb, x + bw - 2 * CW - PAD, y + PAD, "x", FG, 1);
         let dest = crate::piece::install_dir().map(|d| d.display().to_string()).unwrap_or_default();
         let server = match &self.pcs.fetch {
@@ -299,6 +330,8 @@ impl Gui {
             self.font.text(&mut self.fb, lx, ly + 4, "no pieces yet", DIM, 1);
         }
         let hot = self.mouse;
+        // the row under the pointer: its full description, shown after the list
+        let mut tip: Option<(String, String)> = None;
         for (ry, r) in &layout {
             let yy = ly + ry - self.pcs.scroll;
             if yy + ROW < ly || yy > ly + lh {
@@ -322,10 +355,14 @@ impl Gui {
                         None => format!("{} (in the catalog)", en.about),
                     };
                     let max = ((lw - THUMB - 10 - 10 * CW) / CW).max(4) as usize;
+                    let b = self.pcs_button(*ry);
+                    let over_row = Self::in_rect(hot, (lx, yy.max(ly), lw, (yy + ROW).min(ly + lh) - yy.max(ly))) && !Self::in_rect(hot, b);
+                    if over_row && !about.is_empty() {
+                        tip = Some((en.name.clone(), about.clone()));
+                    }
                     let about: String = if about.chars().count() > max { about.chars().take(max - 1).chain(Some('…')).collect() } else { about };
                     self.font.text(&mut self.fb, tx, yy + 4 + LH + 2, &about, DIM, 1);
                     // + / -
-                    let b = self.pcs_button(*ry);
                     let confirm = self.pcs.confirm.as_ref() == Some(&en.path);
                     let label = if !en.installed { "+" } else if confirm { "remove?" } else { "-" };
                     let on = Self::in_rect(hot, b);
@@ -341,6 +378,9 @@ impl Gui {
         }
         self.pcs.list = Some(rows);
         self.fb.no_clip();
+        if let Some((name, about)) = tip {
+            self.pcs_tip(&name, &about, (x, y, bw, bh));
+        }
 
         // progress bar and report
         let py = ly + lh + 8;

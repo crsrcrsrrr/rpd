@@ -255,6 +255,22 @@ pub(super) struct Cal {
     pub hits: Vec<((i32, i32, i32, i32), u32)>,
     pub prev: (i32, i32, i32, i32),
     pub next: (i32, i32, i32, i32),
+    /// the note's "todo" and "bullet" buttons
+    pub todo_btn: (i32, i32, i32, i32),
+    pub bullet_btn: (i32, i32, i32, i32),
+    /// the note's checkboxes: (rect, line of the note)
+    pub checks: Vec<((i32, i32, i32, i32), usize)>,
+}
+
+/// A note line's list marker: (marker, rest).  "[ ] " / "[x] " are todos, "- " bullets.
+fn list_item(line: &str) -> Option<(&'static str, &str)> {
+    if let Some(r) = line.strip_prefix("[ ] ") {
+        Some(("[ ] ", r))
+    } else if let Some(r) = line.strip_prefix("[x] ") {
+        Some(("[x] ", r))
+    } else {
+        line.strip_prefix("- ").map(|r| ("- ", r))
+    }
 }
 
 fn key(y: i32, m: u32, d: u32) -> String {
@@ -306,6 +322,7 @@ fn save_notes(m: &BTreeMap<String, String>, path: Option<PathBuf>) {
 
 const CELL_W: i32 = 4 * CW + 6;
 const CELL_H: i32 = LH + 6;
+/// the note box's least height in lines (it grows to fill the window below the month)
 const NOTE_ROWS: i32 = 5;
 
 impl Gui {
@@ -455,10 +472,14 @@ impl Gui {
         let t = now();
         let (y, mo) = (self.cal.year, self.cal.month);
         let w = 7 * CELL_W + 16;
-        let note_h = NOTE_ROWS * LH + 12;
-        let h = 8 + LH + 10 + LH + 8 + LH + 4 + 6 * CELL_H + 8 + LH + 4 + note_h + 8;
-        let x = (self.fb.w - w - 4).max(4);
         let y0 = self.top() + 2;
+        // the note fills the window's height below the month
+        let fixed = 8 + LH + 10 + LH + 8 + LH + 4 + 6 * CELL_H + 8 + LH + 4 + 8;
+        let room = self.fb.h - 6 - y0 - fixed;
+        let note_rows = ((room - 12) / LH).max(NOTE_ROWS);
+        let note_h = note_rows * LH + 12;
+        let h = fixed + note_h;
+        let x = (self.fb.w - w - 4).max(4);
         self.cal.rect = (x, y0, w, h);
         self.fb.fill(x, y0, w, h, rgb(14, 14, 14));
         self.fb.rect(x, y0, w, h, BAR_LINE, 1);
@@ -535,39 +556,102 @@ impl Gui {
         yy += 6 * CELL_H + 8;
         // the picked day's note
         let (sy, sm, sd) = self.cal.sel;
-        let label = format!("{} {} {} {}  ·  {} note", DAYS[weekday(sy, sm, sd) as usize], sd, &MONTHS[(sm - 1) as usize][..3], sy, if self.cal.patch_scope { "patch" } else { "global" });
+        // (the GLOBAL / PATCH tabs say whose note it is; the list buttons share this row)
+        let label = format!("{} {} {} {}", DAYS[weekday(sy, sm, sd) as usize], sd, &MONTHS[(sm - 1) as usize][..3], sy);
         self.font.text(&mut self.fb, x + 8, yy, &label, DIM, 1);
-        yy += LH + 4;
+        // list makers: a todo item, a bullet
+        let bw = 9 * CW;
+        let tb = (x + w - 8 - 2 * bw - 6, yy - 2, bw, LH + 4);
+        let bb = (x + w - 8 - bw, yy - 2, bw, LH + 4);
+        self.cal.todo_btn = tb;
+        self.cal.bullet_btn = bb;
+        for (k, (r, l)) in [(tb, "  todo"), (bb, "• bullet")].into_iter().enumerate() {
+            let on = Self::in_rect(self.mouse, r);
+            if on {
+                self.fb.fill(r.0, r.1, r.2, r.3, SEL);
+            } else {
+                self.fb.rect(r.0, r.1, r.2, r.3, BAR_LINE, 1);
+            }
+            let col = if on { BADGE_TEXT } else { DIM };
+            let lw = l.chars().count() as i32 * CW;
+            let lx = r.0 + (r.2 - lw) / 2;
+            self.font.text(&mut self.fb, lx, r.1 + 2, l, col, 1);
+            if k == 0 {
+                // a drawn tick box (not every font has the glyph)
+                let s = LH - 8;
+                self.fb.rect(lx, r.1 + 2 + (LH - s) / 2, s, s, col, 1);
+            }
+        }
+        yy += LH + 6;
         self.fb.rect(x + 8, yy, w - 16, note_h, BAR_LINE, 1);
         let text = self.cal_cur().get(&key(sy, sm, sd)).cloned().unwrap_or_default();
-        let cols = ((w - 28) / CW).max(1) as usize;
-        // wrap to the box, show the last lines (the cursor is at the end)
-        let mut lines: Vec<String> = vec![];
-        for para in text.split('\n') {
-            let ch: Vec<char> = para.chars().collect();
+        let cols = ((w - 28) / CW).max(4) as usize;
+        // wrap to the box: (source line, marker on this row, indent, text)
+        let mut rows_v: Vec<(usize, Option<&'static str>, usize, String)> = vec![];
+        for (li, para) in text.split('\n').enumerate() {
+            let (mark, body) = match list_item(para) {
+                Some((m, r)) => (Some(m), r),
+                None => (None, para),
+            };
+            let indent = if mark.is_some() { 3 } else { 0 };
+            let ch: Vec<char> = body.chars().collect();
+            let width = cols.saturating_sub(indent).max(1);
             if ch.is_empty() {
-                lines.push(String::new());
+                rows_v.push((li, mark, indent, String::new()));
             }
-            for c in ch.chunks(cols) {
-                lines.push(c.iter().collect());
+            for (k, c) in ch.chunks(width).enumerate() {
+                rows_v.push((li, if k == 0 { mark } else { None }, indent, c.iter().collect()));
             }
         }
-        if text.ends_with('\n') || text.is_empty() {
-            // (split already gave the empty last line)
-        }
-        let rows = NOTE_ROWS as usize;
-        let skip = lines.len().saturating_sub(rows);
-        for (k, l) in lines.iter().skip(skip).enumerate() {
-            self.font.text(&mut self.fb, x + 14, yy + 6 + k as i32 * LH, l, FG, 1);
+        let rows = note_rows as usize;
+        // show the end (where typing goes) when it's longer than the box
+        let skip = rows_v.len().saturating_sub(rows);
+        self.cal.checks.clear();
+        for (k, (li, mark, indent, l)) in rows_v.iter().skip(skip).enumerate() {
+            let ry = yy + 6 + k as i32 * LH;
+            let tx = x + 14 + *indent as i32 * CW;
+            let done = text.split('\n').nth(*li).is_some_and(|p| p.starts_with("[x] "));
+            match mark {
+                Some("[ ] ") | Some("[x] ") => {
+                    let s = LH - 6;
+                    let (bx, by) = (x + 14, ry + 3);
+                    self.fb.rect(bx, by, s, s, if done { DIM } else { FG }, 1);
+                    if done {
+                        self.fb.line(bx as f32 + 2.0, by as f32 + s as f32 / 2.0, bx as f32 + s as f32 / 2.5, by as f32 + s as f32 - 2.0, DIM, 1.5);
+                        self.fb.line(bx as f32 + s as f32 / 2.5, by as f32 + s as f32 - 2.0, bx as f32 + s as f32 - 2.0, by as f32 + 2.0, DIM, 1.5);
+                    }
+                    self.cal.checks.push(((bx - 2, by - 2, s + 4, s + 4), *li));
+                }
+                Some(_) => self.font.text(&mut self.fb, x + 14 + CW / 2, ry, "•", FG, 1),
+                None => {}
+            }
+            self.font.text(&mut self.fb, tx, ry, l, if done { DIM } else { FG }, 1);
         }
         if text.is_empty() {
             self.font.text(&mut self.fb, x + 14, yy + 6, "type a note for this day", DIM, 1);
         }
         // cursor after the last character
-        let last = lines.last().cloned().unwrap_or_default();
-        let row = (lines.len().max(1) - 1 - skip) as i32;
-        let cx = x + 14 + if text.is_empty() { 0 } else { last.chars().count() as i32 * CW };
-        self.fb.fill(cx, yy + 6 + row * LH + 1, 2, LH - 2, SEL);
+        if let Some((_, _, indent, last)) = rows_v.last() {
+            let row = (rows_v.len() - 1 - skip) as i32;
+            let cx = x + 14 + (*indent + if text.is_empty() { 0 } else { last.chars().count() }) as i32 * CW;
+            self.fb.fill(cx, yy + 6 + row * LH + 1, 2, LH - 2, SEL);
+        }
+    }
+
+    /// Start a list item (todo or bullet) on a new line of the picked day's note.
+    fn cal_list(&mut self, mark: &str) {
+        let (y, m, d) = self.cal.sel;
+        let t = self.cal_cur().entry(key(y, m, d)).or_default();
+        let line_start = t.rsplit('\n').next().unwrap_or("");
+        if list_item(line_start).is_some_and(|(_, r)| r.is_empty()) {
+            // an empty item: change its kind
+            let cut = t.len() - line_start.len();
+            t.truncate(cut);
+        } else if !t.is_empty() {
+            t.push('\n');
+        }
+        t.push_str(mark);
+        self.cal_save();
     }
 
     /// A click while the calendar is open.  true if it was taken (inside, or a click
@@ -594,6 +678,32 @@ impl Gui {
             self.cal_step(1);
         } else if let Some(&(_, d)) = self.cal.hits.iter().find(|(r, _)| Self::in_rect(m, *r)) {
             self.cal.sel = (self.cal.year, self.cal.month, d);
+        } else if Self::in_rect(m, self.cal.todo_btn) {
+            self.cal_list("[ ] ");
+        } else if Self::in_rect(m, self.cal.bullet_btn) {
+            self.cal_list("- ");
+        } else if let Some(&(_, li)) = self.cal.checks.iter().find(|(r, _)| Self::in_rect(m, *r)) {
+            // tick / untick a todo
+            let (y, mo, d) = self.cal.sel;
+            if let Some(t) = self.cal_cur().get_mut(&key(y, mo, d)) {
+                let lines: Vec<String> = t
+                    .split('\n')
+                    .enumerate()
+                    .map(|(k, l)| {
+                        if k != li {
+                            l.to_string()
+                        } else if let Some(r) = l.strip_prefix("[ ] ") {
+                            format!("[x] {}", r)
+                        } else if let Some(r) = l.strip_prefix("[x] ") {
+                            format!("[ ] {}", r)
+                        } else {
+                            l.to_string()
+                        }
+                    })
+                    .collect();
+                *t = lines.join("\n");
+            }
+            self.cal_save();
         }
         self.dirty = true;
         true
@@ -609,7 +719,16 @@ impl Gui {
             return false;
         }
         let (y, m, d) = self.cal.sel;
-        self.cal_cur().entry(key(y, m, d)).or_default().push_str(s);
+        let t = self.cal_cur().entry(key(y, m, d)).or_default();
+        t.push_str(s);
+        // "[]" typed at the start of a line becomes a tick box
+        let line = t.rsplit('\n').next().unwrap_or("").to_string();
+        if let Some(rest) = line.strip_prefix("[]") {
+            let cut = t.len() - line.len();
+            t.truncate(cut);
+            t.push_str("[ ] ");
+            t.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+        }
         self.cal_save();
         self.dirty = true;
         true
@@ -629,7 +748,21 @@ impl Gui {
                 }
             }
             Keycode::Return | Keycode::KpEnter => {
-                self.cal_cur().entry(k_).or_default().push('\n');
+                let t = self.cal_cur().entry(k_).or_default();
+                let last = t.rsplit('\n').next().unwrap_or("").to_string();
+                match list_item(&last) {
+                    // Return on an empty item ends the list
+                    Some((_, r)) if r.is_empty() => {
+                        let cut = t.len() - last.len();
+                        t.truncate(cut);
+                    }
+                    // the next item of the same kind (a new todo starts unticked)
+                    Some((mk, _)) => {
+                        t.push('\n');
+                        t.push_str(if mk == "- " { "- " } else { "[ ] " });
+                    }
+                    None => t.push('\n'),
+                }
                 self.cal_save();
             }
             Keycode::Backspace => {
