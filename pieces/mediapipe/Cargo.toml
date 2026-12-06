@@ -1,0 +1,18 @@
+[package]
+name = "mediapipe"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "[mediapipe]: hand, gesture, pose and face landmarks (with blendshapes) from a camera or video, Google MediaPipe's models run in Rust with tract (an rpd piece)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rpd-piece = { path = "../sdk" }
+tract-onnx = "0.23"
+tract-linalg = { version = "=0.23.11", features = ["multithread-mm"] }
+
+[features]
+# just the pipeline (no library entry): for tests
+model-only = []

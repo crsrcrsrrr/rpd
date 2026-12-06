@@ -29,6 +29,8 @@ done
 for f in saw tri dco cmos wien; do
     PIECES="$PIECES ao-$f:ao.$f~:pieces/oscillators/$f:ao-oscillators"
 done
+# MediaPipe hands / gestures / pose / face (its models are built in)
+PIECES="$PIECES mediapipe:mediapipe"
 
 local_dir=
 if [ "$1" = "--local" ]; then
@@ -110,6 +112,8 @@ for c in $crates; do
     mkdir -p "$stage/$bundle"
     for k in $(echo "$class" | tr + ' '); do
         cp "$lib" "$stage/$bundle/$k.rpdp"
+        # (release builds keep debug info: drop it, it can be most of the file)
+        [ "$os" = linux ] && strip --strip-unneeded "$stage/$bundle/$k.rpdp"
         for f in "$dir"/help/"$k"-*; do
             [ -f "$f" ] && cp "$f" "$stage/$bundle/"
         done
