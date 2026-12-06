@@ -1196,26 +1196,28 @@ fn main() {
             }
         });
     }
-    // run the engine on a thread with a big stack: message passing is recursive, like Pd
-    let res = std::thread::Builder::new()
-        .stack_size(256 << 20)
-        .spawn(move || -> Result<(), String> {
-            if o.check {
-                let _ = setup(&o, 48000.0);
-                return Ok(());
-            }
-            if let Some((f, s)) = &o.render {
-                return render(&o, f, *s);
-            }
-            if o.batch {
-                run_batch(&o, quit);
-                return Ok(());
-            }
-            run_live(&o, quit);
-            Ok(())
-        })
-        .expect("thread")
-        .join();
+    let work = move || -> Result<(), String> {
+        if o.check {
+            let _ = setup(&o, 48000.0);
+            return Ok(());
+        }
+        if let Some((f, s)) = &o.render {
+            return render(&o, f, *s);
+        }
+        if o.batch {
+            run_batch(&o, quit);
+            return Ok(());
+        }
+        run_live(&o, quit);
+        Ok(())
+    };
+    // macOS: AppKit only allows windows on the main thread (it throws otherwise, which aborts
+    // rpd), so run there; build.rs gives the main thread the same 256 MB stack
+    #[cfg(target_os = "macos")]
+    let res: std::thread::Result<Result<(), String>> = Ok(work());
+    // elsewhere: run the engine on a thread with a big stack: message passing is recursive, like Pd
+    #[cfg(not(target_os = "macos"))]
+    let res = std::thread::Builder::new().stack_size(256 << 20).spawn(work).expect("thread").join();
     match res {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
