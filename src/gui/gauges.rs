@@ -1,12 +1,15 @@
 //! CPU and memory readouts in the top bar, as plain percentages: this process's CPU use
-//! (100% = one core) and resident memory as a share of the machine's RAM, read from /proc
-//! twice a second; then the engine's sample rate.
+//! (100% = one core) and resident memory as a share of the machine's RAM, read twice a
+//! second (Linux: /proc; macOS: getrusage, proc_pidinfo and hw.memsize); then the engine's
+//! sample rate.
 
 use super::*;
 
 const PERIOD: Duration = Duration::from_millis(500);
 /// Linux defaults (sysconf _SC_CLK_TCK and page size); /proc reports in these units
+#[cfg(not(target_os = "macos"))]
 const CLK_TCK: f64 = 100.0;
+#[cfg(not(target_os = "macos"))]
 const PAGE: u64 = 4096;
 /// room the gauges take in the top bar
 /// the output VU's bar width
@@ -16,7 +19,8 @@ pub const VU_CHANNELS: [usize; 5] = [2, 4, 8, 16, 32];
 
 #[derive(Default)]
 pub struct Gauges {
-    last: Option<(Instant, u64)>,
+    /// when the last sample was taken, and the process's CPU seconds then
+    last: Option<(Instant, f64)>,
     /// percent of one core
     pub cpu: f32,
     /// resident bytes
@@ -26,23 +30,59 @@ pub struct Gauges {
     pub total: u64,
 }
 
+#[cfg(not(target_os = "macos"))]
 fn mem_total() -> Option<u64> {
     let s = std::fs::read_to_string("/proc/meminfo").ok()?;
     let l = s.lines().find(|l| l.starts_with("MemTotal:"))?;
     Some(l.split_whitespace().nth(1)?.parse::<u64>().ok()? * 1024)
 }
 
-fn cpu_ticks() -> Option<u64> {
+/// CPU time used by this process (user + system), in seconds
+#[cfg(not(target_os = "macos"))]
+fn cpu_secs() -> Option<f64> {
     let s = std::fs::read_to_string("/proc/self/stat").ok()?;
     // fields after the ")" that ends the command name; utime and stime are fields 14 and 15
     let rest = &s[s.rfind(')')? + 2..];
     let f: Vec<&str> = rest.split_whitespace().collect();
-    Some(f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?)
+    Some((f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?) as f64 / CLK_TCK)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn rss() -> Option<u64> {
     let s = std::fs::read_to_string("/proc/self/statm").ok()?;
     Some(s.split_whitespace().nth(1)?.parse::<u64>().ok()? * PAGE)
+}
+
+#[cfg(target_os = "macos")]
+fn mem_total() -> Option<u64> {
+    let mut v: u64 = 0;
+    let mut n = std::mem::size_of::<u64>();
+    // SAFETY: hw.memsize is a u64; v and n are valid for the call
+    let r = unsafe { libc::sysctlbyname(c"hw.memsize".as_ptr(), (&raw mut v).cast(), &mut n, std::ptr::null_mut(), 0) };
+    (r == 0 && v > 0).then_some(v)
+}
+
+/// CPU time used by this process (user + system), in seconds.  getrusage, not
+/// proc_pidinfo's times, which are in Mach ticks on Apple Silicon.
+#[cfg(target_os = "macos")]
+fn cpu_secs() -> Option<f64> {
+    // SAFETY: getrusage fills the struct it is given
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) } != 0 {
+        return None;
+    }
+    let t = |tv: libc::timeval| tv.tv_sec as f64 + tv.tv_usec as f64 / 1e6;
+    Some(t(ru.ru_utime) + t(ru.ru_stime))
+}
+
+/// Resident memory in bytes (what Activity Monitor's "Real Memory" shows)
+#[cfg(target_os = "macos")]
+fn rss() -> Option<u64> {
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    // SAFETY: proc_pidinfo writes at most `size` bytes into the struct
+    let mut ti: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let n = unsafe { libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDTASKINFO, 0, (&raw mut ti).cast(), size) };
+    (n == size).then_some(ti.pti_resident_size)
 }
 
 impl Gauges {
@@ -58,13 +98,13 @@ impl Gauges {
             self.cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
             self.total = mem_total().unwrap_or(0);
         }
-        let Some(ticks) = cpu_ticks() else { return false };
+        let Some(used) = cpu_secs() else { return false };
         let (old_cpu, old_mem) = (self.cpu, self.mem);
-        if let Some((t, t0)) = self.last {
+        if let Some((t, u0)) = self.last {
             let secs = (now - t).as_secs_f64();
-            self.cpu = ((ticks.saturating_sub(t0)) as f64 / CLK_TCK / secs * 100.0) as f32;
+            self.cpu = ((used - u0).max(0.0) / secs * 100.0) as f32;
         }
-        self.last = Some((now, ticks));
+        self.last = Some((now, used));
         self.mem = rss().unwrap_or(0);
         (self.cpu.round() as i32 != old_cpu.round() as i32) || self.mem / (1 << 20) != old_mem / (1 << 20)
     }
@@ -180,4 +220,20 @@ fn pct_two_digits() {
 fn khz(sr: f64) -> String {
     let k = format!("{:.3}", sr.round() / 1000.0);
     format!("{}k", k.trim_end_matches('0').trim_end_matches('.'))
+}
+
+#[test]
+fn process_readings() {
+    // a busy loop shows up as CPU time; memory is above a megabyte and below the machine's RAM
+    let c0 = cpu_secs().expect("cpu time");
+    let t = Instant::now();
+    let mut x = 0u64;
+    while t.elapsed() < Duration::from_millis(200) {
+        x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(7));
+    }
+    let used = cpu_secs().unwrap() - c0;
+    assert!(used > 0.1 && used < 1.0, "cpu {used}");
+    let m = rss().expect("rss");
+    let total = mem_total().expect("ram");
+    assert!(m > 1 << 20 && m < total, "rss {m} total {total}");
 }
