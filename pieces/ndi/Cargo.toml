@@ -1,0 +1,15 @@
+[package]
+name = "ndi"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "[ndi.send~] / [ndi.receive~]: NDI video and audio over the network -- send the editor screen and sound, receive a source (an rpd piece)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rpd-piece = { path = "../sdk" }
+
+[features]
+model-only = []

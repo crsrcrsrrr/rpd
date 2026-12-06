@@ -1,5 +1,5 @@
 #!/bin/sh
-# Publish pieces to the piece server, which the pieces manager (PCS) reads:
+# Publish pieces to the piece server, which the pieces manager (PCS+) reads:
 # a GitHub release tagged "pieces" holding pieces.txt (the index) and one zip per piece and
 # platform (<crate>-<platform>.zip: <class>.rpdp plus its help files).
 #
@@ -18,8 +18,9 @@ REPO=crsrcrsrrr/rpd
 TAG=pieces
 # crate:class it makes[:its folder, if not pieces/<crate>[:bundle]].  Pieces with the same
 # bundle go in one zip (<bundle>-<platform>.zip), which each of their index lines names:
-# installing any of them installs them all.
-PIECES="browser:browser~ field:field chaos:chaos~ stat:stat"
+# installing any of them installs them all.  A crate making several classes lists them
+# with + (each gets its own <class>.rpdp, the same library).
+PIECES="browser:browser~ field:field chaos:chaos~ stat:stat ndi:ndi.send~+ndi.receive~"
 # the analog filters: crate af-NAME, class af.NAME~, in pieces/filters/NAME, one download
 for f in ladder ota diode sk svf steiner cmos polivoks lpg dual; do
     PIECES="$PIECES af-$f:af.$f~:pieces/filters/$f:af-filters"
@@ -103,9 +104,11 @@ for c in $crates; do
     version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$dir/Cargo.toml" | head -1)
     zip="$bundle-$platform.zip"
     mkdir -p "$stage/$bundle"
-    cp "$lib" "$stage/$bundle/$class.rpdp"
-    for f in "$dir"/help/"$class"-*; do
-        [ -f "$f" ] && cp "$f" "$stage/$bundle/"
+    for k in $(echo "$class" | tr + ' '); do
+        cp "$lib" "$stage/$bundle/$k.rpdp"
+        for f in "$dir"/help/"$k"-*; do
+            [ -f "$f" ] && cp "$f" "$stage/$bundle/"
+        done
     done
     # [browser~] ships with rpd-cef and its CEF runtime (in cef/, unpacked beside the pieces)
     if [ "$c" = browser ] && [ "$os" = linux ]; then
@@ -157,7 +160,7 @@ if [ -n "$local_dir" ]; then
 else
     if ! gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
         gh release create "$TAG" -R "$REPO" --prerelease --latest=false --title "rpd pieces" \
-            --notes "The piece server: rpd's pieces manager (PCS) lists and installs these. Published by pieces/publish.sh."
+            --notes "The piece server: rpd's pieces manager (PCS+) lists and installs these. Published by pieces/publish.sh."
     fi
     gh release upload "$TAG" -R "$REPO" --clobber $files "$stage/pieces.txt"
     echo "published to https://github.com/$REPO/releases/tag/$TAG"

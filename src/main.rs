@@ -3,6 +3,7 @@
 mod atom;
 mod ds;
 mod engine;
+mod frametap;
 mod gem;
 mod gui;
 mod io;

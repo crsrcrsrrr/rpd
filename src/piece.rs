@@ -155,6 +155,7 @@ fn probe(p: &Path, register: bool) -> Result<Vec<Meta>, String> {
 
 fn load(p: &Path, register: bool) -> Result<Vec<Meta>, String> {
     let entry = unsafe { dl::open(p)? };
+    crate::frametap::found(p);
     let lib: *const RLibrary = unsafe { entry() };
     if lib.is_null() {
         return Err("no library record".into());

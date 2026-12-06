@@ -177,6 +177,10 @@ impl Gui {
 
     /// After drawing: the pending screenshot, and this moment's frames of a recording.
     pub(super) fn capture_frame(&mut self, e: &mut Engine) {
+        // pieces that send the screen (NDI)
+        if crate::frametap::due(crate::frametap::EDITOR) {
+            crate::frametap::give(crate::frametap::EDITOR, self.fb.pw as usize, self.fb.ph as usize, &self.fb.px);
+        }
         if let Some(path) = self.shot.take() {
             let (w, h) = (self.fb.pw as usize, self.fb.ph as usize);
             let data = png(&rgb_rows(&self.fb, w, h), w, h);
