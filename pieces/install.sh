@@ -7,7 +7,9 @@ set -e
 cd "$(dirname "$0")/.."
 # the analog filters: one crate (af-NAME) and one class (af.NAME~) each
 filters="ladder ota diode sk svf steiner cmos polivoks lpg dual"
-cargo build --release -p browser -p field -p chaos -p stat -p ndi -p cir $(for f in $filters; do printf -- "-p af-%s " "$f"; done)
+# the analog oscillators: one crate (ao-NAME) and one class (ao.NAME~) each
+oscs="saw tri dco cmos wien"
+cargo build --release -p browser -p field -p chaos -p stat -p ndi -p cir $(for f in $filters; do printf -- "-p af-%s " "$f"; done) $(for f in $oscs; do printf -- "-p ao-%s " "$f"; done)
 case "$(uname -s)" in
     Darwin) cfg="$HOME/Library/Application Support"; pre=lib; ext=dylib ;;
     MINGW*|MSYS*|CYGWIN*) cfg="$APPDATA"; pre=; ext=dll ;;
@@ -19,6 +21,9 @@ mkdir -p "$dest"
 pairs="browser:browser~:pieces/browser field:field:pieces/field chaos:chaos~:pieces/chaos stat:stat:pieces/stat ndi:ndi.send~:pieces/ndi ndi:ndi.receive~:pieces/ndi cir:cir~:pieces/cir"
 for f in $filters; do
     pairs="$pairs af_$f:af.$f~:pieces/filters/$f"
+done
+for f in $oscs; do
+    pairs="$pairs ao_$f:ao.$f~:pieces/oscillators/$f"
 done
 for pair in $pairs; do
     set -- $(echo "$pair" | tr ':' ' ')

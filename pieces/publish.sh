@@ -25,6 +25,10 @@ PIECES="browser:browser~ field:field chaos:chaos~ cir:cir~ stat:stat ndi:ndi.sen
 for f in ladder ota diode sk svf steiner cmos polivoks lpg dual; do
     PIECES="$PIECES af-$f:af.$f~:pieces/filters/$f:af-filters"
 done
+# the analog oscillators: crate ao-NAME, class ao.NAME~, in pieces/oscillators/NAME, one download
+for f in saw tri dco cmos wien; do
+    PIECES="$PIECES ao-$f:ao.$f~:pieces/oscillators/$f:ao-oscillators"
+done
 
 local_dir=
 if [ "$1" = "--local" ]; then

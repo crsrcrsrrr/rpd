@@ -1,0 +1,9 @@
+[package]
+name = "ao-common"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "the shared part of the ao.* analog oscillator pieces: band-limited edges, sync, drift, the box (messages, scope view)"
+
+[dependencies]
+rpd-piece = { path = "../../sdk" }

@@ -39,9 +39,9 @@ cpal = { version = "0.15", features = ["asio"] }
 asio-sys = { path = "vendor/asio-sys" }
 
 [workspace]
-members = [".", "pieces/sdk", "pieces/browser", "pieces/field", "pieces/cefhost", "pieces/chaos", "pieces/stat", "pieces/ndi", "pieces/cir", "pieces/filters/*"]
+members = [".", "pieces/sdk", "pieces/browser", "pieces/field", "pieces/cefhost", "pieces/chaos", "pieces/stat", "pieces/ndi", "pieces/cir", "pieces/filters/*", "pieces/oscillators/*"]
 # plain `cargo build` builds the pieces too (a piece built against an older SDK would crash)
-default-members = [".", "pieces/sdk", "pieces/browser", "pieces/field", "pieces/chaos", "pieces/stat", "pieces/ndi", "pieces/cir", "pieces/filters/*"]
+default-members = [".", "pieces/sdk", "pieces/browser", "pieces/field", "pieces/chaos", "pieces/stat", "pieces/ndi", "pieces/cir", "pieces/filters/*", "pieces/oscillators/*"]
 
 [profile.release]
 debug = 1
