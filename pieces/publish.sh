@@ -34,7 +34,7 @@ for f in bfo scope meter analyzer counter strobe distortion; do
     PIECES="$PIECES te-$f:te.$f~:pieces/testgear/$f:te-testgear"
 done
 # MediaPipe hands / gestures / pose / face (its models are built in)
-PIECES="$PIECES mediapipe:mediapipe"
+PIECES="$PIECES mptrack:mediapipe:pieces/mediapipe:mediapipe"
 
 local_dir=
 if [ "$1" = "--local" ]; then
@@ -144,6 +144,13 @@ for c in $crates; do
         rm -rf "$stage/$bundle/cef/rpd-cef.app"
         cp -R "$app" "$stage/$bundle/cef/"
         echo "added rpd-cef.app from $app"
+    fi
+    # [mediapipe] ships with MediaPipe's runtime and models (in mediapipe/, beside the piece);
+    # none for Intel Macs, where it tracks with Apple Vision only
+    if [ "$c" = mptrack ]; then
+        pieces/mediapipe/fetch.sh "$stage/$bundle/mediapipe" "$platform" >/dev/null \
+            && echo "added MediaPipe's runtime and models" \
+            || { rm -rf "$stage/$bundle/mediapipe"; echo "no MediaPipe runtime for $platform"; }
     fi
     # (a bundle's zip is written again with each of its pieces: the last holds them all)
     python3 - "$stage/$zip" "$stage/$bundle" <<'EOF'

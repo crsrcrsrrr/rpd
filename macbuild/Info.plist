@@ -24,6 +24,8 @@
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>rpd uses audio input for adc~ in your patches.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>rpd uses the camera for pieces like [mediapipe] in your patches.</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>

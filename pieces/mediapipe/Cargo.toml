@@ -1,18 +1,22 @@
 [package]
-name = "mediapipe"
+name = "mptrack"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "[mediapipe]: hand, gesture, pose and face landmarks (with blendshapes) from a camera or video, Google MediaPipe's models run in Rust with tract (an rpd piece)"
+description = "[mediapipe]: camera tracking -- hands, body, face, face blendshapes and hand gestures as lists (MediaPipe on the GPU; Apple Vision on the Neural Engine on macOS)"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 rpd-piece = { path = "../sdk" }
-tract-onnx = "0.23"
-tract-linalg = { version = "=0.23.11", features = ["multithread-mm"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-vision = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-foundation = "0.3"
 
 [features]
-# just the pipeline (no library entry): for tests
 model-only = []
