@@ -23,7 +23,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 SHOTS = os.path.join(HERE, "build", "shots")
 CROPS = os.path.join(HERE, "build", "crops")
 OUT = os.path.join(HERE, "build", "rpd-manual.pdf")
-VERSION = "0.1.0-beta.9"
+VERSION = "0.1.0-beta.10"
 
 # fonts: DejaVu Sans for text, Liberation Mono (rpd's own font) for keys and code
 FONT_DIRS = ["/usr/share/fonts/TTF", "/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/TTF/liberation",
@@ -348,8 +348,8 @@ def build():
     # ------------------------------------------------------------- 3 editing
     s += [H1("3  Editing patches"),
           P("As in Pd, a patch is either in run mode (click messages, drag sliders) or edit mode (`Ctrl+E`). In edit mode, "
-            "`Ctrl+1` to `Ctrl+5` place an object, message, number, symbol or comment; the new box follows the pointer "
-            "until you click. GUI objects have `Ctrl+Shift` shortcuts (B bang, T toggle, N number2, J / V sliders, "
+            "`Ctrl+1` to `Ctrl+5` place an object, message, number, list or comment box (`Ctrl+Shift+4`: symbol box); "
+            "the new box follows the pointer until you click. GUI objects have `Ctrl+Shift` shortcuts (B bang, T toggle, N number2, J / V sliders, "
             "I / D radios, U vu, C canvas, A array). `Ctrl+D` duplicates, arrows nudge (Shift: 10 px), and you can drop "
             "a .pd file on the window to open it."),
           fig("edit_select", "Edit mode with [osc~] selected (the mode shows EDIT in the top bar)."),
