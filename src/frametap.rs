@@ -65,10 +65,19 @@ const WANTED: &str = "rpd_piece_frames_wanted";
 const FRAME: &str = "rpd_piece_frame";
 
 #[cfg(unix)]
-mod dl {
+pub mod dl {
     use super::*;
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
+    /// any symbol of a library that is open already (null if it has none)
+    pub unsafe fn sym(p: &Path, name: &str) -> *mut c_void {
+        let (Ok(c), Ok(n)) = (CString::new(p.as_os_str().as_bytes()), CString::new(name)) else { return std::ptr::null_mut() };
+        let h = libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD);
+        if h.is_null() {
+            return h;
+        }
+        libc::dlsym(h, n.as_ptr())
+    }
     /// the library is open already: this only finds it again
     pub unsafe fn syms(p: &Path) -> Option<(WantedFn, FrameFn)> {
         let c = CString::new(p.as_os_str().as_bytes()).ok()?;
@@ -90,13 +99,23 @@ mod dl {
 }
 
 #[cfg(windows)]
-mod dl {
+pub mod dl {
     use super::*;
     use std::ffi::{c_char, CString};
     use std::os::windows::ffi::OsStrExt;
     extern "system" {
         fn GetModuleHandleW(name: *const u16) -> *mut c_void;
         fn GetProcAddress(h: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    /// any symbol of a library that is open already (null if it has none)
+    pub unsafe fn sym(p: &Path, name: &str) -> *mut c_void {
+        let w: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+        let h = GetModuleHandleW(w.as_ptr());
+        let Ok(n) = CString::new(name) else { return std::ptr::null_mut() };
+        if h.is_null() {
+            return h;
+        }
+        GetProcAddress(h, n.as_ptr())
     }
     pub unsafe fn syms(p: &Path) -> Option<(WantedFn, FrameFn)> {
         let w: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();

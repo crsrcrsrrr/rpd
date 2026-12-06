@@ -386,6 +386,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cir"
+version = "0.1.0"
+dependencies = [
+ "rpd-piece",
+]
+
+[[package]]
 name = "clang-sys"
 version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -12,6 +12,7 @@ mod objects;
 mod paths;
 mod patch;
 mod piece;
+mod piecearrays;
 mod piece_server;
 mod sound;
 

@@ -1,0 +1,16 @@
+[package]
+name = "cir"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "[cir~]: a norns softcut-style circular buffer voice on a Pd array -- crossfaded loops and jumps, record with overdub at any rate (an rpd piece, port of the cir~ Pd external)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rpd-piece = { path = "../sdk" }
+
+[features]
+# just the voice (no library entry): for tests
+model-only = []

@@ -156,6 +156,7 @@ fn probe(p: &Path, register: bool) -> Result<Vec<Meta>, String> {
 fn load(p: &Path, register: bool) -> Result<Vec<Meta>, String> {
     let entry = unsafe { dl::open(p)? };
     crate::frametap::found(p);
+    crate::piecearrays::found(p);
     let lib: *const RLibrary = unsafe { entry() };
     if lib.is_null() {
         return Err("no library record".into());
@@ -404,19 +405,24 @@ impl Obj for PieceObj {
     fn msg(&mut self, inlet: usize, m: &Msg, cx: &mut Cx) {
         let (raw, _keep) = c_atoms(&m.args);
         let sel = CString::new(m.sel.replace('\0', "")).unwrap();
-        let s = self.call(|h| unsafe { (self.class.msg)(self.inst, inlet as u32, sel.as_ptr(), raw.len() as u32, raw.as_ptr(), h) });
+        let s = crate::piecearrays::with(cx.w, || {
+            self.call(|h| unsafe { (self.class.msg)(self.inst, inlet as u32, sel.as_ptr(), raw.len() as u32, raw.as_ptr(), h) })
+        });
         flush(s, cx);
     }
     fn tick(&mut self, cx: &mut Cx) {
-        let s = self.call(|h| unsafe { (self.class.tick)(self.inst, h) });
+        let s = crate::piecearrays::with(cx.w, || self.call(|h| unsafe { (self.class.tick)(self.inst, h) }));
         flush(s, cx);
     }
     fn dsp_start(&mut self, w: &mut World) {
-        unsafe { (self.class.dsp)(self.inst, w.sr, w.n as u32) };
+        let (sr, n) = (w.sr, w.n as u32);
+        crate::piecearrays::with(w, || unsafe { (self.class.dsp)(self.inst, sr, n) });
     }
     fn perform(&mut self, ins: &[f32], outs: &mut [f32], cx: &mut DspCx) {
         let n = cx.n as u32;
-        let s = self.call(|h| unsafe { (self.class.perform)(self.inst, ins.as_ptr(), outs.as_mut_ptr(), n, h) });
+        let s = crate::piecearrays::with(cx.w, || {
+            self.call(|h| unsafe { (self.class.perform)(self.inst, ins.as_ptr(), outs.as_mut_ptr(), n, h) })
+        });
         for (o, m) in s.out {
             if o != STATE_OUT {
                 cx.out(o, m);

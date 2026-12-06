@@ -543,3 +543,66 @@ macro_rules! export {
         }
     };
 }
+
+// ---------------------------------------------------------------- arrays
+
+/// Pd arrays (`[array define]`, graphs) for pieces that read or write them, like
+/// `[tabread~]` does.  Not part of the C interface above: a library opts in by exporting
+///
+///     void rpd_piece_arrays(const RArrays *host)
+///
+/// (from Rust: [`arrays!`]), which rpd calls once when it opens the library.  An rpd too
+/// old to know this never calls it; [`find`](arrays::find) then finds nothing.
+pub mod arrays {
+    use std::ffi::{c_char, CStr};
+    use std::sync::atomic::{AtomicPtr, Ordering};
+
+    /// What rpd hands to `rpd_piece_arrays`.
+    #[repr(C)]
+    pub struct RArrays {
+        /// 1
+        pub version: u32,
+        /// the array named `name`: its first sample, with its length written to `len`; null
+        /// if there is none.  Only while rpd is calling the piece (msg, tick, dsp, perform),
+        /// and only until that call returns: an array may be resized or deleted in between.
+        pub find: unsafe extern "C" fn(name: *const c_char, len: *mut u32) -> *mut f32,
+    }
+
+    static HOST: AtomicPtr<RArrays> = AtomicPtr::new(std::ptr::null_mut());
+
+    /// Called by the `rpd_piece_arrays` export ([`arrays!`](crate::arrays!)).
+    pub fn set_host(h: *const RArrays) {
+        if !h.is_null() && unsafe { (*h).version } >= 1 {
+            HOST.store(h as *mut RArrays, Ordering::Release);
+        }
+    }
+
+    /// Whether this rpd hands arrays to pieces at all.
+    pub fn available() -> bool {
+        !HOST.load(Ordering::Acquire).is_null()
+    }
+
+    /// The array named `name`, to read and write.  Only inside a call from rpd (msg,
+    /// tick, dsp, perform), and not to be kept past it: look it up again next time.  The
+    /// name is a `CStr` so a lookup in `perform` allocates nothing (keep a `CString`).
+    pub fn find<'a>(name: &CStr) -> Option<&'a mut [f32]> {
+        let h = HOST.load(Ordering::Acquire);
+        if h.is_null() || name.is_empty() {
+            return None;
+        }
+        let mut n = 0u32;
+        let p = unsafe { ((*h).find)(name.as_ptr(), &mut n) };
+        (!p.is_null()).then(|| unsafe { std::slice::from_raw_parts_mut(p, n as usize) })
+    }
+}
+
+/// Export `rpd_piece_arrays`, so [`arrays::find`] works in this library.
+#[macro_export]
+macro_rules! arrays {
+    () => {
+        #[no_mangle]
+        pub extern "C" fn rpd_piece_arrays(h: *const $crate::arrays::RArrays) {
+            $crate::arrays::set_host(h)
+        }
+    };
+}

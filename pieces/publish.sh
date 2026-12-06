@@ -20,7 +20,7 @@ TAG=pieces
 # bundle go in one zip (<bundle>-<platform>.zip), which each of their index lines names:
 # installing any of them installs them all.  A crate making several classes lists them
 # with + (each gets its own <class>.rpdp, the same library).
-PIECES="browser:browser~ field:field chaos:chaos~ stat:stat ndi:ndi.send~+ndi.receive~"
+PIECES="browser:browser~ field:field chaos:chaos~ cir:cir~ stat:stat ndi:ndi.send~+ndi.receive~"
 # the analog filters: crate af-NAME, class af.NAME~, in pieces/filters/NAME, one download
 for f in ladder ota diode sk svf steiner cmos polivoks lpg dual; do
     PIECES="$PIECES af-$f:af.$f~:pieces/filters/$f:af-filters"
