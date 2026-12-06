@@ -870,6 +870,12 @@ impl Engine {
         Ok(())
     }
 
+    /// The state a piece box keeps in the patch (see PieceObj::save_state); None for other
+    /// boxes and pieces with nothing to keep.
+    pub fn piece_state(&self, id: ObjId) -> Option<Vec<Atom>> {
+        self.obj_ref(id)?.as_any()?.downcast_ref::<crate::piece::PieceObj>()?.save_state()
+    }
+
     pub fn obj_ref(&self, id: ObjId) -> Option<&dyn Obj> {
         self.objs.get(id).and_then(|o| o.as_deref())
     }

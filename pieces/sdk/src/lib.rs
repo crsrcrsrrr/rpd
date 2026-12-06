@@ -35,6 +35,16 @@ pub const ABI: u32 = 2;
 /// Name of the function every piece library exports (`extern "C" fn() -> *const RLibrary`).
 pub const ENTRY: &str = "rpd_piece_library";
 
+/// Saving a piece's state in the patch (no change to the C interface: two messages).  When
+/// the patch is saved rpd sends [`SAVE`] to inlet 0; a piece with state to keep answers with
+/// [`STATE`] and its atoms out of outlet [`STATE_OUTLET`] (not a real outlet: rpd keeps them
+/// as an `#A _state ...` record after the box).  When the patch is opened rpd sends that
+/// record back to inlet 0 as [`STATE`].  With [`Piece::save_state`] / [`Piece::restore_state`] the SDK
+/// does this; a piece built before (which doesn't answer) just keeps nothing.
+pub const SAVE: &str = "_save";
+pub const STATE: &str = "_state";
+pub const STATE_OUTLET: u32 = u32::MAX;
+
 // ---------------------------------------------------------------- the C interface
 
 /// An atom: `kind` 0 = float `f`, 1 = symbol `s` (UTF-8, NUL-terminated).
@@ -328,6 +338,12 @@ pub trait Piece: Sized + 'static {
         None
     }
     fn event(&mut self, _ev: &Event) {}
+    /// The state to keep in the patch when it is saved (None: nothing).  Given back to
+    /// [`Piece::restore_state`] when the patch is opened, after the box is made.
+    fn save_state(&mut self) -> Option<Vec<Atom>> {
+        None
+    }
+    fn restore_state(&mut self, _state: &[Atom]) {}
     /// A request to the editor, if any (polled while the view is shown).
     fn ui(&mut self) -> Option<Ui> {
         None
@@ -391,7 +407,21 @@ unsafe extern "C" fn c_shape<T: Piece>(inst: *mut c_void, out: *mut RShape) {
 }
 unsafe extern "C" fn c_msg<T: Piece>(inst: *mut c_void, inlet: u32, sel: *const c_char, argc: u32, argv: *const RAtom, host: *const RHost) {
     let args = atoms(argc, argv);
-    guard((), || (*(inst as *mut T)).msg(inlet as usize, rstr(sel), &args, &mut Out { host: &*host }))
+    let sel = rstr(sel);
+    guard((), || {
+        let p = &mut *(inst as *mut T);
+        let mut o = Out { host: &*host };
+        match sel {
+            // the patch is being saved / opened (see SAVE)
+            SAVE if inlet == 0 => {
+                if let Some(v) = p.save_state() {
+                    o.send(STATE_OUTLET as usize, STATE, &v);
+                }
+            }
+            STATE if inlet == 0 => p.restore_state(&args),
+            _ => p.msg(inlet as usize, sel, &args, &mut o),
+        }
+    })
 }
 unsafe extern "C" fn c_tick<T: Piece>(inst: *mut c_void, host: *const RHost) {
     guard((), || (*(inst as *mut T)).tick(&mut Out { host: &*host }))

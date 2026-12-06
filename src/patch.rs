@@ -217,6 +217,16 @@ fn load(e: &mut Engine, canvas: CanvasId, text: &str, args: Vec<Atom>, inherited
                     }
                 }
             }
+            ("#A", "_state") => {
+                // a piece's state kept in the patch: back to the box just made
+                let fr = stack.last().ok_or("no canvas")?;
+                if let Some(Entry::Obj(id)) = fr.entries.last() {
+                    let id = *id;
+                    e.deliver(id, 0, Msg::new(sym(rpd_piece::STATE), literal(&rec[2..])));
+                    // the state can bring outlets (a field's sensors) before the cords to them
+                    e.fit_ports(id);
+                }
+            }
             ("#A", _) => {
                 let fr = stack.last_mut().ok_or("no canvas")?;
                 if let (Some(arr), TAtom::F(start)) = (&fr.last_array, &rec[1]) {

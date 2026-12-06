@@ -17,11 +17,14 @@
 //!   slower; drawn as arrows out / in), splitters (a signal passes through and a copy
 //!   leaves in the splitter's direction) and sensors.
 //! - sensors absorb the signal (S) or let it go on (T, through); either way they fire.
-//! - every sensor is an outlet: sensor n sends out of outlet n a list
+//! - every sensor is an outlet: sensor n sends out of outlet n + 1 a list
 //!   `source-inlet velocity age` for each signal that hits it: the inlet it came from (k + 1
 //!   for manifestor k, 0 for an emitter's), its speed in 0..127 units (32: a cell a step)
 //!   and ms since it was shot. Cells painted in one stroke are one
 //!   sensor (or one source), so a wide sensor is still one outlet.
+//! - outlet 0 bundles them all: every hit as `sensor source-inlet velocity age` (after the
+//!   sensor's own outlet), for [route] or to record the whole field from one cord; it stays
+//!   put as sensors come and go.
 //!
 //! `gen` / `generate [seed]` (G in the view) rerolls: fills the inside by wave function collapse, learning
 //! from the layout as last made by hand together with a built-in example that has every
@@ -51,9 +54,11 @@
 //!
 //! Inlet 0 takes control messages. Steps come from the box's own clock (`bpm`, `div` steps
 //! per beat), from MIDI clock (`clock`, 24 pulses a beat; `start` / `stop` / `continue`)
-//! or from `bang`. Arguments: [field <name> <bpm>]; with a name the layout is kept in
-//! `<name>.field` beside the patch and saved on every edit. Positions in messages and the
-//! file are 0..31 inside; the perimeter is -1 and 32.
+//! or from `bang`. Arguments: [field <name> <bpm>]. The layout is saved in the patch (an
+//! `#A _state` record after the box, written when the patch is saved), so any [field] comes
+//! back as it was. With a name it is also kept in `<name>.field` beside the patch, saved on
+//! every edit; that file wins when both are there, and is written back from the patch if it
+//! was lost. Positions in messages and the file are 0..31 inside; the perimeter is -1 and 32.
 //!
 //! Directions: right, downright, down, downleft, left, upleft, up, upright (or 0..7).
 //! In the view: E emitter, R redirector, C carousel, M mirror, W wall (drag paints lines), A accelerator, D decelerator, Y splitter, + (or I) inlet manifestor, S absorbing sensor, T through sensor, X erase; arrows set the
@@ -566,6 +571,8 @@ struct Field {
     file: Option<PathBuf>,
     /// not a -batch / -check run: may write the file
     live: bool,
+    /// the layout came from the file (then the copy kept in the patch isn't needed)
+    from_file: bool,
     /// hits since they were last sent: (sensor, inlet the signal came from)
     hits: Vec<Hit>,
     /// hits made by a shot outside the clock (a click), not sent yet
@@ -721,6 +728,7 @@ impl Field {
             cell: BOX_CELL,
             px: Vec::new(),
             serial: 0,
+            from_file: false,
             dirty: true,
             impacts: Vec::new(),
             shards: Vec::new(),
@@ -1059,7 +1067,10 @@ impl Field {
         for h in p.iter().rev() {
             let vel = (h.speed * IN_UNIT * 1000.0).round() / 1000.0;
             let age = (h.age * ms * 1000.0).round() / 1000.0;
-            o.list(h.sensor as usize, &[Atom::F(h.src as f32), Atom::F(vel), Atom::F(age.max(0.0))]);
+            let (src, age) = (Atom::F(h.src as f32), Atom::F(age.max(0.0)));
+            o.list(h.sensor as usize + 1, &[src.clone(), Atom::F(vel), age.clone()]);
+            // outlet 0: every hit, with its sensor
+            o.list(0, &[Atom::F(h.sensor as f32), src, Atom::F(vel), age]);
         }
     }
 
@@ -1076,6 +1087,11 @@ impl Field {
 
     fn load(&mut self) {
         let Some(text) = self.file.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) else { return };
+        self.from_file = true;
+        self.load_text(&text);
+    }
+
+    fn load_text(&mut self, text: &str) {
         for line in text.lines() {
             let w: Vec<&str> = line.split_whitespace().collect();
             let num = |i: usize| w.get(i).and_then(|s| s.parse::<i64>().ok());
@@ -1138,6 +1154,16 @@ impl Field {
 
     fn save(&self) {
         let Some(p) = self.file.as_ref().filter(|_| self.live) else { return };
+        let s = self.layout_text();
+        // write beside, then rename: a crash mid-write keeps the old layout
+        let tmp = p.with_extension("field.new");
+        if std::fs::write(&tmp, s).is_ok() {
+            let _ = std::fs::rename(&tmp, p);
+        }
+    }
+
+    /// The layout as the file's text.
+    fn layout_text(&self) -> String {
         let mut s = String::new();
         for (i, c) in self.cells.iter().enumerate() {
             let (x, y) = ((i % G) as i64 - 1, (i / G) as i64 - 1);
@@ -1172,11 +1198,7 @@ impl Field {
         if self.gen_n != 4 {
             s += &format!("manifestors {}\n", self.gen_n);
         }
-        // write beside, then rename: a crash mid-write keeps the old layout
-        let tmp = p.with_extension("field.new");
-        if std::fs::write(&tmp, s).is_ok() {
-            let _ = std::fs::rename(&tmp, p);
-        }
+        s
     }
 
     // ---- editing
@@ -2260,10 +2282,55 @@ impl Piece for Field {
         Ok(f)
     }
 
-    /// inlet 0: control; inlet k + 1: source k.  Outlet n: sensor n.
+    /// Kept in the patch: the layout file's lines as atoms, `|` between lines (so the patch
+    /// holds the field even without a name, or when the .field file is lost).
+    fn save_state(&mut self) -> Option<Vec<Atom>> {
+        let text = self.layout_text();
+        let mut v = vec![];
+        for line in text.lines() {
+            if !v.is_empty() {
+                v.push(Atom::S("|".into()));
+            }
+            for w in line.split_whitespace() {
+                v.push(match w.parse::<f32>() {
+                    Ok(f) if f.is_finite() => Atom::F(f),
+                    _ => Atom::S(w.into()),
+                });
+            }
+        }
+        Some(v)
+    }
+
+    /// The copy from the patch: used unless the layout already came from the field's file
+    /// (which is saved on every edit, so it's newer); writes the file back if it was lost.
+    fn restore_state(&mut self, state: &[Atom]) {
+        if self.from_file {
+            return;
+        }
+        let mut text = String::new();
+        for a in state {
+            match a {
+                Atom::S(s) if s.as_str() == "|" => text.push('\n'),
+                Atom::S(s) => {
+                    text += s.as_str();
+                    text.push(' ');
+                }
+                Atom::F(f) => {
+                    text += &f.to_string();
+                    text.push(' ');
+                }
+            }
+        }
+        self.load_text(&text);
+        self.dirty = true;
+        self.save();
+    }
+
+    /// inlet 0: control; inlet k + 1: source k.  Outlet 0: every hit with its sensor;
+    /// outlet n + 1: sensor n.
     fn shape(&self) -> Shape {
         let (i, o) = self.counts();
-        Shape { inlets: 1 + i, outlets: o, tick: 1, ..Default::default() }
+        Shape { inlets: 1 + i, outlets: 1 + o, tick: 1, ..Default::default() }
     }
 
     fn msg(&mut self, inlet: usize, sel: &str, a: &[Atom], o: &mut Out) {

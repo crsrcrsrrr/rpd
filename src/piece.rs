@@ -229,6 +229,9 @@ mod dl {
 // ---------------------------------------------------------------- the box
 
 /// What a piece sent during one call; handed on to rpd afterwards.
+/// where a piece's answer to `_save` comes out (not a real outlet)
+const STATE_OUT: usize = rpd_piece::STATE_OUTLET as usize;
+
 #[derive(Default)]
 struct Sink {
     out: Vec<(usize, Msg)>,
@@ -307,6 +310,15 @@ impl PieceObj {
         let host = RHost { ctx: &mut sink as *mut Sink as *mut c_void, out: host_out, post: host_post };
         f(&host);
         sink
+    }
+
+    /// The state the piece keeps in the patch (an `#A _state ...` record after its box), if
+    /// it has any: asked with `_save` (rpd_piece::SAVE).  A piece built before saving existed
+    /// doesn't know the message: its complaint isn't shown, and it keeps nothing.
+    pub fn save_state(&self) -> Option<Vec<Atom>> {
+        let sel = CString::new(rpd_piece::SAVE).unwrap();
+        let s = self.call(|h| unsafe { (self.class.msg)(self.inst, 0, sel.as_ptr(), 0, std::ptr::null(), h) });
+        s.out.into_iter().find(|(o, m)| *o == STATE_OUT && &*m.sel == rpd_piece::STATE).map(|(_, m)| m.args)
     }
 
     /// The picture to draw as the box: (width, height, pixels, serial).
@@ -405,7 +417,9 @@ impl Obj for PieceObj {
         let n = cx.n as u32;
         let s = self.call(|h| unsafe { (self.class.perform)(self.inst, ins.as_ptr(), outs.as_mut_ptr(), n, h) });
         for (o, m) in s.out {
-            cx.out(o, m);
+            if o != STATE_OUT {
+                cx.out(o, m);
+            }
         }
         for (k, t) in s.post {
             if k == 0 {
@@ -432,7 +446,9 @@ fn flush(s: Sink, cx: &mut Cx) {
         }
     }
     for (o, m) in s.out {
-        cx.out(o, m);
+        if o != STATE_OUT {
+            cx.out(o, m);
+        }
     }
 }
 

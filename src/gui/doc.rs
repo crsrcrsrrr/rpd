@@ -830,7 +830,23 @@ fn inst_box(e: &mut Engine, ec: CanvasId, env: &[Atom], paths: &[PathBuf], b: &m
     if inst.abstraction || inst.clone {
         restore_state(e, &inst.canvases, &b.extra);
     }
+    // a piece's state kept in the patch (`#A _state ...`, see collect_state)
+    if let (Kind::Obj, Some(id)) = (b.kind, inst.main) {
+        for r in b.extra.iter().filter(|r| is_piece_state(r)) {
+            let a = literal(&parse_text(r)[2..]);
+            e.deliver(id, 0, Msg::new(sym(rpd_piece::STATE), a));
+            // the state can bring ports (a field's sources and sensors): count them again
+            e.fit_ports(id);
+            inst.ins = (0..e.ninlets(id)).map(|k| (id, k)).collect();
+            inst.outs = (0..e.noutlets(id)).map(|k| (id, k)).collect();
+        }
+    }
     b.inst = inst;
+}
+
+/// a piece's state record (`#A _state ...`)
+fn is_piece_state(r: &str) -> bool {
+    r.starts_with("#A _state")
 }
 
 fn is_state_rec(r: &str) -> bool {
@@ -857,6 +873,19 @@ pub fn collect_state(e: &mut Engine, c: &mut CanvasD) {
         if b.kind == Kind::Sub {
             if let Some(sub) = &mut b.sub {
                 collect_state(e, sub);
+            }
+        }
+        // a piece box: the state it keeps (asked anew each save)
+        if let (Kind::Obj, Some(id)) = (b.kind, b.inst.main) {
+            b.extra.retain(|r| !is_piece_state(r));
+            if let Some(st) = e.piece_state(id) {
+                let mut t = vec![TAtom::S(sym("#A")), TAtom::S(sym(rpd_piece::STATE))];
+                t.extend(st.iter().map(|a| match a {
+                    Atom::F(f) => TAtom::F(*f),
+                    Atom::S(s) => TAtom::S(s.clone()),
+                    Atom::P(_) => TAtom::S(sym("(pointer)")),
+                }));
+                b.extra.push(file_atoms(&t));
             }
         }
         if !(b.inst.abstraction || b.inst.clone) {
