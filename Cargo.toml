@@ -1,6 +1,6 @@
 [package]
 name = "rpd"
-version = "0.1.0-beta.8"
+version = "0.1.0-beta.9"
 edition = "2021"
 description = "A Pure Data engine written in Rust"
 
@@ -39,9 +39,9 @@ cpal = { version = "0.15", features = ["asio"] }
 asio-sys = { path = "vendor/asio-sys" }
 
 [workspace]
-members = [".", "pieces/sdk", "pieces/browser", "pieces/field", "pieces/cefhost", "pieces/chaos", "pieces/stat", "pieces/filters/*"]
+members = [".", "pieces/sdk", "pieces/browser", "pieces/field", "pieces/cefhost", "pieces/chaos", "pieces/stat", "pieces/ndi", "pieces/filters/*"]
 # plain `cargo build` builds the pieces too (a piece built against an older SDK would crash)
-default-members = [".", "pieces/sdk", "pieces/browser", "pieces/field", "pieces/chaos", "pieces/stat", "pieces/filters/*"]
+default-members = [".", "pieces/sdk", "pieces/browser", "pieces/field", "pieces/chaos", "pieces/stat", "pieces/ndi", "pieces/filters/*"]
 
 [profile.release]
 debug = 1

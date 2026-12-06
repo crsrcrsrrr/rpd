@@ -14,10 +14,9 @@ OUT = os.path.join(HERE, "build", "shots")
 W, H = 1280, 800
 
 # window coordinates of the top bar's buttons (right-aligned, at 1280 px wide)
-BTN = {"run": (31, 10), "files": (85, 10), "obj": (130, 10), "examples": (186, 10), "insp": (245, 10),
-       "route": (855, 10), "grid": (900, 10), "io": (937, 10), "hist": (975, 10),
-       "ctrl": (1016, 10), "scope": (1060, 10), "map": (1101, 10), "split": (1142, 10),
-       "dsp": (1190, 10), "f1": (1243, 10)}
+BTN = {"run": (35, 10), "files": (85, 10), "obj": (130, 10), "examples": (186, 10), "insp": (245, 10),
+       "dsp": (558, 10), "route": (606, 10), "grid": (650, 10), "io": (688, 10), "hist": (725, 10),
+       "ctrl": (766, 10), "map": (804, 10), "scope": (845, 10), "split": (893, 10), "pcs": (937, 10)}
 
 
 def click(name):
@@ -28,25 +27,25 @@ def click(name):
 SHOTS = {
     "overview": ("rpd-features.pd", [], ["wait 4"], None),
     "demo": ("demo.pd", ["-dsp"], ["wait 4"], None),
-    "edit_select": ("demo.pd", [], ["key ctrl+E", "click 55 201", "wait 2"], (0, 0, 760, 460)),
-    "ghost_snap": ("demo.pd", [], ["key ctrl+E", "press 43 160", "move 100 200", "move 178 236", "wait 1"], (0, 22, 420, 440)),
-    "route_on": ("demo.pd", [], ["wait 2"], (0, 22, 720, 440)),
-    "route_off": ("demo.pd", [], [click("route"), "wait 2"], (0, 22, 720, 440)),
-    "hover": ("demo.pd", [], ["move 190 261", "wait 45"], (0, 22, 760, 520)),
-    "inspector": ("demo.pd", [], ["key ctrl+E", "click 55 201", "key ctrl+I", "wait 3"], (0, 0, 760, 520)),
-    "glow": ("demo.pd", ["-dsp"], ["click 50 101", "wait 2"], (0, 22, 420, 440)),
-    "scope": ("demo.pd", ["-dsp"], ["click 50 101", "wait 30"], None),
+    "edit_select": ("demo.pd", [], ["key ctrl+E", "click 55 245", "wait 2"], (0, 0, 760, 460)),
+    "ghost_snap": ("demo.pd", [], ["key ctrl+E", "press 43 204", "move 100 244", "move 178 280", "wait 1"], (0, 22, 420, 440)),
+    "route_on": ("demo.pd", [], ["move 900 600", "wait 2"], (0, 22, 720, 440)),
+    "route_off": ("demo.pd", [], [click("route"), "move 900 600", "wait 2"], (0, 22, 720, 440)),
+    "hover": ("demo.pd", [], ["move 190 305", "wait 45"], (0, 22, 760, 520)),
+    "inspector": ("demo.pd", [], ["key ctrl+E", "click 55 245", "key ctrl+I", "wait 3"], (0, 0, 760, 520)),
+    "glow": ("demo.pd", ["-dsp"], ["click 50 145", "wait 2"], (0, 22, 420, 440)),
+    "scope": ("demo.pd", ["-dsp"], ["click 50 145", "wait 30"], None),
     "history": ("demo.pd", [], ["key ctrl+E",
                                 "move 600 470", "key ctrl+1", "type print hello", "click 600 470", "click 1000 640", "wait 5",
                                 "move 600 540", "key ctrl+1", "type metro 250", "click 600 540", "click 1000 640", "wait 5",
                                 "key ctrl+Z", "wait 5",
                                 "move 760 470", "key ctrl+1", "type random 8", "click 760 470", "click 1000 640", "wait 5",
                                 "key ctrl+H", "wait 3"], None),
-    "files": ("demo.pd", [], ["key ctrl+shift+F", "wait 2", "click 80 126", "wait 2", "click 60 32", "click 80 193", "wait 20"], (0, 0, 640, 800)),
-    "files_rate": ("demo.pd", [], ["key ctrl+shift+F", "wait 2", "click 80 126", "wait 2", "click 220 32", "wait 2"], (0, 0, 420, 260)),
-    "files_search": ("demo.pd", [], ["key ctrl+shift+F", "wait 2", "click 100 77", "type a", "wait 15"], (0, 0, 420, 300)),
-    "files_drop": ("demo.pd", [], ["key ctrl+shift+F", "wait 2", "click 80 126", "wait 2", "click 60 32",
-                                   "drag 200 149 700 420", "wait 10"], None),
+    "files": ("demo.pd", [], ["key ctrl+shift+F", "wait 2", "click 80 170", "wait 2", "click 60 76", "click 80 237", "wait 20"], (0, 0, 640, 800)),
+    "files_rate": ("demo.pd", [], ["key ctrl+shift+F", "wait 2", "click 80 170", "wait 2", "click 220 76", "wait 2"], (0, 0, 420, 304)),
+    "files_search": ("demo.pd", [], ["key ctrl+shift+F", "wait 2", "click 100 121", "type a", "wait 15"], (0, 0, 420, 344)),
+    "files_drop": ("demo.pd", [], ["key ctrl+shift+F", "wait 2", "click 80 170", "wait 2", "click 60 76",
+                                   "drag 200 193 700 464", "wait 10"], None),
     "examples": ("demo.pd", [], [click("examples"), "wait 3"], (0, 22, 620, 640)),
     "insert": ("patching.pd", [], ["key ctrl+e", "press 310 180", "move 200 180", "move 58 180", "wait 1"], (0, 22, 300, 322)),
     "cord_menu": ("patching.pd", [], ["key ctrl+e", "rclick 453 172", "wait 1"], (380, 22, 640, 322)),
@@ -56,9 +55,9 @@ SHOTS = {
              (0, 22, 470, 360)),
     "term_split": ("term.pd", [], ["wait 5", "rclick 100 200", "wait 1", "click 110 233", "wait 20", "type echo hello from rpd",
                                    "key Return", "wait 20"], None),
-    "obj_search": ("demo.pd", [], ["key ctrl+shift+O", "wait 2", "click 100 77", "type osc", "wait 3"], (0, 0, 420, 260)),
-    "afile_range": ("demo.pd", [], ["drag 470 150 610 150", "wait 2"], (400, 50, 700, 230)),
-    "split": ("demo.pd", [], [click("split"), "wait 3", "click 190 261", "wait 5"], None),
+    "obj_search": ("demo.pd", [], ["key ctrl+shift+O", "wait 2", "click 100 121", "type osc", "wait 3"], (0, 0, 420, 304)),
+    "afile_range": ("demo.pd", [], ["drag 470 194 610 194", "wait 2"], (400, 94, 700, 274)),
+    "split": ("demo.pd", [], [click("split"), "wait 3", "click 190 305", "wait 5"], None),
     "console": ("demo.pd", [], ["key ctrl+R", "wait 3"], (0, 420, 1280, 800)),
     "ctrlmon": ("demo.pd", [], [click("ctrl"), "wait 3"], (560, 520, 1280, 800)),
     "iopanel": ("demo.pd", [], ["key ctrl+,", "wait 40"], (340, 22, 1000, 230)),
@@ -67,6 +66,10 @@ SHOTS = {
     "gem_view": ("gem.pd", [], ["wait 30", "click 429 92", "click 436 262", "click 354 432", "wait 40"], (0, 22, 860, 640)),
     "help": ("demo.pd", [], ["key F1", "wait 2"], None),
     "about": ("demo.pd", [], ["key F1", "wait 2", "key Tab", "wait 2"], None),
+    "notes": ("demo.pd", [], ["click 1150 10", "wait 3", "click 1190 82", "wait 2", "click 1148 400",
+                              "click 1167 292", "type tune the filter", "key Return", "type record a demo",
+                              "key Return", "key Return", "click 1236 292", "type voice: [pd voice]", "key Return",
+                              "type player: pad_A3.wav", "wait 2", "click 1041 321", "move 900 600", "wait 4"], None),
     "nobar": ("demo.pd", [], ["click 3 3", "wait 2"], (0, 0, 420, 300)),
 }
 

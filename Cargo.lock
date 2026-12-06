@@ -735,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "field"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "rpd-piece",
 ]
@@ -1301,6 +1301,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ndi"
+version = "0.1.0"
+dependencies = [
+ "rpd-piece",
+]
+
+[[package]]
 name = "ndk"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1696,7 +1703,7 @@ dependencies = [
 
 [[package]]
 name = "rpd"
-version = "0.1.0-beta.8"
+version = "0.1.0-beta.9"
 dependencies = [
  "cpal",
  "ctrlc",

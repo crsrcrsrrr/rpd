@@ -23,7 +23,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 SHOTS = os.path.join(HERE, "build", "shots")
 CROPS = os.path.join(HERE, "build", "crops")
 OUT = os.path.join(HERE, "build", "rpd-manual.pdf")
-VERSION = "0.1.0-beta.8"
+VERSION = "0.1.0-beta.9"
 
 # fonts: DejaVu Sans for text, Liberation Mono (rpd's own font) for keys and code
 FONT_DIRS = ["/usr/share/fonts/TTF", "/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/TTF/liberation",
@@ -328,15 +328,19 @@ def build():
                  ["path chips", "subpatches you are in; click a parent to go back up", ""],
                  ["CPU  MEM  Hz", "rpd's CPU use (100% = one core), memory, sample rate", ""],
                  ["VU, 2ch", "output level; click the channel count for 2..32 outputs", ""],
-                 ["ROUTE", "cords route around boxes instead of crossing them", "`Ctrl+J`"],
+                 ["DSP", "audio on / off", "`Ctrl+/` `Ctrl+.`"],
+                 ["ROUTE", "cords route around boxes, PCB style, instead of crossing them", "`Ctrl+J`"],
                  ["GRID", "show the grid and snap to it", "`Ctrl+G`"],
                  ["I/O", "settings: audio, MIDI, display", "`Ctrl+,`"],
                  ["HIST", "the history tree", "`Ctrl+H`"],
                  ["CTRL", "MIDI / OSC monitor", ""],
-                 ["SCOPE / MAP", "dac~ scope, minimap", "`Ctrl+K` / `Ctrl+M`"],
+                 ["MAP / SCOPE", "minimap, dac~ scope", "`Ctrl+M` / `Ctrl+K`"],
                  ["SPLIT", "the patch and a subpatch side by side", ""],
-                 ["DSP", "audio on / off", "`Ctrl+/` `Ctrl+.`"],
-                 ["1x  F1", "zoom; the shortcut overlay", "`Ctrl+=` `Ctrl+-`  `F1`"],
+                 ["PCS+", "the pieces manager: rpd's extensions (chapter 14)", ""],
+                 ["F1-help", "every shortcut, and the credits", "`F1`"],
+                 ["battery", "charge; hover for the time left; warns when low", ""],
+                 ["date, time", "the calendar with notes and to-do lists", ""],
+                 ["two squares", "screenshot (PNG) and screen recording (MP4 with sound)", ""],
                  ["diamond", "filled when there are unsaved changes; click to save", "`Ctrl+S`"]],
                 [0.2, 0.55, 0.25]),
           FrameBreak()]
@@ -380,16 +384,21 @@ def build():
           fig(stack([os.path.join(SHOTS, "insert.png"), os.path.join(SHOTS, "cord_menu.png")], "insert2"),
               "Dropping [*~ 0.5] on the cord from [osc~] (left); the cord's right-click menu (right).", 0.75),
           H2("Routed cords"),
-          P("With ROUTE on (`Ctrl+J`), a cord whose straight line would cross a box is routed around boxes, with "
-            "45-degree corners. Cords with a clear line stay straight, as in Pd. Boxes with no cords at all (comments, "
-            "a box you are about to insert) aren't avoided. Only the drawing changes; the patch file is the same."),
+          P("With ROUTE on (`Ctrl+J`), cords are drawn like tracks on a circuit board: they leave an outlet and "
+            "enter an inlet vertically, run only across, down or at 45 degrees, turn with cut corners, and go "
+            "around boxes rather than through them. Every cord gets its own lane, 6 px from its neighbours, so "
+            "parallel cords never lie on top of each other and cords meet only at the pins; where two cords cross, "
+            "they cross square, and the cord on top is cut out of the one below. Resting the mouse on a cord "
+            "highlights it. Boxes with no cords at all (comments, a box you are about to insert) aren't avoided. "
+            "Only the drawing changes; the patch file is the same."),
+          P("Boxes can't overlap: a box dropped, pasted or grown onto another moves to the nearest free spot."),
           fig(stack([os.path.join(SHOTS, "route_on.png"), os.path.join(SHOTS, "route_off.png")], "route"),
               "ROUTE on (left) and off (right): the [afile~] cords go around the other boxes."),
           KeepTogether([H2("Cord flashes"),
                         P("A control cord that just carried a message glows for a moment, so you can watch messages "
                           "travel. Gem chains don't flash, since they carry a message every frame. Turn flashes off in the "
                           "settings (DISPLAY, cord flashes)."),
-                        fig(crop("glow", (0, 40, 300, 200), "glow_c"), "Clicking [60( in run mode: its cord to [mtof] flashes.", 0.4)]),
+                        fig(crop("glow", (0, 84, 300, 244), "glow_c"), "Clicking [60( in run mode: its cord to [mtof] flashes.", 0.4)]),
           FrameBreak()]
 
     # ------------------------------------------------------------- 5 hover, inspector
@@ -481,6 +490,19 @@ def build():
             "dB. MAP (`Ctrl+M`) shows the whole canvas in the bottom left corner, with the visible part outlined; "
             "click or drag on it to move there."),
           fig(stack([map_c, scope_c], "mapscope"), "The minimap (left) and the dac~ scope while [osc~] plays (right).", 0.75),
+          H2("Notes and to-do lists"),
+          P("Click the date or time at the right of the top bar for a calendar. &lt; and &gt; step the month, a click "
+            "picks a day, and the day's note is typed in the panel below the month, which runs to the bottom of "
+            "the window; it is saved as you type. The GLOBAL tab keeps notes in `&lt;config&gt;/rpd/notes`; the PATCH "
+            "tab keeps them beside the patch, in `&lt;patch&gt;.rpdnotes`, so they travel with it. Days with a note "
+            "are marked: a dot for a global note, a bar for a patch note."),
+          P("The two buttons above the note start a to-do list (a tick box) or a bullet list. Return continues the "
+            "list, and Return on an empty item ends it. Typing `[]` at the start of a line also makes a tick box. "
+            "Click a box to tick it."),
+          fig(crop("notes", (1020, 62, 1280, 420), "notes_c"), "The calendar with a patch note: a to-do list (one item ticked) and a bullet list.", 0.45),
+          H2("Screenshots and recordings"),
+          P("The two squares left of the save diamond take a screenshot of the window (a PNG in ~/Pictures) and "
+            "record it (an MP4 in ~/Videos, with rpd's output sound; click again to stop). Recording needs ffmpeg."),
           H2("Console"),
           P("`Ctrl+R` opens the console at the bottom: everything [print] and errors post. The last message also "
             "shows briefly at the top right."),
@@ -581,7 +603,7 @@ def build():
             "that adds classes of boxes. `[browser~]` (a web page in a box, with its audio, messages and MIDI, "
             "drawn by its own Chromium engine) and `[field]` (a rhythm field) are pieces."),
           H2("The pieces manager"),
-          P("`PCS` in the top bar opens the manager: pieces grouped by category (audio, abstraction, system, "
+          P("`PCS+` in the top bar opens the manager: pieces grouped by category (audio, abstraction, system, "
             "multimedia, development, electronics, etc), each with a thumbnail, its name and a line about it. "
             "<b>+</b> installs a piece from the catalog, the pieces on offer (`pieces/` beside rpd, and "
             "`&lt;config&gt;/rpd/catalog`); patches can't use them until then. <b>-</b> removes one (click twice)."),
@@ -600,6 +622,15 @@ def build():
             "first. A library is loaded once and all its classes become available. If a file won't load, the "
             "console says why."),
           P("A piece is native code running inside rpd with your permissions: install only pieces you trust."),
+          H2("NDI"),
+          P("`[ndi.send~ <i>name channels</i>]` makes rpd an NDI source on the local network, seen as "
+            "\"COMPUTER (<i>name</i>)\": the editor's whole window as video (as you see it, up to 30 frames a "
+            "second, only while something is connected) and its signal inlets as sound. OBS, vMix, Resolume or "
+            "another rpd can pick it up. `video 0` stops the picture. `[ndi.receive~ <i>source channels</i>]` "
+            "shows a source's picture in its box and plays its sound; give the source as part of its name, a "
+            "number from `find`'s list, or `<i>ip</i>:<i>port</i>` (5961 for a computer's first source). Both "
+            "need the NDI runtime (NDI Tools, from ndi.video); on Linux, finding sources by name needs "
+            "avahi-daemon running."),
           H2("Writing a piece"),
           P("In Rust, depend on the `rpd-piece` crate (`pieces/sdk`), build a `cdylib`, implement the `Piece` "
             "trait and name your types in `export!`; `CATEGORY`, `ABOUT` and `icon()` describe it to the manager. Then copy the library to `&lt;config&gt;/rpd/pieces/&lt;name&gt;.rpdp`. "

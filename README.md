@@ -6,7 +6,7 @@ and comes with its own SDL patch editor and a Gem-style OpenGL renderer.
 
 Ported by s.tonus, written with Claude Code (Anthropic).
 
-> **Status: beta (v0.1.0-beta.8).** Linux is the main platform. The Windows build is
+> **Status: beta (v0.1.0-beta.9).** Linux is the main platform. The Windows build is
 > cross-compiled and the macOS build comes from GitHub Actions; both have had less testing.
 
 **Manual:** [docs/rpd-manual.pdf](docs/rpd-manual.pdf), an illustrated guide to everything rpd adds
@@ -21,7 +21,7 @@ and Pillow).
 
 | | |
 |---|---|
-| Version | 0.1.0-beta.8 |
+| Version | 0.1.0-beta.9 |
 | Language | Rust, about 46,000 lines, no C code of its own |
 | Patch format | Pure Data `.pd` (Pd 0.57), read and written |
 | Platforms | Linux x86_64, Windows 10/11 x64, macOS 11+ (Apple Silicon and Intel) |
@@ -104,7 +104,7 @@ Covered families:
 | Panels | file browser with search (opens patches, auditions sounds, converts to WAV), object list, examples (rpd's and Pd's), inspector, scopes, control monitor, minimap, CPU and memory gauges (Linux); split view with a draggable divider |
 | Terminal | `[term cols rows]`: a shell in the patch (PTY + VT100 colours), resizable, can fill the split pane; messages in are typed, printed lines come out |
 | Help | F1: the keys in three columns, plus an About page with all credits; object help opens Pd's own help patches |
-| Pieces | rpd's externals: `.rpdp` shared libraries found like abstractions, written in Rust (`pieces/sdk`) or C. `PCS` opens the manager: install from the catalog or by dropping a `.rpdp` / `.zip`, remove. The source has `[browser~]`, a web page in a box with a navigation bar (build with `pieces/install.sh`; needs Chromium/Chrome/Edge/Brave). See [pieces/README.md](pieces/README.md) |
+| Pieces | rpd's externals: `.rpdp` shared libraries found like abstractions, written in Rust (`pieces/sdk`) or C. `PCS+` opens the manager: install from the catalog or by dropping a `.rpdp` / `.zip`, remove. The source has `[browser~]` (a web page in a box), `[field]`, `[chaos~]`, `[stat]`, the `af.*` analog filters and `[ndi.send~]`/`[ndi.receive~]` (the editor's screen and sound over NDI); build them with `pieces/install.sh`. See [pieces/README.md](pieces/README.md) |
 | Font | Liberation Mono on Pd's 7×16 grid, DejaVu Sans Mono for characters it lacks (both shipped with the packages) |
 
 ### Verification
@@ -153,14 +153,14 @@ Covered families:
 
 ## Install
 
-**Windows:** download `rpd-0.1.0-beta.8-windows-x64-setup.exe` from Releases. It adds
+**Windows:** download `rpd-0.1.0-beta.9-windows-x64-setup.exe` from Releases. It adds
 Start-menu entries ("rpd", "rpd (ASIO)"), an optional desktop shortcut, an optional
 `.pd` file association, and an uninstaller. A portable zip is also provided.
 
-**macOS:** download `rpd-0.1.0-beta.8-macos-arm64.dmg` (Apple Silicon) or `-macos-x86_64.dmg`
+**macOS:** download `rpd-0.1.0-beta.9-macos-arm64.dmg` (Apple Silicon) or `-macos-x86_64.dmg`
 (Intel) and drag rpd.app to Applications. The first time, right-click it and choose Open.
 
-**Linux:** unpack `rpd-0.1.0-beta.8-linux-x86_64.tar.gz` and run `./rpd`, or build it:
+**Linux:** unpack `rpd-0.1.0-beta.9-linux-x86_64.tar.gz` and run `./rpd`, or build it:
 
     cargo install --path . --locked
     rpd patch.pd
