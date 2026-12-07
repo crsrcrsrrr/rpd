@@ -71,11 +71,24 @@ SHOTS = {
                               "key Return", "key Return", "click 1236 292", "type voice: [pd voice]", "key Return",
                               "type player: pad_A3.wav", "wait 2", "click 1041 321", "move 900 600", "wait 4"], None),
     "nobar": ("demo.pd", [], ["click 3 3", "wait 2"], (0, 0, 420, 300)),
+    # the Mutable Instruments pieces (built first: cargo build --release -p mi-plaits ...)
+    "mi": ("mi.pd", ["-dsp"], ["move 1200 760", "wait 120"], (0, 22, 1010, 560)),
 }
+
+# pieces a shot's patch uses: crate library name -> class, copied beside the patch
+PIECES = {"mi": ["mi_" + m + ":mi." + m + "~" for m in ("plaits", "rings", "elements", "tides2", "warps", "beads")]}
+
+
+def lib(crate):
+    pre, ext = {"darwin": ("lib", "dylib"), "win32": ("", "dll")}.get(sys.platform, ("lib", "so"))
+    return os.path.join(ROOT, "target", "release", pre + crate + "." + ext)
 
 
 def run(rpd, work, name):
     patch, args, lines, crop = SHOTS[name]
+    for pc in PIECES.get(name, []):
+        crate, cls = pc.split(":")
+        shutil.copy(lib(crate), os.path.join(work, cls + ".rpdp"))
     ppm = os.path.join(work, name + ".ppm")
     script = os.path.join(work, name + ".txt")
     with open(script, "w") as f:

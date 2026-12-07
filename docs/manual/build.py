@@ -612,7 +612,9 @@ def build():
             "pieces it has for this system, and lists the ones not installed yet, marked \"online\". <b>+</b> "
             "downloads and installs them (rpd uses the system's `curl`). `[browser~]` comes with its web engine, "
             "about 150 MB. Set `RPD_PIECE_SERVER`, or `pieceserver <i>url</i>` in gui.conf, to use another server; "
-            "`pieces/publish.sh` publishes pieces to one."),
+            "`pieces/publish.sh` publishes pieces to one. The manager picks each piece's build for this machine, by "
+            "system and processor; a library built for another one is refused with the reason (\"built for "
+            "macos-x86_64; this is macos-aarch64\")."),
           P("Drop a `.rpdp` or a `.zip` on the window to install it. A `.zip` installs every `.rpdp` in it "
             "built for this system, and puts its `.pd` files in an abstraction pack, "
             "`&lt;config&gt;/rpd/pieces/&lt;zip name&gt;`, which rpd searches for abstractions."),
@@ -622,6 +624,48 @@ def build():
             "first. A library is loaded once and all its classes become available. If a file won't load, the "
             "console says why."),
           P("A piece is native code running inside rpd with your permissions: install only pieces you trust."),
+          H2("Pieces on offer"),
+          P("The pieces in this repository, most of them on the piece server. A family (`af.*~`, `mi.*~` ..) is "
+            "one box per member; some families download together, others one at a time. Each piece has a help "
+            "patch."),
+          table([["Piece", "What it is"],
+                 ["`browser~`", "a web page in a box, with its audio, microphone, messages and Web MIDI"],
+                 ["`field`", "a rhythm field: emitters, redirectors and sensors on a 32 by 32 grid"],
+                 ["`chaos~`", "chaotic systems as signals (Lorenz, Rossler, Chua, Thomas, Halvorsen, Duffing, "
+                              "logistic, Henon)"],
+                 ["`cir~`", "a softcut-style circular buffer voice on a Pd array: crossfaded loops and jumps, "
+                            "overdub at any rate"],
+                 ["`stat`", "live data into the patch: stock prices, their change, their day and year"],
+                 ["`noise.*~`", "ten kinds of noise: white pink brown blue violet grey velvet dust lfsr step"],
+                 ["`af.*~`", "analog filters, one hardware topology each: ladder ota diode sk svf steiner cmos "
+                             "polivoks lpg dual"],
+                 ["`ao.*~`", "analog oscillator cores: saw tri dco cmos wien"],
+                 ["`te.*~`", "test equipment of the 1930s-60s on a panel: bfo scope meter analyzer counter "
+                             "strobe distortion"],
+                 ["`mi.*~`", "Mutable Instruments modules, running their own code: plaits rings elements "
+                             "tides2 warps beads"],
+                 ["`shady.*`", "shaders as dataflow: pictures (sources, transforms, mixes) and points "
+                               "(particles, point clouds) rendered into pictures"],
+                 ["`dmx`, `dmx.grid`", "DMX512 lighting through an ESP32-S3 (USB or Art-Net)"],
+                 ["`ndi.send~`, `ndi.receive~`", "video and sound over NDI (below)"],
+                 ["`mediapipe`", "camera tracking: hands, body, face, blendshapes and gestures as lists"]],
+                [0.27, 0.73]),
+          H2("Mutable Instruments modules"),
+          P("Each `mi.*~` box is one Eurorack module by Mutable Instruments, running the module's own DSP code "
+            "(MIT licensed) at its native rate, with rpd's rate converted on the way in and out. The panel "
+            "shows the knobs as dials, a model selector at the top (the arrows, or the wheel on the name), "
+            "LEDs, a scope of the outputs and the names of the jacks. Drag a dial (Shift: finer), or send its "
+            "name and a value; send a model's name, or `model <i>n</i>`. `bang` is the module's trigger or "
+            "strum, `clear` puts it back as switched on, and `print` posts the arguments that make the box as it "
+            "is now. The knobs and the model are saved with the patch."),
+          fig("mi", "Plaits, Rings and Elements (struck by a metro); Tides 2, Warps (ring modulating two "
+                    "sines) and Beads (grains of them)."),
+          P("Jacks follow the hardware's voltages: for pitch 1 is an octave; other CVs and audio 1 is 5 V; "
+            "triggers and gates are above 0.5. A jack counts as patched while a signal comes in, as the "
+            "modules sense a plug. Hidden modes are models too: Rings' and Elements' easter eggs, Warps' "
+            "frequency shifter, Beads' synth mode. Beads has one switch the module doesn't: `lock`, on by "
+            "default, holds SEED down so grains come without a seed; off, they come only from the seed jack or "
+            "`bang`."),
           H2("NDI"),
           P("`[ndi.send~ <i>name channels</i>]` makes rpd an NDI source on the local network, seen as "
             "\"COMPUTER (<i>name</i>)\": the editor's whole window as video (as you see it, up to 30 frames a "
