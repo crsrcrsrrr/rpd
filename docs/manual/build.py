@@ -625,6 +625,12 @@ def build():
             "first. A library is loaded once and all its classes become available. If a file won't load, the "
             "console says why."),
           P("A piece is native code running inside rpd with your permissions: install only pieces you trust."),
+          H2("Without the view"),
+          P("Add `-nogui` to a piece's box, as in `[af.ladder~ -nogui]`, to leave out its picture: the box is "
+            "drawn as a plain object box and the editor never asks for the picture. The piece works as before; set what its knobs "
+            "would set with messages named after them (`freq 300`), and readings still come out of its outlets. "
+            "The flag can go anywhere among the arguments and the piece never sees it. Pieces that are only a "
+            "picture, such as `[browser~]`, `[shady.*]` and `[te.scope~]`, have nothing to show without it."),
           H2("Pieces on offer"),
           P("The pieces in this repository, most of them on the piece server. A family (`af.*~`, `mi.*~` ..) is "
             "one box per member; some families download together, others one at a time. Each piece has a help "

@@ -286,14 +286,23 @@ pub struct PieceObj {
     class: &'static RClass,
     inst: *mut c_void,
     shape: RShape,
+    /// made with `-nogui`: no picture, bar or editor requests, so the editor shows a plain
+    /// object box; the piece works by messages alone
+    nogui: bool,
 }
+
+/// The creation flag that turns a piece's view off (any position among the arguments; the
+/// piece never sees it).
+pub const NOGUI: &str = "-nogui";
 
 /// Make a box of piece class `name` (None if no such class is loaded).
 pub fn create(name: &str, args: &[Atom], cx: &mut NewCx) -> Option<Result<Box<dyn Obj>, String>> {
     let class = reg(|r| r.classes.get(name).copied())?.0;
     let dir = CString::new(cx.dir.to_string_lossy().replace('\0', "")).unwrap();
     let info = RNew { dir: dir.as_ptr(), sr: cx.w.sr, live: crate::engine::bg_load() as u32 };
-    let (raw, _keep) = c_atoms(args);
+    let nogui = args.iter().any(|a| matches!(a, Atom::S(s) if &**s == NOGUI));
+    let args: Vec<Atom> = args.iter().filter(|a| !matches!(a, Atom::S(s) if &**s == NOGUI)).cloned().collect();
+    let (raw, _keep) = c_atoms(&args);
     let mut err = [0 as c_char; 512];
     let inst = unsafe { (class.new)(&info, raw.len() as u32, raw.as_ptr(), err.as_mut_ptr(), err.len() as u32) };
     if inst.is_null() {
@@ -302,7 +311,7 @@ pub fn create(name: &str, args: &[Atom], cx: &mut NewCx) -> Option<Result<Box<dy
     }
     let mut shape = RShape::default();
     unsafe { (class.shape)(inst, &mut shape) };
-    Some(Ok(Box::new(PieceObj { class, inst, shape })))
+    Some(Ok(Box::new(PieceObj { class, inst, shape, nogui })))
 }
 
 impl PieceObj {
@@ -340,6 +349,9 @@ impl PieceObj {
     }
 
     fn view_full(&self) -> Option<(usize, usize, &[u32], u64, (usize, usize))> {
+        if self.nogui {
+            return None;
+        }
         let mut v = RView { w: 0, h: 0, px: std::ptr::null(), serial: 0, bw: 0, bh: 0 };
         if unsafe { (self.class.view)(self.inst, &mut v) } == 0 || v.px.is_null() || v.w == 0 || v.h == 0 {
             return None;
@@ -367,6 +379,9 @@ pub enum UiReq {
 impl PieceObj {
     /// The navigation bar, if the piece has one: (address, flags: 1 back, 2 forward, 4 loading).
     pub fn bar(&self) -> Option<(String, u32)> {
+        if self.nogui {
+            return None;
+        }
         let mut b = RBar { text: std::ptr::null(), flags: 0 };
         if unsafe { (self.class.bar)(self.inst, &mut b) } == 0 {
             return None;
@@ -376,6 +391,9 @@ impl PieceObj {
     }
 
     pub fn ui(&self) -> Option<UiReq> {
+        if self.nogui {
+            return None;
+        }
         let mut u = RUi { kind: 0, x: 0.0, y: 0.0, text: std::ptr::null() };
         if unsafe { (self.class.ui)(self.inst, &mut u) } == 0 {
             return None;
