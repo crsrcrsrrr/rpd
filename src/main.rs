@@ -4,6 +4,7 @@ mod atom;
 mod ds;
 mod engine;
 mod frametap;
+mod doctap;
 mod gem;
 mod gui;
 mod io;

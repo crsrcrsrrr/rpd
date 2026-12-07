@@ -351,6 +351,99 @@ impl Gui {
         d.dirty = true;
     }
 
+    /// Whether the current patch is in the middle of an edit (a box's text open, a drag):
+    /// changes from elsewhere wait until it isn't (applying one closes an open box, and a
+    /// new box closed empty is deleted, as in Pd).
+    fn mid_edit(&self) -> bool {
+        self.te.is_some() || self.atom_type.as_ref().is_some_and(|t| t.active || !t.buf.is_empty()) || !matches!(self.drag, Drag::None)
+    }
+
+    /// Patches shared with pieces (src/doctap.rs): take the changes they send, then tell
+    /// them about ours.  A change is morphed in and becomes a history node, so an edit it
+    /// replaces is still there to go back to.
+    pub(super) fn doc_sync(&mut self, e: &mut Engine) {
+        for mut c in crate::doctap::incoming() {
+            // only the newest change per patch matters, made from the oldest base waiting
+            if let Some(k) = self.doc_pending.iter().position(|q| q.path == c.path) {
+                let old = self.doc_pending.remove(k);
+                c.base = old.base.or(c.base);
+            }
+            self.doc_pending.push(c);
+        }
+        let busy = self.mid_edit();
+        for c in std::mem::take(&mut self.doc_pending) {
+            let p = c.path.clone();
+            let Some(i) = self.docs.iter().position(|d| !d.untitled && crate::doctap::canonical(&d.path) == p) else {
+                // not open: the file takes it, ready for when it is
+                if let Err(err) = std::fs::write(&p, &c.text) {
+                    e.w.error(&format!("{}: {err}", p.display()));
+                }
+                continue;
+            };
+            if i == self.cur && busy {
+                self.doc_pending.push(c);
+                continue;
+            }
+            if i == self.cur {
+                self.hist_check();
+            }
+            // changed here too since their base: keep both
+            let body = |t: &str| t.split_once('\n').map_or("", |x| x.1).to_string();
+            let head = self.docs[i].hist.head_text().to_string();
+            let text = match &c.base {
+                Some(b) if body(b) != body(&head) => merge::merge(b, &head, &c.text).unwrap_or_else(|| c.text.clone()),
+                _ => c.text.clone(),
+            };
+            if std::env::var_os("RPD_PEER_DEBUG").is_some() {
+                let bx = |t: &str| t.lines().filter(|l| l.starts_with("#X obj") || l.starts_with("#X msg")).map(|l| l.split_whitespace().skip(2).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(", ");
+                eprintln!("doctap apply: base [{}]\n  head [{}]\n  result [{}]", c.base.as_deref().map(bx).unwrap_or_default(), bx(&head), bx(&text));
+            }
+            let Ok(target) = parse(&text) else {
+                e.w.error(&format!("{}: a change from a piece couldn't be read", p.display()));
+                continue;
+            };
+            let d = &mut self.docs[i];
+            doc::morph(e, &mut d.root, target);
+            let mut now = String::new();
+            save_canvas(&d.root, &mut now);
+            if now == d.hist.head_text() {
+                crate::doctap::changed(&d.path, &now, Some(&c.text));
+                d.told = now;
+                continue;
+            }
+            let label = format!("peer: {}", describe(d.hist.head_text(), &now));
+            // keep the shown subpatch if it's still there
+            let mut ok = true;
+            let mut cv = &d.root;
+            for &k in &d.view {
+                match cv.boxes.get(k).and_then(|b| b.sub.as_deref()) {
+                    Some(s) => cv = s,
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                d.view.clear();
+            }
+            d.hist.commit(now.clone(), label, d.view.clone());
+            crate::doctap::changed(&d.path, &now, Some(&c.text));
+            d.told = now;
+            d.dirty = true;
+            if i == self.cur {
+                self.reset_view_state();
+            }
+            self.dirty = true;
+        }
+        for d in self.docs.iter_mut().filter(|d| !d.untitled) {
+            if d.hist.head_text() != d.told {
+                d.told = d.hist.head_text().to_string();
+                crate::doctap::changed(&d.path, &d.told, None);
+            }
+        }
+    }
+
     /// Show node `n`: morph the live patch into its snapshot.
     pub(super) fn checkout(&mut self, e: &mut Engine, n: usize) {
         self.hist_check();

@@ -68,6 +68,21 @@ struct Announce {
 struct Prepare {
     info: Info,
     files: HashMap<String, FileMeta>,
+    /// an invitation to edit the patch together: the share's id
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live: Option<String>,
+}
+
+/// A shared patch's new state (LAN: POST /live; relay: t "live", text in the raw part).
+#[derive(Serialize, Deserialize)]
+struct LiveMsg {
+    info: Info,
+    share: String,
+    seq: u64,
+    text: String,
+    /// the state it was made from (its hash): the base for merging
+    #[serde(default)]
+    parent: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -98,6 +113,9 @@ pub struct RMsg {
     pub token: String,
     #[serde(default)]
     pub offset: u64,
+    /// offer: an invitation to edit together (the share's id); live: the share
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -121,6 +139,8 @@ pub enum Event {
     Sent { to: String, main: String, files: usize },
     Declined { to: String, main: String },
     Code(String),
+    /// a patch is now shared live: (patch, folder, with whom)
+    Live { main: String, dir: PathBuf, with: String },
     Status(String),
     Error(String),
 }
@@ -129,6 +149,8 @@ type Reply = Box<dyn FnOnce(Option<(String, HashMap<String, String>)>) + Send>;
 
 pub struct Offer {
     pub from: String,
+    from_fp: String,
+    live: Option<String>,
     pub main: String,
     pub files: Vec<FileMeta>,
     reply: Option<Reply>,
@@ -143,7 +165,51 @@ struct RecvFile {
 
 struct Session {
     from: String,
+    from_fp: String,
+    live: Option<String>,
     files: Vec<RecvFile>,
+}
+
+/// A patch edited together: its file here, who else has it, and the newest state seen.
+/// States are ordered by (seq, fingerprint of whoever made it), the larger one newer; each
+/// names the state it was made from, so the editor can merge it with changes made here
+/// meanwhile (rpd's src/gui/merge.rs).
+pub struct Share {
+    pub path: PathBuf,
+    pub members: Vec<String>,
+    seq: u64,
+    by: String,
+    /// the state the editor has here (a whole .pd file): what local changes are made from
+    cur: String,
+    /// recent states by hash, sent or received: the bases states from others name
+    known: std::collections::VecDeque<(String, String)>,
+}
+
+impl Share {
+    fn new(path: PathBuf, members: Vec<String>, text: String) -> Share {
+        let mut s = Share { path, members, seq: 0, by: String::new(), cur: String::new(), known: Default::default() };
+        s.keep(&text);
+        s.cur = text;
+        s
+    }
+    fn keep(&mut self, text: &str) {
+        let h = state_hash(text);
+        if !self.known.iter().any(|(k, _)| *k == h) {
+            self.known.push_back((h, text.to_string()));
+            if self.known.len() > 64 {
+                self.known.pop_front();
+            }
+        }
+    }
+    fn state(&self, hash: &str) -> Option<&String> {
+        self.known.iter().find(|(k, _)| k == hash).map(|(_, t)| t)
+    }
+}
+
+/// a state's name: the hash of the patch without its first line (each side keeps its own
+/// window placement there)
+fn state_hash(text: &str) -> String {
+    bundle::hex(&<sha2::Sha256 as sha2::Digest>::digest(body_of(text).as_bytes())[..12])
 }
 
 #[derive(Default)]
@@ -157,6 +223,10 @@ pub struct State {
     waiting: HashMap<String, Sender<RMsg>>,
     pub auto: bool,
     pub status: String,
+    /// shared patches by id
+    pub shares: HashMap<String, Share>,
+    /// changes for the editor: (path, text, the state it was made from)
+    pub to_editor: std::collections::VecDeque<(PathBuf, String, Option<String>)>,
 }
 
 pub struct Node {
@@ -445,7 +515,7 @@ impl Node {
                         (204, vec![])
                     } else {
                         let (tx, rx) = channel();
-                        self.offer(p.info.alias, files, Box::new(move |r| {
+                        self.offer(p.info.alias.clone(), p.info.fingerprint.clone(), p.live.clone(), files, Box::new(move |r| {
                             let _ = tx.send(r);
                         }));
                         match rx.recv_timeout(ANSWER_WAIT) {
@@ -460,6 +530,10 @@ impl Node {
                 let (Some(s), Some(f), Some(t)) = (q.get("sessionId"), q.get("fileId"), q.get("token")) else { return respond(&mut c, 400, b"") };
                 (self.chunk(s, f, t, 0, &body, true), vec![])
             }
+            ("POST", "/live") => match serde_json::from_slice::<LiveMsg>(&body) {
+                Ok(m) => (if self.live_in(&m.info.fingerprint, &m.share, m.seq, m.text, &m.parent) { 200 } else { 403 }, vec![]),
+                Err(_) => (400, vec![]),
+            },
             ("POST", "/cancel") => {
                 if let Some(s) = q.get("sessionId") {
                     self.st.lock().unwrap().sessions.remove(*s);
@@ -474,13 +548,13 @@ impl Node {
     // ------------------------------------------------------------ receiving
 
     /// An offer came: ask (or take it, with `auto 1`).
-    fn offer(&self, from: String, files: Vec<FileMeta>, reply: Reply) {
+    fn offer(&self, from: String, from_fp: String, live: Option<String>, files: Vec<FileMeta>, reply: Reply) {
         let main = files.first().map(|f| f.file_name.clone()).unwrap_or_default();
         let bytes = files.iter().map(|f| f.size).sum();
         let n = files.len();
         let auto = {
             let mut st = self.st.lock().unwrap();
-            st.offers.push(Offer { from: from.clone(), main: main.clone(), files, reply: Some(reply) });
+            st.offers.push(Offer { from: from.clone(), from_fp, live, main: main.clone(), files, reply: Some(reply) });
             st.auto
         };
         if auto {
@@ -515,7 +589,7 @@ impl Node {
                 RecvFile { meta: f.clone(), token: t, data: vec![], done: false }
             })
             .collect();
-        st.sessions.insert(sid.clone(), Session { from: o.from.clone(), files });
+        st.sessions.insert(sid.clone(), Session { from: o.from.clone(), from_fp: o.from_fp.clone(), live: o.live.clone(), files });
         drop(st);
         reply(Some((sid, tokens)));
         true
@@ -565,6 +639,12 @@ impl Node {
         match r {
             Ok(()) => {
                 let file = dir.join(bundle::safe_rel(&main).unwrap_or_default());
+                if let Some(id) = &s.live {
+                    let text = std::fs::read_to_string(&file).unwrap_or_default();
+                    let path = canonical(&file);
+                    self.st.lock().unwrap().shares.insert(id.clone(), Share::new(path, vec![s.from_fp.clone()], text));
+                    self.emit(Event::Live { main: main.clone(), dir: dir.clone(), with: s.from.clone() });
+                }
                 self.emit(Event::Received { from: s.from, file, dir })
             }
             Err(e) => self.emit(Event::Error(format!("saving into {}: {e}", dir.display()))),
@@ -575,7 +655,13 @@ impl Node {
 
     /// Send the patch `main` (and what it uses) to `to`, on a thread.
     pub fn send(self: &Arc<Self>, to: Peer, main: PathBuf) {
+        self.send_as(to, main, false)
+    }
+
+    /// `live`: invite `to` to edit the patch together (its share is made or joined).
+    pub fn send_as(self: &Arc<Self>, to: Peer, main: PathBuf, live: bool) {
         let n = self.clone();
+        let share = live.then(|| self.share_for(&main));
         std::thread::spawn(move || {
             let items = match bundle::gather(&main) {
                 Ok(v) => v,
@@ -584,11 +670,22 @@ impl Node {
             let name = items[0].rel.clone();
             n.emit(Event::Status(format!("offering {name} to {}", to.info.alias)));
             let r = match &to.at {
-                Where::Lan(a) => n.send_lan(*a, &items),
-                Where::Relay => n.send_relay(&to.info, &items),
+                Where::Lan(a) => n.send_lan(*a, &items, share.clone()),
+                Where::Relay => n.send_relay(&to.info, &items, share.clone()),
             };
             match r {
-                Ok(true) => n.emit(Event::Sent { to: to.info.alias.clone(), main: name, files: items.len() }),
+                Ok(true) => {
+                    if let Some(id) = &share {
+                        if let Some(sh) = n.st.lock().unwrap().shares.get_mut(id) {
+                            if !sh.members.contains(&to.info.fingerprint) {
+                                sh.members.push(to.info.fingerprint.clone());
+                            }
+                        }
+                        let dir = main.parent().map(Path::to_path_buf).unwrap_or_default();
+                        n.emit(Event::Live { main: name.clone(), dir, with: to.info.alias.clone() });
+                    }
+                    n.emit(Event::Sent { to: to.info.alias.clone(), main: name, files: items.len() })
+                }
                 Ok(false) => n.emit(Event::Declined { to: to.info.alias.clone(), main: name }),
                 Err(e) => n.emit(Event::Error(format!("sending {name} to {}: {e}", to.info.alias))),
             }
@@ -609,9 +706,9 @@ impl Node {
             .collect()
     }
 
-    fn send_lan(&self, addr: SocketAddr, items: &[Item]) -> Result<bool, String> {
+    fn send_lan(&self, addr: SocketAddr, items: &[Item], live: Option<String>) -> Result<bool, String> {
         let metas = Self::metas(items);
-        let p = Prepare { info: self.me(), files: metas.iter().map(|m| (m.id.clone(), m.clone())).collect() };
+        let p = Prepare { info: self.me(), files: metas.iter().map(|m| (m.id.clone(), m.clone())).collect(), live };
         let (st, body) = http(addr, "POST", &format!("{API}/prepare-upload"), &serde_json::to_vec(&p).unwrap(), ANSWER_WAIT + Duration::from_secs(10))?;
         match st {
             200 => {}
@@ -631,13 +728,13 @@ impl Node {
         Ok(true)
     }
 
-    fn send_relay(&self, to: &Info, items: &[Item]) -> Result<bool, String> {
+    fn send_relay(&self, to: &Info, items: &[Item], live: Option<String>) -> Result<bool, String> {
         let room = self.st.lock().unwrap().room.clone().ok_or("not in a room")?;
         let metas = Self::metas(items);
         let offer_id = random_hex(8);
         let (tx, rx) = channel();
         self.st.lock().unwrap().waiting.insert(offer_id.clone(), tx);
-        let m = RMsg { t: "offer".into(), from: Some(self.me()), session: offer_id.clone(), files: metas.clone(), ..Default::default() };
+        let m = RMsg { t: "offer".into(), from: Some(self.me()), session: offer_id.clone(), files: metas.clone(), live, ..Default::default() };
         room.send(Some(&to.fingerprint), &m, &[])?;
         let ans = rx.recv_timeout(ANSWER_WAIT);
         self.st.lock().unwrap().waiting.remove(&offer_id);
@@ -663,6 +760,114 @@ impl Node {
         Ok(true)
     }
 
+    // ------------------------------------------------------------ editing together
+
+    /// The share of the patch at `main` (made now if there's none).
+    fn share_for(&self, main: &Path) -> String {
+        let path = canonical(main);
+        let mut st = self.st.lock().unwrap();
+        if let Some((id, _)) = st.shares.iter().find(|(_, s)| s.path == path) {
+            return id.clone();
+        }
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let id = random_hex(8);
+        st.shares.insert(id.clone(), Share::new(path, vec![], text));
+        id
+    }
+
+    /// Stop editing the patch at `main` together (here: the others keep their copies).
+    pub fn unshare(&self, main: &Path) -> bool {
+        let path = canonical(main);
+        let mut st = self.st.lock().unwrap();
+        let n = st.shares.len();
+        st.shares.retain(|_, s| s.path != path);
+        st.shares.len() != n
+    }
+
+    /// (patch file name, number of others) for each shared patch
+    pub fn shares(&self) -> Vec<(String, usize)> {
+        let st = self.st.lock().unwrap();
+        let mut v: Vec<(String, usize)> = st.shares.values().map(|s| (s.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default(), s.members.len())).collect();
+        v.sort();
+        v
+    }
+
+    /// The editor says the patch at `path` now reads `text`, made by applying `applied`
+    /// (a state from elsewhere) if it was.  If it's shared and new, it's a state from here,
+    /// for the others.
+    pub fn doc_changed(self: &Arc<Self>, path: &Path, text: &str, applied: Option<&str>) {
+        let me = self.me().fingerprint;
+        let out = {
+            let mut st = self.st.lock().unwrap();
+            let Some((id, sh)) = st.shares.iter_mut().find(|(_, s)| s.path == path) else { return };
+            // made from what the editor had, or from the state it just took in
+            let from = applied.unwrap_or(&sh.cur).to_string();
+            if body_of(&from) == body_of(text) {
+                sh.cur = text.to_string();
+                return;
+            }
+            let parent = state_hash(&from);
+            dbg_live(&format!("local  seq {} parent {parent} -> {} [{}]", sh.seq + 1, state_hash(text), boxes(text)));
+            sh.seq += 1;
+            sh.by = me;
+            sh.keep(text);
+            sh.cur = text.to_string();
+            (id.clone(), sh.seq, sh.members.clone(), parent)
+        };
+        self.live_out(&out.0, out.1, text, &out.3, &out.2, None);
+    }
+
+    /// A state of share `id` came from `fp`.  Taken if `fp` is in the share and the state
+    /// is newer than ours: then it goes to the editor and on to the share's other members.
+    fn live_in(self: &Arc<Self>, fp: &str, id: &str, seq: u64, text: String, parent: &str) -> bool {
+        let fwd = {
+            let mut st = self.st.lock().unwrap();
+            let Some(sh) = st.shares.get_mut(id) else { return false };
+            if !sh.members.iter().any(|m| m == fp) {
+                return false;
+            }
+            // an older state can still be the base of a newer one
+            sh.keep(&text);
+            if (seq, fp) <= (sh.seq, sh.by.as_str()) {
+                dbg_live(&format!("old    seq {seq} by {} (have {} by {}) [{}]", &fp[..4], sh.seq, &sh.by[..sh.by.len().min(4)], boxes(&text)));
+                return true;
+            }
+            dbg_live(&format!("take   seq {seq} by {} parent {parent} known {} [{}]", &fp[..4], sh.state(parent).is_some(), boxes(&text)));
+            // the base: the state it was made from if we have it, else the editor's
+            let base = sh.state(parent).cloned().unwrap_or_else(|| sh.cur.clone());
+            sh.seq = seq;
+            sh.by = fp.to_string();
+            let (path, members) = (sh.path.clone(), sh.members.clone());
+            st.to_editor.push_back((path, text.clone(), Some(base)));
+            members
+        };
+        self.live_out(id, seq, &text, parent, &fwd, Some(fp));
+        true
+    }
+
+    /// Send a share's state to its members (but `skip`), each on its own thread.
+    fn live_out(self: &Arc<Self>, id: &str, seq: u64, text: &str, parent: &str, members: &[String], skip: Option<&str>) {
+        for fp in members.iter().filter(|m| Some(m.as_str()) != skip) {
+            let Some(p) = self.st.lock().unwrap().peers.get(fp).cloned() else { continue };
+            let (n, id, text, parent) = (self.clone(), id.to_string(), text.to_string(), parent.to_string());
+            std::thread::spawn(move || {
+                let r = match p.at {
+                    Where::Lan(a) => {
+                        let m = LiveMsg { info: n.me(), share: id, seq, text, parent };
+                        http(a, "POST", &format!("{API}/live"), &serde_json::to_vec(&m).unwrap(), Duration::from_secs(10)).map(|_| ())
+                    }
+                    Where::Relay => match n.st.lock().unwrap().room.clone() {
+                        Some(room) => room.send(Some(&p.info.fingerprint), &RMsg { t: "live".into(), from: Some(n.me()), session: id, offset: seq, token: parent, ..Default::default() }, text.as_bytes()),
+                        None => Err("not in a room".into()),
+                    },
+                };
+                if let Err(e) = r {
+                    n.emit(Event::Error(format!("editing together with {}: {e}", p.info.alias)));
+                }
+            });
+        }
+    }
+
     // ------------------------------------------------------------ the relay
 
     /// A message from the room.
@@ -686,7 +891,7 @@ impl Node {
                 self.saw(i.clone(), Where::Relay);
                 let n = self.clone();
                 let (fp, offer) = (i.fingerprint.clone(), m.session.clone());
-                self.offer(i.alias, m.files, Box::new(move |r| {
+                self.offer(i.alias.clone(), i.fingerprint.clone(), m.live.clone(), m.files, Box::new(move |r| {
                     let room = n.st.lock().unwrap().room.clone();
                     let Some(room) = room else { return };
                     let a = match r {
@@ -713,6 +918,12 @@ impl Node {
             }
             "cancel" => {
                 self.st.lock().unwrap().sessions.remove(&m.session);
+            }
+            "live" => {
+                if let Some(i) = from {
+                    self.saw(i.clone(), Where::Relay);
+                    self.live_in(&i.fingerprint, &m.session, m.offset, String::from_utf8_lossy(raw).into_owned(), &m.token);
+                }
             }
             _ => {}
         }
@@ -892,4 +1103,28 @@ pub fn patch_path(name: &str, dir: &Path) -> PathBuf {
     } else {
         p
     }
+}
+
+/// A .pd file without its first line (the window's place and size, which each side keeps).
+fn body_of(text: &str) -> &str {
+    text.split_once('\n').map_or("", |(_, b)| b)
+}
+
+pub fn canonical(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// The node, if a box started it.
+pub fn running() -> Option<Arc<Node>> {
+    NODE.get().cloned()
+}
+
+fn dbg_live(s: &str) {
+    if std::env::var_os("RPD_PEER_DEBUG").is_some() {
+        eprintln!("peer-live {}: {s}", running().map(|n| n.me().alias).unwrap_or_default());
+    }
+}
+
+fn boxes(text: &str) -> String {
+    text.lines().filter(|l| l.starts_with("#X obj") || l.starts_with("#X msg")).map(|l| l.split_whitespace().skip(4).collect::<Vec<_>>().join(" ").trim_end_matches(';').to_string()).collect::<Vec<_>>().join(", ")
 }

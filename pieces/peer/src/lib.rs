@@ -64,6 +64,10 @@ impl PeerBox {
     }
 
     fn send(&mut self, who: &str, patch: Option<&str>, o: &mut Out) {
+        self.send_as(who, patch, false, o)
+    }
+
+    fn send_as(&mut self, who: &str, patch: Option<&str>, live: bool, o: &mut Out) {
         let Some(n) = self.node() else { return o.error("peer: not running (batch mode)") };
         let Some(p) = n.find_peer(who) else { return o.error(&format!("peer: no peer {who} (`peers` lists them)")) };
         let name = match patch {
@@ -80,7 +84,7 @@ impl PeerBox {
         if !path.is_file() {
             return o.error(&format!("peer: no patch {}", path.display()));
         }
-        n.send(p, path);
+        n.send_as(p, path, live);
     }
 
     fn list_peers(&mut self, o: &mut Out) {
@@ -120,6 +124,10 @@ impl PeerBox {
                     o.send(0, "declined", &[Atom::S(to), Atom::S(main)]);
                 }
                 Event::Code(c) => o.send(0, "code", &[Atom::S(c)]),
+                Event::Live { main, dir, with } => {
+                    self.status = format!("editing {main} with {with}");
+                    o.send(0, "live", &[Atom::S(main), Atom::S(dir.to_string_lossy().into_owned()), Atom::S(with)]);
+                }
                 Event::Status(s) => self.status = s,
                 Event::Error(e) => {
                     self.status = e.clone();
@@ -140,6 +148,19 @@ impl PeerBox {
                 Some(w) => self.send(&w, s(1).as_deref(), o),
                 None => o.error("peer: send <peer> [patch]"),
             },
+            "live" => match s(0) {
+                Some(w) => self.send_as(&w, s(1).as_deref(), true, o),
+                None => o.error("peer: live <peer> [patch]"),
+            },
+            "unlive" => {
+                let v = self.patches();
+                let name = s(0).or_else(|| (v.len() == 1).then(|| v[0].clone()));
+                match name {
+                    Some(f) if n.unshare(&net::patch_path(&f, &self.dir)) => self.status = format!("{f}: no longer shared"),
+                    Some(f) => o.error(&format!("peer: {f} isn't shared")),
+                    None => o.error(&format!("peer: unlive which patch? ({})", v.join(" "))),
+                }
+            }
             "code" => {
                 let c = room::new_code();
                 n.join(&c, self.broker.clone());
@@ -228,7 +249,14 @@ impl PeerBox {
             None => {
                 let s: String = self.status.chars().take(52).collect();
                 c.text(12, y + 4, 2, &s, dim);
-                c.text(12, y + 28, 2, "CLICK A PEER TO SEND A PATCH", 0x5a5a5a);
+                let live = n.shares();
+                if live.is_empty() {
+                    c.text(12, y + 28, 2, "CLICK A PEER TO SEND A PATCH", 0x5a5a5a);
+                } else {
+                    let t: Vec<String> = live.iter().map(|(f, k)| format!("{f} ({k})")).collect();
+                    let t: String = format!("LIVE: {}", t.join(" ")).chars().take(52).collect();
+                    c.text(12, y + 28, 2, &t, fg);
+                }
             }
         }
     }
@@ -268,7 +296,9 @@ impl Piece for PeerBox {
                 let st = n.st.lock().unwrap();
                 let mut v: Vec<String> = st.peers.values().map(|p| format!("{}{:?}", p.info.alias, p.at == Where::Relay)).collect();
                 v.sort();
-                format!("{v:?}{}{:?}{}", st.offers.len(), st.room.as_ref().map(|r| r.code.clone()), n.me().alias)
+                let mut sh: Vec<String> = st.shares.values().map(|s| format!("{}{}", s.path.display(), s.members.len())).collect();
+                sh.sort();
+                format!("{v:?}{}{:?}{}{sh:?}", st.offers.len(), st.room.as_ref().map(|r| r.code.clone()), n.me().alias)
             };
             if sig != self.sig {
                 self.sig = sig;
@@ -301,16 +331,21 @@ impl Piece for PeerBox {
                 if (0..ROWS as i32).contains(&row) {
                     if let Some(p) = self.shown.get(row as usize) {
                         self.menu_for = Some(p.info.fingerprint.clone());
-                        let items: Vec<String> = self.patches().into_iter().map(|f| format!("send {f}")).collect();
+                        let items: Vec<String> = self.patches().into_iter().flat_map(|f| [format!("send {f}"), format!("live {f}")]).collect();
                         let items = if items.is_empty() { vec!["(no patches beside this one)".into()] } else { items };
                         self.want_menu = Some((ev.x, ev.y, items));
                     }
                 }
             }
             EventKind::MenuPick => {
-                if let (Some(fp), Some(f)) = (self.menu_for.take(), ev.text.strip_prefix("send ")) {
+                let (live, f) = match (ev.text.strip_prefix("send "), ev.text.strip_prefix("live ")) {
+                    (Some(f), _) => (false, f),
+                    (_, Some(f)) => (true, f),
+                    _ => return,
+                };
+                if let Some(fp) = self.menu_for.take() {
                     if let Some(p) = n.find_peer(&fp) {
-                        n.send(p, net::patch_path(f, &self.dir));
+                        n.send_as(p, net::patch_path(f, &self.dir), live);
                     }
                 }
             }
@@ -323,3 +358,38 @@ impl Piece for PeerBox {
 }
 
 rpd_piece::export!(PeerBox);
+
+// ---------------------------------------------------------------- the editor (rpd's doctap)
+
+use std::ffi::{c_char, c_int, CStr, CString};
+
+/// rpd: the patch at `path` now reads `text` (made by applying `applied`, if not null)
+#[no_mangle]
+pub unsafe extern "C" fn rpd_piece_doc(path: *const c_char, text: *const c_char, applied: *const c_char) {
+    if path.is_null() || text.is_null() {
+        return;
+    }
+    let Some(n) = net::running() else { return };
+    let (p, t) = (CStr::from_ptr(path).to_string_lossy(), CStr::from_ptr(text).to_string_lossy());
+    let a = (!applied.is_null()).then(|| CStr::from_ptr(applied).to_string_lossy().into_owned());
+    n.doc_changed(std::path::Path::new(&*p), &t, a.as_deref());
+}
+
+/// what rpd_piece_doc_next handed out last (kept alive until the next call)
+static NEXT: Mutex<Option<(CString, CString, Option<CString>)>> = Mutex::new(None);
+
+/// rpd: the next change to make to a shared patch, if any
+#[no_mangle]
+pub unsafe extern "C" fn rpd_piece_doc_next(path: *mut *const c_char, text: *mut *const c_char, base: *mut *const c_char) -> c_int {
+    let mut keep = NEXT.lock().unwrap();
+    *keep = None;
+    let Some(n) = net::running() else { return 0 };
+    let Some((p, t, b)) = n.st.lock().unwrap().to_editor.pop_front() else { return 0 };
+    let (Ok(p), Ok(t)) = (CString::new(p.to_string_lossy().as_bytes()), CString::new(t.replace('\0', ""))) else { return 0 };
+    let b = b.and_then(|b| CString::new(b.replace('\0', "")).ok());
+    *path = p.as_ptr();
+    *text = t.as_ptr();
+    *base = b.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
+    *keep = Some((p, t, b));
+    1
+}

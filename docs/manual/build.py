@@ -655,7 +655,9 @@ def build():
                                "(particles, point clouds) rendered into pictures"],
                  ["`dmx`, `dmx.grid`", "DMX512 lighting through an ESP32-S3 (USB or Art-Net)"],
                  ["`ndi.send~`, `ndi.receive~`", "video and sound over NDI (below)"],
-                 ["`mediapipe`", "camera tracking: hands, body, face, blendshapes and gestures as lists"]],
+                 ["`mediapipe`", "camera tracking: hands, body, face, blendshapes and gestures as lists"],
+                 ["`nn~`", "neural audio models (RAVE and others, TorchScript) as for IRCAM's nn~; Linux and Apple Silicon"],
+                 ["`peer`", "share patches with other rpd users, on the network or by a room code; edit one together live"]],
                 [0.27, 0.73]),
           H2("Mutable Instruments modules"),
           P("Each `mi.*~` box is one Eurorack module by Mutable Instruments, running the module's own DSP code "

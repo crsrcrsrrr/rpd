@@ -6,6 +6,7 @@ pub mod help;
 pub mod doc;
 pub mod gauges;
 pub mod history;
+mod merge;
 pub mod hover;
 pub mod iopanel;
 pub mod route;
@@ -150,6 +151,8 @@ struct DocFile {
     dirty: bool,
     untitled: bool,
     hist: history::History,
+    /// the text pieces were last told this patch reads (doctap)
+    told: String,
 }
 
 /// The history for a freshly loaded document: the one saved next to it if it ends where the
@@ -518,6 +521,8 @@ pub struct Gui {
     hist_tags: Vec<(i32, i32, i32, usize)>,
     /// an input that may have edited the patch arrived: check for a new history node
     hist_pend: bool,
+    /// changes pieces asked for that wait until the patch isn't being edited (doctap)
+    doc_pending: Vec<crate::doctap::Change>,
     /// inspector size as last drawn (it follows its content)
     insp_size: (i32, i32),
     /// a click or drag inside a graph-on-parent box: (path of GOP boxes from the shown
@@ -880,6 +885,7 @@ impl Gui {
             hist: false,
             hist_tags: vec![],
             hist_pend: false,
+            doc_pending: vec![],
             insp_size: (0, 0),
             gop: None,
             inner_draw: false,
@@ -929,7 +935,7 @@ impl Gui {
         match doc::open(e, &p) {
             Ok(root) => {
                 let hist = load_history(&p, &root);
-                self.docs.push(DocFile { path: p, root, view: vec![], dirty: false, untitled: false, hist });
+                self.docs.push(DocFile { path: p, root, view: vec![], dirty: false, untitled: false, hist, told: String::new() });
                 self.switch(self.docs.len() - 1);
             }
             Err(err) => e.w.error(&err),
@@ -950,7 +956,7 @@ impl Gui {
         let mut text = String::new();
         save_canvas(&root, &mut text);
         let hist = history::History::new(text);
-        self.docs.push(DocFile { path, root, view: vec![], dirty: false, untitled: true, hist });
+        self.docs.push(DocFile { path, root, view: vec![], dirty: false, untitled: true, hist, told: String::new() });
         self.switch(self.docs.len() - 1);
         self.edit = true;
     }
@@ -1916,6 +1922,9 @@ impl Gui {
         }
         if std::mem::take(&mut self.hist_pend) {
             self.hist_check();
+        }
+        if crate::doctap::active() {
+            self.doc_sync(e);
         }
         if self.gauges.update() {
             self.dirty = true;
