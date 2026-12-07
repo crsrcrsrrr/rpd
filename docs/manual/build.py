@@ -23,7 +23,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 SHOTS = os.path.join(HERE, "build", "shots")
 CROPS = os.path.join(HERE, "build", "crops")
 OUT = os.path.join(HERE, "build", "rpd-manual.pdf")
-VERSION = "0.1.0-beta.13"
+VERSION = "0.1.0-beta.14"
 
 # fonts: DejaVu Sans for text, Liberation Mono (rpd's own font) for keys and code
 FONT_DIRS = ["/usr/share/fonts/TTF", "/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/TTF/liberation",
@@ -584,7 +584,8 @@ def build():
                  ["`-check`", "load the patches, report errors and exit"],
                  ["`-jack` `-alsa` `-asio` `-wasapi`", "choose the audio API"],
                  ["`-audiodev name`  `-audioindev name`", "output / input device whose name contains <i>name</i>"],
-                 ["`-r 48000`  `-audiobuf 20`", "sample rate; audio buffer in ms"],
+                 ["`-r 48000`  `-audiobuf 5`", "sample rate; audio buffer in ms (default 5 on Linux, 20 elsewhere)"],
+                 ["`-nort`", "Linux: don't run the DSP thread at real-time priority"],
                  ["`-inchannels n`  `-outchannels n`", "channel counts"],
                  ["`-midiin name`  `-midiout name`  `-nomidi`", "MIDI ports to connect, or no MIDI"],
                  ["`-path dir`  `-noprefs`  `-nostdpath`", "abstraction search paths (Pd's order)"],

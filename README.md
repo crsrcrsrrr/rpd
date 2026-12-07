@@ -6,7 +6,7 @@ and comes with its own SDL patch editor and a Gem-style OpenGL renderer.
 
 Ported by s.tonus, written with Claude Code (Anthropic).
 
-> **Status: beta (v0.1.0-beta.13).** Linux is the main platform. The Windows build is
+> **Status: beta (v0.1.0-beta.14).** Linux is the main platform. The Windows build is
 > cross-compiled and the macOS build comes from GitHub Actions; both have had less testing.
 
 **Manual:** [docs/rpd-manual.pdf](docs/rpd-manual.pdf), an illustrated guide to everything rpd adds
@@ -21,7 +21,7 @@ and Pillow).
 
 | | |
 |---|---|
-| Version | 0.1.0-beta.13 |
+| Version | 0.1.0-beta.14 |
 | Language | Rust, about 46,000 lines, no C code of its own |
 | Patch format | Pure Data `.pd` (Pd 0.57), read and written |
 | Platforms | Linux x86_64, Windows 10/11 x64, macOS 11+ (Apple Silicon and Intel) |
@@ -39,7 +39,8 @@ and Pillow).
 | Multichannel signals | Pd 0.54+ style: `snake~`, `send~`/`receive~`/`throw~`/`catch~` with channel counts, `clone -d`, `sig~` with several values, `print~`/`snapshot~` per channel |
 | Scheduling | Pd's logical time: messages, clocks and DSP ticks in Pd's order |
 | Message model | Pd's depth-first message passing, `$` arguments, abstractions, subpatches, `declare` |
-| Audio buffer | 20 ms by default (`-audiobuf`) |
+| Audio buffer | 5 ms by default on Linux, 20 ms elsewhere (`-audiobuf`) |
+| Real-time priority | Linux: the DSP thread asks for SCHED_FIFO 60 while audio runs (needs rtprio permission; `-nort` turns it off) |
 
 ### Objects
 
@@ -153,14 +154,14 @@ Covered families:
 
 ## Install
 
-**Windows:** download `rpd-0.1.0-beta.13-windows-x64-setup.exe` from Releases. It adds
+**Windows:** download `rpd-0.1.0-beta.14-windows-x64-setup.exe` from Releases. It adds
 Start-menu entries ("rpd", "rpd (ASIO)"), an optional desktop shortcut, an optional
 `.pd` file association, and an uninstaller. A portable zip is also provided.
 
-**macOS:** download `rpd-0.1.0-beta.13-macos-arm64.dmg` (Apple Silicon) or `-macos-x86_64.dmg`
+**macOS:** download `rpd-0.1.0-beta.14-macos-arm64.dmg` (Apple Silicon) or `-macos-x86_64.dmg`
 (Intel) and drag rpd.app to Applications. The first time, right-click it and choose Open.
 
-**Linux:** unpack `rpd-0.1.0-beta.13-linux-x86_64.tar.gz` and run `./rpd`, or build it:
+**Linux:** unpack `rpd-0.1.0-beta.14-linux-x86_64.tar.gz` and run `./rpd`, or build it:
 
     cargo install --path . --locked
     rpd patch.pd
