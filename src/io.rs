@@ -25,9 +25,13 @@ pub struct IoSettings {
     pub midiout: Vec<String>,
 }
 
+/// Default output buffer (ms) beyond the device period.  Linux runs the DSP thread at
+/// real-time priority, so a small one is safe there; elsewhere that isn't tested yet.
+pub const DEFAULT_AUDIOBUF: f64 = if cfg!(target_os = "linux") { 5.0 } else { 20.0 };
+
 impl Default for IoSettings {
     fn default() -> Self {
-        IoSettings { audio: true, api: None, outdev: None, indev: None, sr: None, audiobuf: 20.0, nin: 2, nout: 2, midi: true, midiin: vec![], midiout: vec![] }
+        IoSettings { audio: true, api: None, outdev: None, indev: None, sr: None, audiobuf: DEFAULT_AUDIOBUF, nin: 2, nout: 2, midi: true, midiin: vec![], midiout: vec![] }
     }
 }
 
@@ -54,7 +58,7 @@ impl IoSettings {
                 "outdev" => s.outdev = opt(v),
                 "indev" => s.indev = opt(v),
                 "sr" => s.sr = v.parse().ok(),
-                "audiobuf" => s.audiobuf = v.parse().unwrap_or(20.0),
+                "audiobuf" => s.audiobuf = v.parse().unwrap_or(DEFAULT_AUDIOBUF),
                 "inchannels" => s.nin = v.parse().unwrap_or(2),
                 "outchannels" => s.nout = v.parse().unwrap_or(2),
                 "midi" => s.midi = v != "off",

@@ -32,7 +32,10 @@ audio:
   -r <rate>            sample rate (default: device rate, or 48000)
   -outchannels <n>     dac~ channels (default 2)
   -inchannels <n>      adc~ channels (default 2; 0 disables input)
-  -audiobuf <ms>       output buffer in milliseconds (default 20)
+  -audiobuf <ms>       output buffer in milliseconds (default 5 on Linux, else 20)
+  -nort                Linux: don't run the DSP thread at real-time priority (by default it
+                       asks for SCHED_FIFO 60 while audio is running: below JACK, above
+                       ordinary programs; needs rtprio permission, else it carries on)
   -nosound             run in real time without audio devices
   -listdev             list audio devices and exit
   -audiodev <name>     use the output device whose name contains <name>
@@ -87,6 +90,7 @@ struct Opts {
     dsp: bool,
     stdin: bool,
     verbose: bool,
+    rt: bool,
     listdev: bool,
     audiodev: Option<String>,
     audioindev: Option<String>,
@@ -105,7 +109,7 @@ fn parse_args() -> Result<Opts, String> {
         sr: None,
         nout: 2,
         nin: 2,
-        audiobuf: 20.0,
+        audiobuf: io::DEFAULT_AUDIOBUF,
         nosound: false,
         render: None,
         batch: false,
@@ -116,6 +120,7 @@ fn parse_args() -> Result<Opts, String> {
         dsp: false,
         stdin: true,
         verbose: false,
+        rt: true,
         listdev: false,
         audiodev: None,
         audioindev: None,
@@ -183,6 +188,7 @@ fn parse_args() -> Result<Opts, String> {
             "-nostdin" => o.stdin = false,
             "-stdin" => o.stdin = true,
             "-verbose" => o.verbose = true,
+            "-nort" => o.rt = false,
             "-listdev" => o.listdev = true,
             "-check" => o.check = true,
             "-jack" => o.api = Some("jack".into()),
@@ -534,6 +540,28 @@ fn run_batch(o: &Opts, quit: Arc<AtomicBool>) {
     });
 }
 
+/// Real-time priority for the DSP thread, as Pd's -rt does: SCHED_FIFO 60, under JACK's
+/// threads (jackd -P70 here) and the sound card's IRQ thread, above everything ordinary.
+/// Without permission (no rtprio limit) it says so once and carries on as before.
+#[cfg(target_os = "linux")]
+fn realtime_thread(verbose: bool) {
+    const PRIO: i32 = 60;
+    // SAFETY: plain libc calls on the calling thread with an initialised sched_param
+    let r = unsafe {
+        let mut p: libc::sched_param = std::mem::zeroed();
+        p.sched_priority = PRIO;
+        libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &p)
+    };
+    if r != 0 {
+        eprintln!("audio: no real-time priority for the DSP thread ({}); see -nort", std::io::Error::from_raw_os_error(r));
+    } else if verbose {
+        eprintln!("audio: DSP thread at real-time priority (SCHED_FIFO {})", PRIO);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn realtime_thread(_verbose: bool) {}
+
 /// Run the scheduler on this thread until it stops.
 /// What a scheduler step returns: None to stop, else how long to sleep before the next
 /// (zero: it computed something, go again).
@@ -565,7 +593,7 @@ unsafe impl Send for Locked {}
 /// takes the lock only while it computes blocks; the editor takes it to handle input and
 /// draw a frame, and shows the frame (texture upload, present) without it.  Returns the
 /// engine and editor when the editor asks for new audio/MIDI settings.
-fn run_split(e: Engine, mut g: gui::Gui, mut step: impl FnMut(&mut Engine) -> Nap + Send) -> Option<(Engine, gui::Gui)> {
+fn run_split(e: Engine, mut g: gui::Gui, rt: Option<bool>, mut step: impl FnMut(&mut Engine) -> Nap + Send) -> Option<(Engine, gui::Gui)> {
     use std::sync::Mutex;
     let shared = Mutex::new(Locked(e));
     let stop = AtomicBool::new(false);
@@ -578,6 +606,9 @@ fn run_split(e: Engine, mut g: gui::Gui, mut step: impl FnMut(&mut Engine) -> Na
             .name("rpd engine".into())
             .stack_size(256 << 20)
             .spawn_scoped(sc, || {
+                if let Some(verbose) = rt {
+                    realtime_thread(verbose);
+                }
                 while !stop.load(Ordering::Relaxed) {
                     let r = {
                         let mut l = shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -1077,9 +1108,15 @@ fn session(o: &Opts, io: &io::IoSettings, dev: Option<Device>, err: Option<Strin
                 e.w.error(&format!("audio: {}", x));
             }
             playing.store(true, Ordering::Relaxed);
+            // the DSP thread feeds the device: give it real-time priority so a busy machine
+            // can't starve it (the editor thread stays an ordinary one)
+            let rt = o.rt.then_some(o.verbose);
             let r = match gui.take() {
-                Some(g) => run_split(e, g, step),
+                Some(g) => run_split(e, g, rt, step),
                 None => {
+                    if let Some(verbose) = rt {
+                        realtime_thread(verbose);
+                    }
                     run_alone(&mut e, step);
                     None
                 }
@@ -1126,7 +1163,7 @@ fn session(o: &Opts, io: &io::IoSettings, dev: Option<Device>, err: Option<Strin
                 }
             };
             match gui.take() {
-                Some(g) => run_split(e, g, step),
+                Some(g) => run_split(e, g, None, step),
                 None => {
                     run_alone(&mut e, step);
                     None
