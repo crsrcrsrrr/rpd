@@ -39,9 +39,9 @@ cpal = { version = "0.15", features = ["asio"] }
 asio-sys = { path = "vendor/asio-sys" }
 
 [workspace]
-members = [".", "pieces/sdk", "pieces/browser", "pieces/field", "pieces/cefhost", "pieces/chaos", "pieces/stat", "pieces/ndi", "pieces/noise", "pieces/cir", "pieces/dmx", "pieces/mediapipe", "pieces/shady", "pieces/filters/*", "pieces/oscillators/*", "pieces/testgear/*", "pieces/mi/common", "pieces/mi/build", "pieces/mi/plaits", "pieces/mi/rings", "pieces/mi/elements", "pieces/mi/tides2", "pieces/mi/warps", "pieces/mi/beads"]
+members = [".", "pieces/sdk", "pieces/browser", "pieces/field", "pieces/cefhost", "pieces/chaos", "pieces/stat", "pieces/ndi", "pieces/noise", "pieces/cir", "pieces/dmx", "pieces/mediapipe", "pieces/shady", "pieces/filters/*", "pieces/oscillators/*", "pieces/testgear/*", "pieces/mi/common", "pieces/mi/build", "pieces/mi/plaits", "pieces/mi/rings", "pieces/mi/elements", "pieces/mi/tides2", "pieces/mi/warps", "pieces/mi/beads", "pieces/nn", "pieces/peer"]
 # plain `cargo build` builds the pieces too (a piece built against an older SDK would crash)
-default-members = [".", "pieces/sdk", "pieces/browser", "pieces/field", "pieces/chaos", "pieces/stat", "pieces/ndi", "pieces/noise", "pieces/cir", "pieces/dmx", "pieces/mediapipe", "pieces/shady", "pieces/filters/*", "pieces/oscillators/*", "pieces/testgear/*", "pieces/mi/common", "pieces/mi/build", "pieces/mi/plaits", "pieces/mi/rings", "pieces/mi/elements", "pieces/mi/tides2", "pieces/mi/warps", "pieces/mi/beads"]
+default-members = [".", "pieces/sdk", "pieces/browser", "pieces/field", "pieces/chaos", "pieces/stat", "pieces/ndi", "pieces/noise", "pieces/cir", "pieces/dmx", "pieces/mediapipe", "pieces/shady", "pieces/filters/*", "pieces/oscillators/*", "pieces/testgear/*", "pieces/mi/common", "pieces/mi/build", "pieces/mi/plaits", "pieces/mi/rings", "pieces/mi/elements", "pieces/mi/tides2", "pieces/mi/warps", "pieces/mi/beads", "pieces/peer"]
 
 [profile.release]
 debug = 1

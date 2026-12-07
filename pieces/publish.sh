@@ -20,7 +20,7 @@ TAG=pieces
 # bundle go in one zip (<bundle>-<platform>.zip), which each of their index lines names:
 # installing any of them installs them all.  A crate making several classes lists them
 # with + (each gets its own <class>.rpdp, the same library).
-PIECES="browser:browser~ field:field chaos:chaos~ cir:cir~ stat:stat dmx:dmx+dmx.grid ndi:ndi.send~+ndi.receive~ noise:noise.white~+noise.pink~+noise.brown~+noise.blue~+noise.violet~+noise.grey~+noise.velvet~+noise.dust~+noise.lfsr~+noise.step~ shady:shady.out+shady.solid+shady.osc+shady.noise+shady.shape+shady.gradient+shady.rotate+shady.scale+shady.kaleid+shady.color+shady.invert+shady.mix+shady.add+shady.mult+shady.prender+shady.pgrid+shady.pnoise+shady.pcolor+shady.pcircle+shady.particle+shady.pcloud+shady.ptransform:pieces/shady:shady"
+PIECES="browser:browser~ field:field chaos:chaos~ cir:cir~ stat:stat peer:peer dmx:dmx+dmx.grid ndi:ndi.send~+ndi.receive~ noise:noise.white~+noise.pink~+noise.brown~+noise.blue~+noise.violet~+noise.grey~+noise.velvet~+noise.dust~+noise.lfsr~+noise.step~ shady:shady.out+shady.solid+shady.osc+shady.noise+shady.shape+shady.gradient+shady.rotate+shady.scale+shady.kaleid+shady.color+shady.invert+shady.mix+shady.add+shady.mult+shady.prender+shady.pgrid+shady.pnoise+shady.pcolor+shady.pcircle+shady.particle+shady.pcloud+shady.ptransform:pieces/shady:shady"
 # the analog filters: crate af-NAME, class af.NAME~, in pieces/filters/NAME, one download
 for f in ladder ota diode sk svf steiner cmos polivoks lpg dual; do
     PIECES="$PIECES af-$f:af.$f~:pieces/filters/$f:af-filters"
@@ -37,6 +37,11 @@ done
 for f in plaits rings elements tides2 warps beads; do
     PIECES="$PIECES mi-$f:mi.$f~:pieces/mi/$f"
 done
+# [nn~]: neural audio models through libtorch (the piece downloads libtorch itself; its
+# build needs libtorch's headers: pieces/nn/fetch-libtorch.sh).  libtorch has no build for
+# Intel Macs, and the Windows one is MSVC's (not the MinGW cross-build's): Linux and Apple
+# Silicon only.
+PIECES="$PIECES nn:nn~"
 # MediaPipe hands / gestures / pose / face (its models are built in)
 PIECES="$PIECES mptrack:mediapipe:pieces/mediapipe:mediapipe"
 
@@ -79,6 +84,13 @@ for pair in $PIECES; do
     if [ -z "$want" ] || echo " $want " | grep -q " $c "; then crates="$crates $c"; fi
 done
 [ -n "$crates" ] || { echo "nothing to publish (known: $PIECES)" >&2; exit 1; }
+if echo " $crates " | grep -q " nn "; then
+    case "$platform" in
+        linux-x86_64|macos-aarch64) pieces/nn/fetch-libtorch.sh ;;
+        *) echo "nn: no libtorch for $platform: skipped"; crates=$(echo " $crates " | sed 's/ nn / /') ;;
+    esac
+    [ -n "$(echo $crates)" ] || exit 0
+fi
 
 cargo build --release -p rpd $(for c in $crates; do printf -- '-p %s ' "$c"; done)
 libdir=target/release
