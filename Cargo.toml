@@ -1,6 +1,6 @@
 [package]
 name = "rpd"
-version = "0.1.0-beta.15"
+version = "0.1.0-beta.16"
 edition = "2021"
 description = "A Pure Data engine written in Rust"
 
