@@ -1,5 +1,9 @@
 //! rpd — a Pure Data engine in Rust.
 
+// Windows: a GUI program, so no console window opens beside the editor; started from a
+// terminal it attaches to that terminal's console instead (win_console)
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod atom;
 mod ds;
 mod engine;
@@ -867,7 +871,12 @@ fn build_audio(d: Device, io: &io::IoSettings) -> Result<Audio, String> {
     let mut in_devch = 0;
     let mut istream = None;
     if nin > 0 {
-        if let Some(idev) = find_device(&host, &io.indev, false) {
+        // ASIO: input and output are one driver, and cpal shares its buffers only between
+        // clones of one Device; a second Device for input would recreate the driver's
+        // buffers without the output's, and the output callback then writes to freed memory
+        let is_asio = format!("{:?}", host.id()).eq_ignore_ascii_case("asio");
+        let idev = if is_asio { Some(dev.clone()) } else { find_device(&host, &io.indev, false) };
+        if let Some(idev) = idev {
             if let Ok(icfg) = idev.default_input_config() {
                 let mut ic: cpal::StreamConfig = icfg.clone().into();
                 ic.sample_rate = cpal::SampleRate(sr as u32);
@@ -1213,8 +1222,121 @@ fn crash_log() {
     }));
 }
 
+/// Windows (a GUI-subsystem exe): print to the console of the terminal rpd was started
+/// from, if any. Output redirected to a file or pipe keeps its handles.
+#[cfg(windows)]
+fn win_console() {
+    use std::ffi::c_void;
+    extern "system" {
+        fn AttachConsole(pid: u32) -> i32;
+        fn GetStdHandle(n: u32) -> *mut c_void;
+        fn SetStdHandle(n: u32, h: *mut c_void) -> i32;
+        fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *mut c_void, disp: u32, flags: u32, tmpl: *mut c_void) -> *mut c_void;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    const STD_INPUT: u32 = -10i32 as u32;
+    const STD_OUTPUT: u32 = -11i32 as u32;
+    const STD_ERROR: u32 = -12i32 as u32;
+    unsafe {
+        let had = |n| {
+            let h = GetStdHandle(n);
+            !h.is_null() && h as isize != -1
+        };
+        let (i, o, e) = (had(STD_INPUT), had(STD_OUTPUT), had(STD_ERROR));
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            return;
+        }
+        let open = |name: &str, access: u32| {
+            let w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+            // read|write share, OPEN_EXISTING
+            CreateFileW(w.as_ptr(), access, 3, std::ptr::null_mut(), 3, 0, std::ptr::null_mut())
+        };
+        const RW: u32 = 0x8000_0000 | 0x4000_0000;
+        if !o || !e {
+            let out = open("CONOUT$", RW);
+            if !out.is_null() && out as isize != -1 {
+                if !o {
+                    SetStdHandle(STD_OUTPUT, out);
+                }
+                if !e {
+                    SetStdHandle(STD_ERROR, out);
+                }
+            }
+        }
+        if !i {
+            let inp = open("CONIN$", RW);
+            if !inp.is_null() && inp as isize != -1 {
+                SetStdHandle(STD_INPUT, inp);
+            }
+        }
+    }
+}
+
+/// Windows: a crash in native code (an ASIO or other driver, a piece's DLL) goes to
+/// crash.log too: exception code, address and the module it happened in.
+#[cfg(windows)]
+fn win_crash_log() {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct ExceptionRecord {
+        code: u32,
+        flags: u32,
+        next: *mut ExceptionRecord,
+        address: *mut c_void,
+        nparams: u32,
+        info: [usize; 15],
+    }
+    #[repr(C)]
+    struct ExceptionPointers {
+        record: *mut ExceptionRecord,
+        context: *mut c_void,
+    }
+    extern "system" {
+        fn SetUnhandledExceptionFilter(f: Option<unsafe extern "system" fn(*mut ExceptionPointers) -> i32>) -> *mut c_void;
+        fn GetModuleHandleExW(flags: u32, addr: *const c_void, m: *mut *mut c_void) -> i32;
+        fn GetModuleFileNameW(m: *mut c_void, buf: *mut u16, n: u32) -> u32;
+    }
+    unsafe extern "system" fn filter(p: *mut ExceptionPointers) -> i32 {
+        let r = &*(*p).record;
+        let mut m = std::ptr::null_mut();
+        let mut module = String::from("?");
+        let mut offset = 0usize;
+        // FROM_ADDRESS | UNCHANGED_REFCOUNT
+        if GetModuleHandleExW(4 | 2, r.address, &mut m) != 0 {
+            let mut buf = [0u16; 520];
+            let n = GetModuleFileNameW(m, buf.as_mut_ptr(), buf.len() as u32) as usize;
+            module = String::from_utf16_lossy(&buf[..n]);
+            offset = r.address as usize - m as usize;
+        }
+        let extra = if r.code == 0xC000_0005 && r.nparams >= 2 {
+            format!(" ({} address {:#x})", if r.info[0] == 1 { "writing" } else if r.info[0] == 8 { "executing" } else { "reading" }, r.info[1])
+        } else {
+            String::new()
+        };
+        let th = std::thread::current().name().unwrap_or("?").to_string();
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let text = format!("--- rpd crashed, unix time {}, thread '{}'\nexception {:#010x}{} at {:p} = {}+{:#x}\n", t, th, r.code, extra, r.address, module, offset);
+        if let Some(dir) = crate::paths::cache().map(|d| d.join("rpd")) {
+            let _ = std::fs::create_dir_all(&dir);
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.log")) {
+                use std::io::Write;
+                let _ = f.write_all(text.as_bytes());
+            }
+        }
+        eprint!("{}", text);
+        0 // EXCEPTION_CONTINUE_SEARCH: Windows ends the process as before
+    }
+    unsafe {
+        SetUnhandledExceptionFilter(Some(filter));
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    win_console();
     crash_log();
+    #[cfg(windows)]
+    win_crash_log();
     let o = match parse_args() {
         Ok(o) => o,
         Err(e) => {

@@ -90,8 +90,8 @@ Section "Start menu shortcuts" SecMenu
   CreateDirectory "$SMPROGRAMS\rpd"
   ; start in the user's Documents; the console window opens minimized
   SetOutPath "$DOCUMENTS"
-  CreateShortcut "$SMPROGRAMS\rpd\rpd.lnk" "$INSTDIR\rpd.exe" "" "$INSTDIR\rpd.ico" 0 SW_SHOWMINIMIZED
-  CreateShortcut "$SMPROGRAMS\rpd\rpd (ASIO).lnk" "$INSTDIR\rpd.exe" "-asio" "$INSTDIR\rpd.ico" 0 SW_SHOWMINIMIZED
+  CreateShortcut "$SMPROGRAMS\rpd\rpd.lnk" "$INSTDIR\rpd.exe" "" "$INSTDIR\rpd.ico" 0 SW_SHOWNORMAL
+  CreateShortcut "$SMPROGRAMS\rpd\rpd (ASIO).lnk" "$INSTDIR\rpd.exe" "-asio" "$INSTDIR\rpd.ico" 0 SW_SHOWNORMAL
   CreateShortcut "$SMPROGRAMS\rpd\Uninstall rpd.lnk" "$INSTDIR\uninstall.exe"
   SetOutPath "$INSTDIR"
 SectionEnd
@@ -99,7 +99,7 @@ SectionEnd
 Section /o "Desktop shortcut" SecDesk
   SetShellVarContext all
   SetOutPath "$DOCUMENTS"
-  CreateShortcut "$DESKTOP\rpd.lnk" "$INSTDIR\rpd.exe" "" "$INSTDIR\rpd.ico" 0 SW_SHOWMINIMIZED
+  CreateShortcut "$DESKTOP\rpd.lnk" "$INSTDIR\rpd.exe" "" "$INSTDIR\rpd.ico" 0 SW_SHOWNORMAL
   SetOutPath "$INSTDIR"
 SectionEnd
 

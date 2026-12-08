@@ -2,7 +2,8 @@ rpd for Windows
 ===============
 
 rpd is a Pure Data engine and patch editor written in Rust (ported by s.tonus,
-written with Claude Code). Start it from the Start menu, or from a terminal:
+written with Claude Code). Start it from the Start menu, or from a terminal (it
+prints its messages there; started from the Start menu it opens no console):
 
     rpd.exe                    the editor, audio through WASAPI (default device)
     rpd.exe -asio              audio through your sound card's ASIO driver

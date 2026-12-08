@@ -403,7 +403,19 @@ impl Asio {
         // Make owned CString to send to load driver
         let driver_name_cstring =
             CString::new(driver_name).expect("failed to create `CString` from driver name");
-        let mut driver_info = std::mem::MaybeUninit::<ai::ASIODriverInfo>::uninit();
+        // rpd: upstream passed this uninitialised, so ASIOInit handed the driver a garbage
+        // window handle (sysRef) in init(); drivers that use it as their parent window
+        // crashed. Zeroed, with the desktop window as sysRef, as PortAudio does.
+        #[cfg(windows)]
+        extern "system" {
+            fn GetDesktopWindow() -> *mut std::ffi::c_void;
+        }
+        let mut driver_info: ai::ASIODriverInfo = unsafe { std::mem::zeroed() };
+        driver_info.asioVersion = 2;
+        #[cfg(windows)]
+        {
+            driver_info.sysRef = unsafe { GetDesktopWindow() };
+        }
 
         unsafe {
             // TODO: Check that a driver of the same name does not already exist?
@@ -411,8 +423,11 @@ impl Asio {
                 false => Err(LoadDriverError::LoadDriverFailed),
                 true => {
                     // Initialize ASIO.
-                    asio_result!(ai::ASIOInit(driver_info.as_mut_ptr()))?;
-                    let _driver_info = driver_info.assume_init();
+                    if let Err(e) = asio_result!(ai::ASIOInit(&mut driver_info)) {
+                        // rpd: unload it, or no other driver could load after a failed one
+                        ai::remove_current_driver();
+                        return Err(e.into());
+                    }
                     let state = Mutex::new(DriverState::Initialized);
                     let name = driver_name.to_string();
                     let destroyed = false;
