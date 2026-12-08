@@ -1,0 +1,16 @@
+[package]
+name = "pll"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "[pll~]: a phase-locked loop (CD4046 style): comparator, loop filter, VCO, dividers (an rpd piece)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rpd-piece = { path = "../sdk" }
+
+[features]
+# just the loop (no library entry): for tests
+model-only = []

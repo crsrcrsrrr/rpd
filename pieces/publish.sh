@@ -20,7 +20,7 @@ TAG=pieces
 # bundle go in one zip (<bundle>-<platform>.zip), which each of their index lines names:
 # installing any of them installs them all.  A crate making several classes lists them
 # with + (each gets its own <class>.rpdp, the same library).
-PIECES="browser:browser~ field:field chaos:chaos~ cir:cir~ stat:stat peer:peer dmx:dmx+dmx.grid ndi:ndi.send~+ndi.receive~ noise:noise.white~+noise.pink~+noise.brown~+noise.blue~+noise.violet~+noise.grey~+noise.velvet~+noise.dust~+noise.lfsr~+noise.step~ shady:shady.out+shady.solid+shady.osc+shady.noise+shady.shape+shady.gradient+shady.rotate+shady.scale+shady.kaleid+shady.color+shady.invert+shady.mix+shady.add+shady.mult+shady.prender+shady.pgrid+shady.pnoise+shady.pcolor+shady.pcircle+shady.particle+shady.pcloud+shady.ptransform:pieces/shady:shady"
+PIECES="browser:browser~ field:field chaos:chaos~ pll:pll~ cir:cir~ stat:stat peer:peer dmx:dmx+dmx.grid ndi:ndi.send~+ndi.receive~ noise:noise.white~+noise.pink~+noise.brown~+noise.blue~+noise.violet~+noise.grey~+noise.velvet~+noise.dust~+noise.lfsr~+noise.step~ shady:shady.out+shady.solid+shady.osc+shady.noise+shady.shape+shady.gradient+shady.rotate+shady.scale+shady.kaleid+shady.color+shady.invert+shady.mix+shady.add+shady.mult+shady.prender+shady.pgrid+shady.pnoise+shady.pcolor+shady.pcircle+shady.particle+shady.pcloud+shady.ptransform:pieces/shady:shady"
 # the analog filters: crate af-NAME, class af.NAME~, in pieces/filters/NAME, one download
 for f in ladder ota diode sk svf steiner cmos polivoks lpg dual; do
     PIECES="$PIECES af-$f:af.$f~:pieces/filters/$f:af-filters"

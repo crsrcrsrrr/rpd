@@ -13,7 +13,7 @@ oscs="saw tri dco cmos wien"
 tes="bfo scope meter analyzer counter strobe distortion"
 # the Mutable Instruments modules: one crate (mi-NAME) and one class (mi.NAME~) each
 mis="plaits rings elements tides2 warps beads"
-cargo build --release -p browser -p field -p chaos -p stat -p ndi -p noise -p cir -p dmx -p mptrack -p shady -p peer $(for f in $filters; do printf -- "-p af-%s " "$f"; done) $(for f in $oscs; do printf -- "-p ao-%s " "$f"; done) $(for f in $tes; do printf -- "-p te-%s " "$f"; done) $(for f in $mis; do printf -- "-p mi-%s " "$f"; done)
+cargo build --release -p browser -p field -p chaos -p pll -p stat -p ndi -p noise -p cir -p dmx -p mptrack -p shady -p peer $(for f in $filters; do printf -- "-p af-%s " "$f"; done) $(for f in $oscs; do printf -- "-p ao-%s " "$f"; done) $(for f in $tes; do printf -- "-p te-%s " "$f"; done) $(for f in $mis; do printf -- "-p mi-%s " "$f"; done)
 # [nn~] builds against libtorch (fetched into <data>/rpd/nn the first time)
 nn=
 case "$(uname -s)-$(uname -m)" in
@@ -27,7 +27,7 @@ esac
 dest="${1:-$cfg/rpd/catalog}"
 mkdir -p "$dest"
 # library, class it makes, its folder
-pairs="browser:browser~:pieces/browser field:field:pieces/field chaos:chaos~:pieces/chaos stat:stat:pieces/stat ndi:ndi.send~:pieces/ndi ndi:ndi.receive~:pieces/ndi cir:cir~:pieces/cir dmx:dmx:pieces/dmx dmx:dmx.grid:pieces/dmx mptrack:mediapipe:pieces/mediapipe peer:peer:pieces/peer$nn"
+pairs="browser:browser~:pieces/browser field:field:pieces/field chaos:chaos~:pieces/chaos pll:pll~:pieces/pll stat:stat:pieces/stat ndi:ndi.send~:pieces/ndi ndi:ndi.receive~:pieces/ndi cir:cir~:pieces/cir dmx:dmx:pieces/dmx dmx:dmx.grid:pieces/dmx mptrack:mediapipe:pieces/mediapipe peer:peer:pieces/peer$nn"
 for k in out solid osc noise shape gradient rotate scale kaleid color invert mix add mult prender pgrid pnoise pcolor pcircle particle pcloud ptransform; do
     pairs="$pairs shady:shady.$k:pieces/shady"
 done

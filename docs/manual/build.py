@@ -640,6 +640,8 @@ def build():
                  ["`field`", "a rhythm field: emitters, redirectors and sensors on a 32 by 32 grid"],
                  ["`chaos~`", "chaotic systems as signals (Lorenz, Rossler, Chua, Thomas, Halvorsen, Duffing, "
                               "logistic, Henon)"],
+                 ["`pll~`", "a phase-locked loop (CD4046 style): locks a square onto the input; XOR, PFD and SR "
+                           "comparators, dividers for N / M multiples, the VCO frequency as a pitch tracker"],
                  ["`cir~`", "a softcut-style circular buffer voice on a Pd array: crossfaded loops and jumps, "
                             "overdub at any rate"],
                  ["`stat`", "live data into the patch: stock prices, their change, their day and year"],
